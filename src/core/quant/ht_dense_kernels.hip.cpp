@@ -135,23 +135,21 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits, int per
   const int region = max(T * xw * 2, T * 128 * 4);
   float* fin = reinterpret_cast<float*>(smem + region);
 
-  // Stage the slice: (x * su) rotated, f16.
-  for (int k = wave; k < nb; k += 8) {
+  // Stage the slice: (x * su) rotated, f16. The (block, token) pairs are
+  // dealt out across the 8 waves, so a workgroup with few blocks still
+  // stages its tokens in parallel; each pair is transformed as before.
+  for (int job = wave; job < nb * T; job += 8) {
+    const int k = job / T, t = job % T;
     const int c0 = (b0 + k) * 128;
-    float s[4];
+    float v[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) s[j] = a.su[c0 + lane + 32 * j];
+    for (int j = 0; j < 4; ++j)
+      v[j] = t < a.n_tokens
+                 ? a.x[static_cast<std::size_t>(t) * a.x_stride + c0 + lane + 32 * j] * a.su[c0 + lane + 32 * j]
+                 : 0.0f;
+    Fwht128Wave(v);
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
-      float v[4];
-#pragma unroll
-      for (int j = 0; j < 4; ++j)
-        v[j] = t < a.n_tokens ? a.x[static_cast<std::size_t>(t) * a.x_stride + c0 + lane + 32 * j] * s[j]
-                              : 0.0f;
-      Fwht128Wave(v);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) xs[t * xw + k * 128 + lane + 32 * j] = static_cast<_Float16>(v[j]);
-    }
+    for (int j = 0; j < 4; ++j) xs[t * xw + k * 128 + lane + 32 * j] = static_cast<_Float16>(v[j]);
   }
   __syncthreads();
 
