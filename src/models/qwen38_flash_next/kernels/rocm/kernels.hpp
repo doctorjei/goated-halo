@@ -208,10 +208,19 @@ bool HcCombineHgnDecode(float* res, const float* block_out, const float* w_pre,
                         std::uint32_t hidden, float eps, hipStream_t stream);
 bool HgnDecodeDown(const void* down, const void* inject, const std::uint16_t* xn, float* lo,
                    float* w_out, std::uint32_t n, std::uint32_t act_rows, std::uint32_t w_rows,
-                   std::uint32_t K, float c, hipStream_t stream);
+                   std::uint32_t K, float c, hipStream_t stream, bool inject_f32 = false);
 bool HgnDecodeUpMix(const void* up, const float* lo, const std::uint16_t* xn, float* mixed,
                     __half* mixed_half, std::uint32_t n, std::uint32_t hidden, std::uint32_t R,
                     hipStream_t stream);
+/// Batched forms of HgnDecodeDown / HgnDecodeUpMix for 1 to 8 tokens a
+/// launch: each weight chunk is decoded once for all tokens; every token's
+/// result is bit for bit the one-token kernels'.
+bool HgnDecodeDownBatch(const void* down, const void* inject, const std::uint16_t* xn, float* lo,
+                        float* w_out, std::uint32_t n, std::uint32_t act_rows, std::uint32_t w_rows,
+                        std::uint32_t K, float c, hipStream_t stream, bool inject_f32 = false);
+bool HgnDecodeUpMixBatch(const void* up, const float* lo, const std::uint16_t* xn, float* mixed,
+                         __half* mixed_half, std::uint32_t n, std::uint32_t hidden, std::uint32_t R,
+                         hipStream_t stream);
 /// bf16 bit patterns to f32 (exact).
 void Bf16ToF32(const std::uint16_t* in, float* out, std::size_t n, hipStream_t stream);
 /// SiluScale over `rows` rows of `k` that also writes x's Q8_1 rows, each

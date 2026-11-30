@@ -66,11 +66,10 @@ bool HcBf16() {
 // route; same switch as the bf16 prompt pass.
 bool HgnDecodeOn(std::uint32_t n_tokens) {
   static const bool on = [] {
-    // Off by default: the decode boundary is parked (not yet faster than
-    // the q6g64 matrix-vector route; see hgn-decode work). GUFO_HGN_DECODE=1
-    // enables it.
+    // On by default for widths 1 to 8 (one form at every width, so a verify
+    // batch equals the single-token results); GUFO_HGN_DECODE=0 turns it off.
     const char* v = std::getenv("GUFO_HGN_DECODE");
-    return v != nullptr && v[0] == '1';
+    return v == nullptr || v[0] != '0';
   }();
   return on && HcBf16() && n_tokens >= 1 && n_tokens <= 64;
 }
@@ -3071,7 +3070,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       m.down.type == GgmlType::kQ6G64 && m.up.type == GgmlType::kQ6G64 &&
       m.down.rows == c.hc_low_rank && m.down.cols == c.HcDim() && m.up.rows == c.HcDim() &&
       m.up.cols == c.hc_low_rank &&
-      (m.inject.empty() || (m.inject.type == GgmlType::kQ6G64 && m.inject.rows == 4))) {
+      (m.inject.empty() || (m.inject.type == GgmlType::kQ6G64 && m.inject.rows == 4) ||
+       (m.inject.type == GgmlType::kF32 && m.inject.rows == 4 && m.inject.cols == c.HcDim() && n_tokens <= 8))) {
     if (!(normed && hgn_xn16_ready_) &&
         !HcCombineHgnDecode(const_cast<float*>(res), nullptr, nullptr, m.norm.f32(), s_.xn16,
                             n_tokens, c.hidden_size, c.rms_eps, stream_)) {
@@ -3082,7 +3082,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     const bool w_rows = inject != nullptr && !m.inject.empty();
     if (!HgnDecodeDown(m.down.data, w_rows ? m.inject.data : nullptr, s_.xn16, s_.lo, s_.hgn_w,
                        n_tokens, c.hc_low_rank, w_rows ? 4u : 0u, c.HcDim(),
-                       1.0F / static_cast<float>(c.hc_count), stream_) ||
+                       1.0F / static_cast<float>(c.hc_count), stream_,
+                       w_rows && m.inject.type == GgmlType::kF32) ||
         !HgnDecodeUpMix(m.up.data, s_.lo, s_.xn16, mixed, nullptr, n_tokens, c.hidden_size,
                         c.hc_low_rank, stream_)) {
       AssignError(error_msg, "halogen decode mixer refused");

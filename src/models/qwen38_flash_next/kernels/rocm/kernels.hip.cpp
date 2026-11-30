@@ -7409,7 +7409,10 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
 /// token; hidden a multiple of 256, at most 2,560. Residual values are kept
 /// in 32-bit storage but always hold bf16 values; xn gets bf16 values (in
 /// f16 storage, exact for the norm's range).
-template<bool kIn16, bool kOut16>
+// kPerStream: one workgroup per stream of a token (grid tokens x 4), as the
+// decode boundary's phase 1 runs; each stream's values and its reduction are
+// computed exactly as in the one-workgroup-per-token form.
+template<bool kIn16, bool kOut16, bool kPerStream = false>
 __global__ __launch_bounds__(256) void HcCombineHgnKernel(
     float* res, std::uint16_t* res16, const float* block_out, const float* inject,
     std::uint32_t inject_parts, const float* gamma, __half* xn,
@@ -7425,7 +7428,9 @@ __global__ __launch_bounds__(256) void HcCombineHgnKernel(
   float* dst = res + static_cast<std::size_t>(t) * hc_dim;
   std::uint16_t* dst16 = res16 + static_cast<std::size_t>(t) * hc_dim;
   const float* src = block_out + static_cast<std::size_t>(t) * hidden;
-  for (std::uint32_t s = 0; s < kStreams; ++s) {
+  const std::uint32_t s_first = kPerStream ? blockIdx.y : 0;
+  const std::uint32_t s_end = kPerStream ? blockIdx.y + 1 : kStreams;
+  for (std::uint32_t s = s_first; s < s_end; ++s) {
     // Per-stream weight: the down multiply's bf16 logit, x = logit / 4,
     // 2 * sigmoid(x) (spec 4.4.1 points 1 to 3).
     float w = 0.0f;
@@ -7502,7 +7507,7 @@ bool HcCombineHgnDecode(float* res, const float* block_out, const float* w_pre,
                         const float* gamma, std::uint16_t* xn16, std::uint32_t n_tokens,
                         std::uint32_t hidden, float eps, hipStream_t stream) {
   if (hidden % 256 != 0 || hidden > 2560) return false;
-  hipLaunchKernelGGL((HcCombineHgnKernel<false, false>), dim3(n_tokens), dim3(256), 0, stream, res,
+  hipLaunchKernelGGL((HcCombineHgnKernel<false, false, true>), dim3(n_tokens, 4), dim3(256), 0, stream, res,
                      nullptr, block_out, nullptr, 0u, gamma, nullptr, hidden, eps, w_pre, xn16);
   return true;
 }
@@ -7641,8 +7646,14 @@ __global__ __launch_bounds__(256) void HgnDecodeUpMixKernel(
 
 bool HgnDecodeDown(const void* down, const void* inject, const std::uint16_t* xn, float* lo,
                    float* w_out, std::uint32_t n, std::uint32_t act_rows, std::uint32_t w_rows,
-                   std::uint32_t K, float c, hipStream_t stream) {
+                   std::uint32_t K, float c, hipStream_t stream, bool inject_f32) {
   if (act_rows % 4 != 0 || K % 512 != 0 || (w_rows != 0 && inject == nullptr)) return false;
+  // Up to 8 tokens: the batched kernel (bit for bit the same per token). It
+  // writes bf16 activations that only the batched up multiply reads, so
+  // below 9 tokens both must take the batched form.
+  if (n <= 8)
+    return HgnDecodeDownBatch(down, inject, xn, lo, w_out, n, act_rows, w_rows, K, c, stream, inject_f32);
+  if (inject_f32 && w_rows != 0) return false;  // F32 weight rows: batched kernel only
   hipLaunchKernelGGL(HgnDecodeDownKernel, dim3(act_rows / 4 + w_rows, n), dim3(256), 0, stream,
                      static_cast<const std::uint8_t*>(down), static_cast<const std::uint8_t*>(inject),
                      xn, lo, w_out, act_rows, w_rows, K, c);
@@ -7653,8 +7664,235 @@ bool HgnDecodeUpMix(const void* up, const float* lo, const std::uint16_t* xn, fl
                     __half* mixed_half, std::uint32_t n, std::uint32_t hidden, std::uint32_t R,
                     hipStream_t stream) {
   if (hidden % 4 != 0 || R % 32 != 0 || R / 32 > 16 || R > 1024) return false;
+  if (n <= 8) return HgnDecodeUpMixBatch(up, lo, xn, mixed, mixed_half, n, hidden, R, stream);
   hipLaunchKernelGGL(HgnDecodeUpMixKernel, dim3(hidden / 4, n), dim3(256), 0, stream,
                      static_cast<const std::uint8_t*>(up), lo, xn, mixed, mixed_half, hidden, R);
+  return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// Batched forms (2 to 8 tokens a launch): each workgroup decodes a 32-input
+// chunk of its weight row once, with vector loads, and applies it to every
+// token of the batch. A token's arithmetic is exactly the one-token kernels'
+// (same weight decode and bf16 rounding, the same 16 dot steps from zero per
+// chunk, the same chunk order per lane and the same halvings), so a verify
+// batch gives the one-token results bit for bit.
+// ---------------------------------------------------------------------------
+typedef std::uint32_t HgnU32x4 __attribute__((ext_vector_type(4)));
+
+template <int T>
+__device__ __forceinline__ void HgnChunkBatch(const std::uint8_t* row, std::uint32_t K,
+                                              std::uint32_t k0, const std::uint16_t* x,
+                                              std::size_t x_stride, int n, float (&out)[T]) {
+  const HgnU32x4 lo = *reinterpret_cast<const HgnU32x4*>(row + k0 / 2);
+  const uint2 hi = *reinterpret_cast<const uint2*>(row + K / 2 + k0 / 4);
+  const auto* rec = reinterpret_cast<const __half*>(row + K / 2 + K / 4) + (k0 / 64) * 2;
+  const float sc = __half2float(rec[0]), bi = __half2float(rec[1]);
+  std::uint32_t w[16];
+#pragma unroll
+  for (int p = 0; p < 16; ++p) {
+    const std::uint32_t byte = (lo[p >> 2] >> ((p & 3) * 8)) & 0xFFu;
+    std::uint32_t bits[2];
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      const int j = 2 * p + e;  // value within the chunk
+      const std::uint32_t h2 = ((j < 16 ? hi.x : hi.y) >> (2 * (j & 15))) & 0x3u;
+      const std::uint32_t code = ((byte >> (4 * e)) & 0xFu) | (h2 << 4);
+      const float v = __fmaf_rn(static_cast<float>(code), sc, bi);
+      bits[e] = __float_as_uint(HgnBf16(v)) >> 16;
+    }
+    w[p] = bits[0] | (bits[1] << 16);
+  }
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    if (t >= n) break;
+    const HgnU32x4* xp = reinterpret_cast<const HgnU32x4*>(x + static_cast<std::size_t>(t) * x_stride + k0);
+    std::uint32_t xw[16];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const HgnU32x4 v = xp[q];
+      xw[4 * q] = v.x; xw[4 * q + 1] = v.y; xw[4 * q + 2] = v.z; xw[4 * q + 3] = v.w;
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int p = 0; p < 16; ++p) {
+      const std::uint32_t wv = w[p], xv = xw[p];
+      acc = __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(HgnBf16x2, wv), __builtin_bit_cast(HgnBf16x2, xv), acc,
+                                            false);
+    }
+    out[t] = acc;
+  }
+}
+
+// F32 stream-weight rows (their stored format in this model): 32 inputs per
+// chunk, multiply-adds in f32 from zero in input order, the same for every
+// token. (The spec describes q6g64 rows; no halogen order is known for F32.)
+template <int T>
+__device__ __forceinline__ void HgnChunkBatchF32(const float* row, std::uint32_t k0, const std::uint16_t* x,
+                                                 std::size_t x_stride, int n, float (&out)[T]) {
+  float w[32];
+#pragma unroll
+  for (int q = 0; q < 8; ++q) {
+    const float4 v = reinterpret_cast<const float4*>(row + k0)[q];
+    w[4 * q] = v.x; w[4 * q + 1] = v.y; w[4 * q + 2] = v.z; w[4 * q + 3] = v.w;
+  }
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    if (t >= n) break;
+    const HgnU32x4* xp = reinterpret_cast<const HgnU32x4*>(x + static_cast<std::size_t>(t) * x_stride + k0);
+    std::uint32_t xw[16];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const HgnU32x4 v = xp[q];
+      xw[4 * q] = v.x; xw[4 * q + 1] = v.y; xw[4 * q + 2] = v.z; xw[4 * q + 3] = v.w;
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int p = 0; p < 16; ++p) {
+      acc = __fmaf_rn(w[2 * p], __uint_as_float(xw[p] << 16), acc);
+      acc = __fmaf_rn(w[2 * p + 1], __uint_as_float(xw[p] & 0xFFFF0000u), acc);
+    }
+    out[t] = acc;
+  }
+}
+
+template <int T>
+__global__ __launch_bounds__(256) void HgnDecodeDownBatchKernel(
+    const std::uint8_t* down, const std::uint8_t* inject, const std::uint16_t* xn,
+    float* lo, float* w_out, std::uint32_t act_rows, std::uint32_t w_rows, std::uint32_t K,
+    float c, int n, int inject_f32) {
+  __shared__ float part[8][T];
+  const std::uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+  const std::size_t row_bytes = (13u * K / 16u + 15u) / 16u * 16u;
+  const std::uint32_t act_blocks = act_rows / 4;
+  float p[T], ch[T];
+#pragma unroll
+  for (int t = 0; t < T; ++t) p[t] = 0.0f;
+  const bool act = blockIdx.x < act_blocks;
+  std::uint32_t r, chunks, base;
+  const std::uint8_t* row;
+  if (act) {
+    r = blockIdx.x * 4 + wave / 2;
+    row = down + r * row_bytes;
+    chunks = K / 2 / 32;
+    base = (wave & 1u) * (K / 2);
+  } else {
+    r = blockIdx.x - act_blocks;
+    if (r >= w_rows) return;
+    row = inject + r * (inject_f32 ? static_cast<std::size_t>(K) * 4 : row_bytes);
+    chunks = K / 8 / 32;
+    base = wave * (K / 8);
+  }
+  const bool f32_row = !act && inject_f32;
+  for (std::uint32_t k = lane; k < chunks; k += 32) {
+    if (f32_row)
+      HgnChunkBatchF32<T>(reinterpret_cast<const float*>(row), base + k * 32, xn, K, n, ch);
+    else
+      HgnChunkBatch<T>(row, K, base + k * 32, xn, K, n, ch);
+#pragma unroll
+    for (int t = 0; t < T; ++t) p[t] = __fadd_rn(p[t], ch[t]);
+  }
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    p[t] = HgnWaveHalve32(p[t]);
+    if (lane == 0) part[wave][t] = p[t];
+  }
+  __syncthreads();
+  if (act) {
+    const int t = static_cast<int>(threadIdx.x) / 4, i = threadIdx.x & 3;
+    if (t < n) {
+      const std::uint32_t rr = blockIdx.x * 4 + i;
+      const float total = __fadd_rn(__fadd_rn(0.0f, part[2 * i][t]), part[2 * i + 1][t]);
+      const float a = __fmul_rn(HgnBf16(total), c);
+      // bf16 bits (the value is bf16 already): the batched up multiply reads them directly.
+      reinterpret_cast<std::uint16_t*>(lo)[static_cast<std::size_t>(t) * act_rows + rr] =
+          static_cast<std::uint16_t>(__float_as_uint(HgnBf16(__fdiv_rn(a, HgnSigmoidDen(a)))) >> 16);
+    }
+  } else if (static_cast<int>(threadIdx.x) < n) {
+    const int t = threadIdx.x;
+    float total = 0.0f;
+    for (int s = 0; s < 8; ++s) total = __fadd_rn(total, part[s][t]);
+    const float a = __fmul_rn(HgnBf16(total), c);
+    w_out[static_cast<std::size_t>(t) * w_rows + r] = 2.0f * __fdiv_rn(1.0f, HgnSigmoidDen(a));
+  }
+}
+
+template <int T>
+__global__ __launch_bounds__(256) void HgnDecodeUpMixBatchKernel(
+    const std::uint8_t* up, const float* lo, const std::uint16_t* xn, float* mixed,
+    __half* mixed_half, std::uint32_t hidden, std::uint32_t R, int n) {
+  __shared__ float a_s[T][4][4];
+  // The activations are bf16 bits (HgnDecodeDownBatchKernel), read directly.
+  const auto* lo16 = reinterpret_cast<const std::uint16_t*>(lo);
+  const std::uint32_t hl = threadIdx.x >> 4;
+  const std::uint32_t l16 = threadIdx.x & 15u;
+  const std::uint32_t pos = blockIdx.x * 4 + (hl >> 2), s = hl & 3u;
+  const std::size_t row_bytes = (13u * R / 16u + 15u) / 16u * 16u;
+  const std::uint8_t* row = up + (s * hidden + pos) * row_bytes;
+  const std::uint32_t n_chunks = R / 32;
+  float v[T];
+#pragma unroll
+  for (int t = 0; t < T; ++t) v[t] = 0.0f;
+  if (l16 < n_chunks) HgnChunkBatch<T>(row, R, l16 * 32, lo16, R, n, v);
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+#pragma unroll
+    for (int h = 8; h > 0; h >>= 1) v[t] = __fadd_rn(v[t], __shfl_down(v[t], h, 16));
+    if (l16 == 0) a_s[t][hl >> 2][s] = HgnBf16(v[t]);
+  }
+  __syncthreads();
+  const int t = static_cast<int>(threadIdx.x) / 4, i = threadIdx.x & 3;
+  if (t < n) {
+    const std::uint32_t p = blockIdx.x * 4 + i;
+    float acc = 0.0f;
+    for (std::uint32_t ss = 0; ss < 4; ++ss) {
+      const float g = HgnBf16(__fdiv_rn(1.0f, HgnSigmoidDen(a_s[t][i][ss])));
+      const float nv = __uint_as_float(static_cast<std::uint32_t>(
+                                           xn[static_cast<std::size_t>(t) * 4 * hidden + ss * hidden + p])
+                                       << 16);
+      acc = __fmaf_rn(nv, g, acc);
+    }
+    const float m = HgnBf16(acc * 0.25f);
+    mixed[static_cast<std::size_t>(t) * hidden + p] = m;
+    if (mixed_half != nullptr) mixed_half[static_cast<std::size_t>(t) * hidden + p] = __float2half_rn(m);
+  }
+}
+
+bool HgnDecodeDownBatch(const void* down, const void* inject, const std::uint16_t* xn, float* lo,
+                        float* w_out, std::uint32_t n, std::uint32_t act_rows, std::uint32_t w_rows,
+                        std::uint32_t K, float c, hipStream_t stream, bool inject_f32) {
+  if (n < 1 || n > 8 || act_rows % 4 != 0 || K % 256 != 0 || w_rows > 8) return false;
+  const dim3 grid(act_rows / 4 + w_rows);
+  const auto* d = static_cast<const std::uint8_t*>(down);
+  const auto* in = static_cast<const std::uint8_t*>(inject);
+  if (n <= 2)
+    hipLaunchKernelGGL(HgnDecodeDownBatchKernel<2>, grid, dim3(256), 0, stream, d, in, xn, lo, w_out, act_rows,
+                       w_rows, K, c, static_cast<int>(n), inject_f32 ? 1 : 0);
+  else if (n <= 4)
+    hipLaunchKernelGGL(HgnDecodeDownBatchKernel<4>, grid, dim3(256), 0, stream, d, in, xn, lo, w_out, act_rows,
+                       w_rows, K, c, static_cast<int>(n), inject_f32 ? 1 : 0);
+  else
+    hipLaunchKernelGGL(HgnDecodeDownBatchKernel<8>, grid, dim3(256), 0, stream, d, in, xn, lo, w_out, act_rows,
+                       w_rows, K, c, static_cast<int>(n), inject_f32 ? 1 : 0);
+  return true;
+}
+
+bool HgnDecodeUpMixBatch(const void* up, const float* lo, const std::uint16_t* xn, float* mixed,
+                         __half* mixed_half, std::uint32_t n, std::uint32_t hidden, std::uint32_t R,
+                         hipStream_t stream) {
+  if (n < 1 || n > 8 || hidden % 4 != 0 || R % 32 != 0 || R / 32 > 16 || R > 1024) return false;
+  const dim3 grid(hidden / 4);
+  const auto* u = static_cast<const std::uint8_t*>(up);
+  if (n <= 2)
+    hipLaunchKernelGGL(HgnDecodeUpMixBatchKernel<2>, grid, dim3(256), 0, stream, u, lo, xn, mixed, mixed_half,
+                       hidden, R, static_cast<int>(n));
+  else if (n <= 4)
+    hipLaunchKernelGGL(HgnDecodeUpMixBatchKernel<4>, grid, dim3(256), 0, stream, u, lo, xn, mixed, mixed_half,
+                       hidden, R, static_cast<int>(n));
+  else
+    hipLaunchKernelGGL(HgnDecodeUpMixBatchKernel<8>, grid, dim3(256), 0, stream, u, lo, xn, mixed, mixed_half,
+                       hidden, R, static_cast<int>(n));
   return true;
 }
 
