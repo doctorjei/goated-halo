@@ -230,24 +230,32 @@ __host__ __device__ inline bool ShareExperts(int n_tokens, int n_slots) {
 // batch too large for the scan) every slot owns itself.
 __device__ __forceinline__ int ExpertMembers(const std::int32_t* ids, int slot, int n_slots,
                                              int n_tokens, int* members) {
-  __shared__ std::int32_t sid[kMaxScanSlots];
+  // Every thread checks one slot (n_slots <= kMaxScanSlots == kThreads): one
+  // block-wide vote finds whether an earlier slot owns this expert, and wave
+  // ballots with prefix counts place the members in ascending slot order (the
+  // order a serial scan gives), with no single thread looping over the slots.
   __shared__ int count;
+  __shared__ int wave_count[kThreads / kWave];
   if (!ShareExperts(n_tokens, n_slots)) {
     if (threadIdx.x == 0) members[0] = slot;
     __syncthreads();
     return 1;
   }
-  for (int j = threadIdx.x; j < n_slots; j += blockDim.x) sid[j] = ids[j];
+  const int j = static_cast<int>(threadIdx.x);
+  const std::int32_t e = ids[slot];
+  const bool match = j < n_slots && ids[j] == e;
+  if (__syncthreads_or(match && j < slot)) return 0;  // an earlier slot owns it
+  const unsigned long long ballot = __ballot(match);
+  const int lane = j & (kWave - 1), wave = j / kWave;
+  if (lane == 0) wave_count[wave] = __popcll(ballot);
   __syncthreads();
-  if (threadIdx.x == 0) {
-    const std::int32_t e = sid[slot];
-    int n = 0;
-    for (int j = 0; j < n_slots; ++j) {
-      if (sid[j] != e) continue;
-      if (j < slot) { n = 0; break; }
-      members[n++] = j;
-    }
-    count = n;
+  int offset = 0;
+  for (int w = 0; w < wave; ++w) offset += wave_count[w];
+  if (match) members[offset + __popcll(ballot & ((1ull << lane) - 1ull))] = j;
+  if (j == 0) {
+    int total = 0;
+    for (int w = 0; w < kThreads / kWave; ++w) total += wave_count[w];
+    count = total;
   }
   __syncthreads();
   return count;
@@ -863,6 +871,83 @@ __device__ __forceinline__ void DownMembers(const DownArgs& a, int expert, int t
   }
 }
 
+// Verify batches (up to kBatchMembers member slots): the same down products
+// as DownMembers, but every member's input is staged in one pass, the dots run
+// back to back with no barrier between them, and the member tokens' arrivals
+// are counted after one fence. Each slot's products, sums and partial output
+// are unchanged, and the combine reads the partials in its fixed order, so
+// results are identical.
+constexpr int kBatchMembers = 8;
+template <int NB, bool kSplitInput>
+__device__ __forceinline__ void DownMembersBatch(const DownArgs& a, int expert, int tile, int half,
+                                                 const int* members, int n_mem,
+                                                 _Float16 (*xh)[NB * 128], _Float16 (*xl)[NB * 128]) {
+  constexpr int kIn = NB * 128;
+  const int tiles = a.hidden / 128;
+  const int per_tile = a.used * 2;
+  const int tid = threadIdx.x;
+  const int lane_row = tid >> 2;
+  const int q = tid & 3;
+  const int row = tile * 128 + half * 64 + lane_row;
+  const std::size_t row_codes = static_cast<std::size_t>(NB) * 64;
+  const std::size_t exp_rows = static_cast<std::size_t>(a.hidden);
+  const std::uint8_t* codes_row =
+      a.down + (static_cast<std::size_t>(expert) * exp_rows + row) * row_codes;
+  const __half* scales_row =
+      reinterpret_cast<const __half*>(a.down + a.n_experts * exp_rows * row_codes) +
+      (static_cast<std::size_t>(expert) * exp_rows + row) * NB;
+
+  u32x4 c[NB];
+#pragma unroll
+  for (int b = 0; b < NB; ++b)
+    c[b] = __builtin_nontemporal_load(
+        reinterpret_cast<const u32x4*>(codes_row + b * 64 + q * 16));
+  // Stage every member's down input (already rotated by gate+up's finisher).
+  for (int i = tid; i < n_mem * kIn; i += kThreads) {
+    const int m = i / kIn, v = i % kIn;
+    StageValue<kSplitInput>(xh[m], xl[m], v,
+                            a.down_in[static_cast<std::size_t>(members[m]) * kIn + v]);
+  }
+  __syncthreads();
+#pragma unroll 1
+  for (int m = 0; m < n_mem; ++m) {
+#pragma unroll
+    for (int b = 0; b < NB; ++b) asm volatile("" : "+v"(c[b]));
+    float acc = 0.0f;
+#pragma unroll
+    for (int b = 0; b < NB; ++b)
+      acc = fmaf(DotQuarter<kSplitInput>(c[b], xh[m] + b * 128, xl[m] + b * 128, q),
+                 __half2float(scales_row[b]), acc);
+    acc += __shfl_xor(acc, 1, kWave);
+    acc += __shfl_xor(acc, 2, kWave);
+    float* part = a.down_part + static_cast<std::size_t>(members[m]) * a.hidden;
+    if (q == 0) part[row] = acc;
+  }
+  // One arrival per member token's tile, all after one fence.
+  __shared__ unsigned last_mask;
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    unsigned mask = 0u;
+    for (int m = 0; m < n_mem; ++m) {
+      unsigned* counter = a.counters + (members[m] / a.used) * tiles + tile;
+      const unsigned old = atomicAdd(counter, 1u);
+      if (old == static_cast<unsigned>(per_tile) - 1u) {
+        mask |= 1u << m;
+        atomicExch(counter, 0u);
+      }
+    }
+    last_mask = mask;
+  }
+  __syncthreads();
+  const unsigned mask = last_mask;
+  if (mask == 0u) return;
+  __threadfence();
+  if (tid >= kWave) return;
+  for (int m = 0; m < n_mem; ++m)
+    if (mask & (1u << m)) Combine(a, members[m] / a.used, tile);
+}
+
 template <int NB, bool kSplitInput>
 __global__ __launch_bounds__(kThreads) void DownShareKernel(DownArgs a) {
   constexpr int kIn = NB * 128;
@@ -882,6 +967,18 @@ __global__ __launch_bounds__(kThreads) void DownShareKernel(DownArgs a) {
   __shared__ int members[kMaxMembers];
   const int n_mem = ExpertMembers(a.ids, slot, n_tokens * a.used, n_tokens, members);
   if (n_mem == 0) return;
+  // Batched members only where their staged inputs fit in 40 KiB (the
+  // model's 640-input down matrix: 10 KiB).
+  constexpr bool kBatch = kBatchMembers * kIn * 2 * (kSplitInput ? 2 : 1) <= 40960;
+  if constexpr (kBatch) {
+    if (n_mem <= kBatchMembers) {
+      __shared__ __attribute__((aligned(16))) _Float16 xh8[kBatchMembers][kIn];
+      __shared__ __attribute__((aligned(16))) _Float16 xl8[kSplitInput ? kBatchMembers : 1][kSplitInput ? kIn : 8];
+      DownMembersBatch<NB, kSplitInput>(a, a.ids[slot], tile, half, members, n_mem, xh8,
+                                        reinterpret_cast<_Float16 (*)[kIn]>(&xl8[0][0]));
+      return;
+    }
+  }
   DownMembers<NB, kSplitInput>(a, a.ids[slot], tile, half, members, n_mem, xh, xl);
 }
 
