@@ -9137,8 +9137,10 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
     return false;
   // Wide batches reuse each staged fragment across twice the rows and
   // tokens (router 0.61 to 0.52 ms, GDN alpha/beta 0.14 to 0.09 ms at 4,096
-  // tokens). Every output keeps its two K16 chains in K order.
-  if (batch >= 1024) {
+  // tokens). Every output keeps its two K16 chains in K order, so the tile
+  // choice changes no value. From 256 tokens (was 1,024): at 594 tokens the
+  // 64 x 64 tiles cost about 1.5 times the wide tiles per token.
+  if (batch >= 256) {
     // Tile-order groups (which output tiles run back to back; same values):
     // 256 tokens for shallow K (hyper-connection up 10,240 x 320: 1.30 ->
     // 0.68 ms at 2,304 tokens), 512 for narrow deep shapes (hc down
