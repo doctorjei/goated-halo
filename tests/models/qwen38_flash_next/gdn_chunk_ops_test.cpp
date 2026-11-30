@@ -186,16 +186,23 @@ int main() {
     return 77;
   }
   int fails = 0;
-  for (std::uint32_t n : {16u, 37u, 100u, 1024u, 2304u}) {
+  // Sizes include passes whose padded last chunk is mostly empty (9, 17)
+  // and long prompt passes (4,096 and 7,085 tokens).
+  for (std::uint32_t n : {9u, 16u, 17u, 37u, 100u, 1024u, 2304u, 4096u, 7085u}) {
     const Inputs in(n);
-    const int reps = n >= 1024 ? 3 : 1;
+    const int reps = n >= 1024 && n <= 2304 ? 3 : 1;
     const Result tok = Run(in, false, reps);
     const Result chk = Run(in, true, reps);
     const double eo = WorstOverRms(tok.out, chk.out);
     const double es = WorstOverRms(tok.state, chk.state);
     std::printf("n=%5u  output err/rms %.3e  state err/rms %.3e  token %.3f ms  chunked %.3f ms\n", n, eo, es,
                 tok.ms, chk.ms);
-    (void)eo;  // f32 token inputs vs bf16 chunk inputs: informational
+    // f32 token inputs vs bf16 chunk inputs differ (informational), but
+    // the results must be finite and of the same size.
+    if (!(eo < 1.0 && es < 1.0)) {
+      std::printf("FAIL: chunked result not finite or far off at n=%u\n", n);
+      ++fails;
+    }
   }
   // Both routes on the same bf16 convolved rows: the recurrence arithmetic
   // alone (half-precision operands, chunked order) separates them.
