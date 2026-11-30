@@ -8864,10 +8864,11 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
                                  : m <= 512 && k >= 8192    ? 512u
                                  : m == 10240 && k == 2560 ? 1024u
                                                            : 0u;
-    if (!strided && m <= 512 && k >= 8192) {
-      // Narrow deep shapes (hyper-connection down, 320 x 10,240): 64-token
-      // tiles double the workgroups (54 -> 108 at 2,304 tokens) and waves of
-      // 32 rows x 32 tokens; outputs bit-identical, 0.94 -> 0.80 ms.
+    if (!strided && m <= 640) {
+      // Narrow shapes (hyper-connection down 320 x 10,240; the 640- and
+      // 512-row projections): 64-token tiles double the workgroups (54 ->
+      // 108, 90 -> 180 at 2,304 tokens) and waves of 32 rows x 32 tokens;
+      // outputs bit-identical. hc down 0.94 -> 0.80 ms.
       hipLaunchKernelGGL(
           (DenseF16GEMMKernel<128, 64, 2, 4, 2, 1, false, false, false, true>),
           dim3((batch + 63) / 64, (m + 127) / 128), dim3(kThreads), 0, stream,
