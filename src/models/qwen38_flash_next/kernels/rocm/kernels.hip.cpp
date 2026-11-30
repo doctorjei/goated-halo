@@ -9272,8 +9272,25 @@ __device__ __forceinline__ std::uint16_t GdnHalfBits(float x) {
   return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(x));
 }
 
-// 192 registers per lane (as halogen): two 8-wave workgroups then share a
-// CU, so all 48 heads run at once on a 40-CU device (at 256 the 41st waits).
+// Buffer view of a whole array (gfx11 descriptor, no range limit): a load's
+// address is the scalar base plus a uniform byte offset (SGPR) plus a 32-bit
+// per-lane byte offset, so per-chunk addresses need no 64-bit lane pointers.
+__device__ __forceinline__ __amdgpu_buffer_rsrc_t GdnRsrc(const void* p) {
+  return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(p), 0, -1, 0x31004000);
+}
+__device__ __forceinline__ float GdnBufF32(__amdgpu_buffer_rsrc_t r, std::uint32_t voff, std::uint32_t soff) {
+  return __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(r, voff, soff, 0));
+}
+__device__ __forceinline__ float4 GdnBufF32x4(__amdgpu_buffer_rsrc_t r, std::uint32_t voff, std::uint32_t soff) {
+  const auto v = __builtin_amdgcn_raw_buffer_load_b128(r, voff, soff, 0);
+  return make_float4(__uint_as_float(v[0]), __uint_as_float(v[1]), __uint_as_float(v[2]), __uint_as_float(v[3]));
+}
+
+// Register budget: the state tile (64 per lane) plus phase 5's products is
+// the peak, so nothing else may live across phase 5 (the next chunk's q and
+// k are parked in shared memory first). Shared memory (33 KB per workgroup)
+// then limits a WGP to three workgroups, which still runs all 48 heads at
+// once on 20 WGPs; the 192 cap is not binding at that occupancy.
 template<GdnOutput kOutput>
 __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__ void GdnChunkKernel(
     const float* conv_out, const float* alpha_beta, const float* a, const float* dt,
@@ -9286,15 +9303,20 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__ void Gdn
   constexpr int LD = d + 8;  // 272-byte rows of 128 16-bit values
   constexpr int LT = C + 8;  // 48-byte rows of 16 16-bit values
   const int h = blockIdx.x;
-  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  // The wave index is uniform: in a scalar register, wave-indexed rows and
+  // branches stay scalar instead of costing lane registers.
+  const int tid = threadIdx.x, lane = tid & 31, wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int half = lane >> 4, l16 = lane & 15;
   const int kh = h % static_cast<int>(k_heads);
   const int channels = 2 * static_cast<int>(k_heads) * d + static_cast<int>(v_heads) * d;
   const int n = static_cast<int>(n_tokens);
   // Shared memory: the nine regions of spec d1 table 4.2 (28,864 bytes).
   __shared__ __attribute__((aligned(16))) std::uint16_t s_k[C][LD];  // keys, bf16
-  __shared__ __attribute__((aligned(16))) std::uint16_t s_q[C][LD];  // queries: bf16, then half 16 r_q q
+  // Queries, two buffers by chunk parity: bf16, then half 16 r_q q. The
+  // next chunk's are parked in the other buffer during phase 5.
+  __shared__ __attribute__((aligned(16))) std::uint16_t s_qb[2][C][LD];
   __shared__ float s_b[C], s_G[C], s_d[C], s_e[C], s_rk[C], s_fw[C], s_rq[C];
+  __shared__ float s_pg[C], s_pb[C];  // raw gates of the chunk in phase 1 (0 past the end)
   __shared__ float s_A[C][C];
   __shared__ __attribute__((aligned(16))) _Float16 s_P[C][LT];
   __shared__ __attribute__((aligned(16))) _Float16 s_kdT[d][LT];
@@ -9312,6 +9334,8 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__ void Gdn
     for (int e = 0; e < 8; ++e)
       S[t][e] = 256.0f * state[(static_cast<std::size_t>(h) * d + col) * d + 16 * t + 2 * e + half];
   const float a_h = a[h], dt_h = dt[h];
+  const __amdgpu_buffer_rsrc_t conv_rsrc = GdnRsrc(conv_out);
+  const __amdgpu_buffer_rsrc_t gate_rsrc = GdnRsrc(alpha_beta);
 
   // Next chunk's q and k: position tid / 16, values 8 (tid % 16) .. + 7.
   // Held as bf16 pairs (halogen's inputs are bf16; rounding at fetch is the
@@ -9322,10 +9346,13 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__ void Gdn
   };
   const auto fetch_qk = [&](int cc, int pi, int pj) {
     const int tok = cc * C + pi;
-    const float* row = conv_out + static_cast<std::size_t>(min(tok, n - 1)) * channels;
-    const float4* q4 = reinterpret_cast<const float4*>(row + kh * d + pj);
-    const float4* k4 = reinterpret_cast<const float4*>(row + (static_cast<int>(k_heads) + kh) * d + pj);
-    const float4 qa = q4[0], qb = q4[1], ka = k4[0], kb = k4[1];
+    // Row min(tok, n - 1): uniform chunk offset plus this lane's row in it.
+    const std::uint32_t soff = static_cast<std::uint32_t>(cc * C * channels) * 4u;
+    const std::uint32_t qoff =
+        static_cast<std::uint32_t>(min(pi, n - 1 - cc * C) * channels + kh * d + pj) * 4u;
+    const std::uint32_t koff = qoff + static_cast<std::uint32_t>(k_heads) * d * 4u;
+    const float4 qa = GdnBufF32x4(conv_rsrc, qoff, soff), qb = GdnBufF32x4(conv_rsrc, qoff + 16u, soff);
+    const float4 ka = GdnBufF32x4(conv_rsrc, koff, soff), kb = GdnBufF32x4(conv_rsrc, koff + 16u, soff);
     const bool live = tok < n;
     const float qv[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
     const float kv[8] = {ka.x, ka.y, ka.z, ka.w, kb.x, kb.y, kb.z, kb.w};
@@ -9335,27 +9362,33 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__ void Gdn
       pk[j] = live ? pack2(kv[2 * j], kv[2 * j + 1]) : 0u;
     }
   };
-  // Next chunk's raw gates: wave 0, lane = position.
+  // Next chunk's raw gates: wave 7 (idle in phase 2), lane = position;
+  // requested in phase 1, parked in shared memory in phase 2.
+  constexpr int kGateWave = 7;
   float pg = 0.0f, pb = 0.0f;
   bool plive = false;
   const auto fetch_gates = [&](int cc) {
-    if (wave == 0 && lane < C) {
+    if (wave == kGateWave && lane < C) {
       const int tok = cc * C + lane;
       plive = tok < n;
-      const std::size_t gi = static_cast<std::size_t>(min(tok, n - 1)) * 2 * v_heads + h;
-      pg = alpha_beta[gi];
-      pb = alpha_beta[gi + v_heads];
+      const std::uint32_t soff = static_cast<std::uint32_t>(cc * C) * 2u * v_heads * 4u;
+      const std::uint32_t goff =
+          (static_cast<std::uint32_t>(min(lane, n - 1 - cc * C)) * 2u * v_heads + h) * 4u;
+      pg = GdnBufF32(gate_rsrc, goff, soff);
+      pb = GdnBufF32(gate_rsrc, goff + v_heads * 4u, soff);
     }
   };
   // This chunk's values, this lane's column, positions 0..15.
   std::uint32_t pv[C / 2];
   const auto fetch_v = [&](int cc, int col) {
-    const float* vp = conv_out + (2 * static_cast<int>(k_heads) + h) * d + col;
+    const std::uint32_t voff = static_cast<std::uint32_t>((2 * static_cast<int>(k_heads) + h) * d + col) * 4u;
 #pragma unroll
     for (int i = 0; i < C; i += 2) {
       const int tok = cc * C + i;
-      const float x = tok < n ? vp[static_cast<std::size_t>(tok) * channels] : 0.0f;
-      const float y = tok + 1 < n ? vp[static_cast<std::size_t>(tok + 1) * channels] : 0.0f;
+      const std::uint32_t s0 = static_cast<std::uint32_t>(tok * channels) * 4u;
+      const std::uint32_t s1 = s0 + static_cast<std::uint32_t>(channels) * 4u;
+      const float x = tok < n ? GdnBufF32(conv_rsrc, voff, s0) : 0.0f;
+      const float y = tok + 1 < n ? GdnBufF32(conv_rsrc, voff, s1) : 0.0f;
       pv[i / 2] = pack2(x, y);
     }
   };
@@ -9385,8 +9418,41 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__ void Gdn
     }
   };
 
+  // Parks the fetched q and k rows (bf16) and their inverse norms in shared
+  // memory: q into buffer qbuf, k into s_k.
+  const auto park_qk = [&](std::uint16_t (*qbuf)[LD], int pi, int pj) {
+    float qs = 0.0f, ks = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const std::uint16_t qbits = static_cast<std::uint16_t>(pq[j / 2] >> (16 * (j & 1)));
+      const std::uint16_t kbits = static_cast<std::uint16_t>(pk[j / 2] >> (16 * (j & 1)));
+      const float qb = GdnBf16Value(qbits), kb = GdnBf16Value(kbits);
+      qbuf[pi][pj + j] = qbits;
+      s_k[pi][pj + j] = kbits;
+      qs = j == 0 ? qb * qb : __builtin_fmaf(qb, qb, qs);
+      ks = j == 0 ? kb * kb : __builtin_fmaf(kb, kb, ks);
+    }
+    qs = GdnXorAdd<1>(qs);
+    ks = GdnXorAdd<1>(ks);
+    qs = GdnXorAdd<2>(qs);
+    ks = GdnXorAdd<2>(ks);
+    qs = GdnXorAdd<4>(qs);
+    ks = GdnXorAdd<4>(ks);
+    qs = GdnXorAdd<8>(qs);
+    ks = GdnXorAdd<8>(ks);
+    if ((pj >> 3) == 0) {
+      s_rk[pi] = rsqrtf(ks + eps);
+      s_rq[pi] = rsqrtf(qs + eps) * rsqrtf(static_cast<float>(d));
+    }
+  };
   fetch_qk(0, tid >> 4, (tid & 15) * 8);
+  park_qk(s_qb[0], tid >> 4, (tid & 15) * 8);
   fetch_gates(0);
+  if (wave == kGateWave && lane < C) {
+    s_pg[lane] = plive ? pg : 0.0f;
+    s_pb[lane] = plive ? pb : 0.0f;
+  }
+  __syncthreads();
   const int n_chunks = (n + C - 1) / C;
 #ifdef GUFO_GDN_CHUNK_PROFILE
   unsigned long long prof_t = __builtin_readcyclecounter();
@@ -9400,36 +9466,13 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__ void Gdn
     asm volatile("" : "+v"(tid_o));
     const int lane = tid_o & 31, half = lane >> 4, l16 = lane & 15;
     const int col = 16 * wave + l16, pi = tid_o >> 4, pj = (tid_o & 15) * 8;
+    std::uint16_t (*const s_q)[LD] = s_qb[c & 1];
     // ---- Phase 1 ----
+    if (c + 1 < n_chunks) fetch_gates(c + 1);
     fetch_v(c, col);
-    {
-      float qs = 0.0f, ks = 0.0f;
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const std::uint16_t qbits = static_cast<std::uint16_t>(pq[j / 2] >> (16 * (j & 1)));
-        const std::uint16_t kbits = static_cast<std::uint16_t>(pk[j / 2] >> (16 * (j & 1)));
-        const float qb = GdnBf16Value(qbits), kb = GdnBf16Value(kbits);
-        s_q[pi][pj + j] = qbits;
-        s_k[pi][pj + j] = kbits;
-        qs = j == 0 ? qb * qb : __builtin_fmaf(qb, qb, qs);
-        ks = j == 0 ? kb * kb : __builtin_fmaf(kb, kb, ks);
-      }
-      qs = GdnXorAdd<1>(qs);
-      ks = GdnXorAdd<1>(ks);
-      qs = GdnXorAdd<2>(qs);
-      ks = GdnXorAdd<2>(ks);
-      qs = GdnXorAdd<4>(qs);
-      ks = GdnXorAdd<4>(ks);
-      qs = GdnXorAdd<8>(qs);
-      ks = GdnXorAdd<8>(ks);
-      if ((tid & 15) == 0) {
-        s_rk[pi] = rsqrtf(ks + eps);
-        s_rq[pi] = rsqrtf(qs + eps) * rsqrtf(static_cast<float>(d));
-      }
-    }
     if (wave == 0) {
-      const bool live = lane < C && plive;
-      const float g = live ? a_h * SoftplusF(pg + dt_h) : 0.0f;
+      const bool live = lane < C && t0 + lane < n;
+      const float g = live ? a_h * SoftplusF(s_pg[lane] + dt_h) : 0.0f;
       float G = 0.0f, mine = 0.0f;
 #pragma unroll
       for (int m = 0; m < C; ++m) {
@@ -9439,7 +9482,7 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__ void Gdn
       }
       if (lane < C) {
         s_G[lane] = mine;
-        s_b[lane] = live ? SigmoidF(pb) : 0.0f;
+        s_b[lane] = live ? SigmoidF(s_pb[lane]) : 0.0f;
       }
     }
     __syncthreads();
@@ -9447,7 +9490,10 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__ void Gdn
     // ---- Phase 2 ----
     if (c + 1 < n_chunks) {
       fetch_qk(c + 1, pi, pj);
-      fetch_gates(c + 1);
+      if (wave == kGateWave && lane < C) {
+        s_pg[lane] = plive ? pg : 0.0f;
+        s_pb[lane] = plive ? pb : 0.0f;
+      }
     }
     if (wave < 2) {
       // k k^T (wave 0) and q k^T (wave 1) from the unscaled bf16 rows.
@@ -9548,6 +9594,9 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__ void Gdn
     __syncthreads();
     GDN_PROF(3);
     // ---- Phase 5 ----
+    // s_k, s_rk and s_rq are not read again this chunk: park the next
+    // chunk's q and k now, so their registers are free for the products.
+    if (c + 1 < n_chunks) park_qk(s_qb[(c + 1) & 1], pi, pj);
     {
       v8f WS = {}, QS = {};
 #pragma unroll
