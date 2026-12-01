@@ -310,7 +310,7 @@ void RoundBf16InPlace(void* p, std::size_t n, bool half, hipStream_t stream);
 bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
                         std::size_t batch, std::size_t m, std::size_t k,
                         hipStream_t stream, std::size_t input_stride = 0,
-                        std::uint16_t* out16 = nullptr);
+                        std::uint16_t* out16 = nullptr, std::size_t weight_stride = 0);
 /// input_stride is in half elements; zero means k. Padded rows are supported
 /// by the wide SSM output projection (batch >= 1024, m=2560, k=6144).
 bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,

@@ -93,7 +93,7 @@ __device__ __forceinline__ int Sw(int r, int c) { return r * 128 + (c ^ ((r & 31
 __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(const std::uint32_t* __restrict__ words,
                                                              const float* __restrict__ su,
                                                              const float* __restrict__ sv, int cols,
-                                                             _Float16* __restrict__ out) {
+                                                             _Float16* __restrict__ out, int ld) {
   __shared__ _Float16 tile[128 * 128];  // 32 KiB
   const int nblk = cols / 128;
   const int band = blockIdx.x / nblk;
@@ -155,7 +155,7 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(const std::uint32_t
   for (int r = wave; r < 128; r += 8) {
     const half2_t a0 = *reinterpret_cast<const half2_t*>(&tile[Sw(r, 4 * lane)]);
     const half2_t a1 = *reinterpret_cast<const half2_t*>(&tile[Sw(r, 4 * lane + 2)]);
-    _Float16* dst = out + static_cast<std::size_t>(band * 128 + r) * cols + cb * 128 + 4 * lane;
+    _Float16* dst = out + static_cast<std::size_t>(band * 128 + r) * ld + cb * 128 + 4 * lane;
     *reinterpret_cast<half2_t*>(dst) = a0;
     *reinterpret_cast<half2_t*>(dst + 2) = a1;
   }
@@ -261,14 +261,20 @@ bool ht_decode_f16(const std::uint8_t* codes, int rows, int cols, void* out,
   return hipGetLastError() == hipSuccess;
 }
 
-bool ht_decode_rotated_f16(const std::uint8_t* codes, const float* su, const float* sv, int rows,
-                           int cols, void* out, hipStream_t stream) {
+bool ht_decode_rotated_f16_ld(const std::uint8_t* codes, const float* su, const float* sv,
+                              int rows, int cols, void* out, int ld, hipStream_t stream) {
   using namespace gufo::quant::hgn_prefill;
   if (rows <= 0 || cols <= 0 || rows % 128 != 0 || cols % 128 != 0) return false;
+  if (ld < cols || ld % 4 != 0) return false;
   const unsigned grid = static_cast<unsigned>(rows / 128) * static_cast<unsigned>(cols / 128);
   HtDecodeRotatedKernel<<<grid, 256, 0, stream>>>(
-      reinterpret_cast<const std::uint32_t*>(codes), su, sv, cols, static_cast<_Float16*>(out));
+      reinterpret_cast<const std::uint32_t*>(codes), su, sv, cols, static_cast<_Float16*>(out), ld);
   return hipGetLastError() == hipSuccess;
+}
+
+bool ht_decode_rotated_f16(const std::uint8_t* codes, const float* su, const float* sv, int rows,
+                           int cols, void* out, hipStream_t stream) {
+  return ht_decode_rotated_f16_ld(codes, su, sv, rows, cols, out, cols, stream);
 }
 
 bool ht_rotate_input_f16(const float* x, const float* su, void* out, int n_tokens,

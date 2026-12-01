@@ -2579,18 +2579,25 @@ bool Executor::WideHgnGemmHalf(const DeviceTensor& w, const __half* x_half, floa
   const int m = static_cast<int>(w.rows);
   const int k = static_cast<int>(w.cols);
   const auto* data = static_cast<const std::uint8_t*>(w.data);
+  // Decoded rows of 6,144 values are 12 KiB apart, as the padded input rows
+  // were: padding them too takes the output projection's multiply from
+  // 2.21-2.30 to 2.04-2.14 ms at 2,304 tokens (same values).
+  const int ld = w.type == GgmlType::kHT4 && k == 6144 &&
+                         std::size_t{w.rows} * (k + 32) <= wide_w16_elems_
+                     ? k + 32
+                     : k;
   const bool ok = w.type == GgmlType::kHT4
-                      ? ht_decode_rotated_f16(data, w.su, w.sv, m, k, wide_w16_, stream_)
+                      ? ht_decode_rotated_f16_ld(data, w.su, w.sv, m, k, wide_w16_, ld, stream_)
                       : q6g64_decode_f16(data, m, k, wide_w16_, stream_);
   if (!ok) {
     AssignError(error_msg, "prefill decode failed");
     return false;
   }
-  Emu(16, wide_w16_, static_cast<std::size_t>(m) * k, true, stream_);
+  Emu(16, wide_w16_, static_cast<std::size_t>(m) * ld, true, stream_);
   Emu(64, x_half, static_cast<std::size_t>(n_tokens) * (input_stride != 0 ? input_stride : k), true,
       stream_);
   if (!UnquantizedF16Gemm(wide_w16_, x_half, out, n_tokens, w.rows, w.cols, stream_,
-                          input_stride)) {
+                          input_stride, nullptr, ld != k ? static_cast<std::size_t>(ld) : 0)) {
     AssignError(error_msg, "f16 prefill GEMM refused");
     return false;
   }

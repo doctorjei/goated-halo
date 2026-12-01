@@ -35,6 +35,9 @@ bool ht_decode_f16(const std::uint8_t* codes, int rows, int cols, void* out,
 /// f16 activations). One workgroup per 128 x 128 block, 64 KiB LDS.
 bool ht_decode_rotated_f16(const std::uint8_t* codes, const float* su, const float* sv, int rows,
                            int cols, void* out, hipStream_t stream);
+/// The same with rows `ld` f16 values apart (ld >= cols, a multiple of 4).
+bool ht_decode_rotated_f16_ld(const std::uint8_t* codes, const float* su, const float* sv,
+                              int rows, int cols, void* out, int ld, hipStream_t stream);
 
 /// x' = Hn(su * x) / sqrt(128) per 128-value block, rounded to f16:
 /// x is [n_tokens][cols] f32, out [n_tokens][cols] f16.

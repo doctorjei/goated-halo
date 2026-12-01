@@ -8441,7 +8441,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     float* conv_out = nullptr, AttentionProjectionOutput attention = {},
     PassCheckpoints checkpoint_rows = {}, std::size_t input_stride = 0,
     std::uint32_t first_row_tile = 0, std::uint32_t raster_tokens = 0,
-    std::uint16_t* y16 = nullptr) {
+    std::uint16_t* y16 = nullptr, std::size_t weight_stride = 0) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   static_assert(!(kBf16 && kHalfWeights));
@@ -8513,9 +8513,12 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     // Interleave the four gate streams within the tile, without repacking
     // weights. Each group of four rows produces one mixed hidden element.
     const int weight_row = kHcMix ? (r % 4) * (m_i / 4) + r / 4 : r;
+    // 16-bit weight rows may be padded (weight_stride halves per row).
     a_ptr[p] = w_bytes +
                static_cast<std::size_t>(a_live[p] ? weight_row : (m_i - 1)) *
-                   static_cast<std::size_t>(num_kb) * (kRawWeights ? 64 : 34);
+                   (kRawWeights && weight_stride != 0
+                        ? weight_stride * 2
+                        : static_cast<std::size_t>(num_kb) * (kRawWeights ? 64 : 34));
   }
   const __half* b_ptr[kBPer];
 #pragma unroll
@@ -9129,8 +9132,10 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
 bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
                         std::size_t batch, std::size_t m, std::size_t k,
                         hipStream_t stream, std::size_t input_stride,
-                        std::uint16_t* out16) {
+                        std::uint16_t* out16, std::size_t weight_stride) {
   if (m == 0 || batch == 0 || k == 0 || k % 32 != 0)
+    return false;
+  if (weight_stride != 0 && (weight_stride < k || weight_stride % 8 != 0))
     return false;
   const bool strided = input_stride != 0 && input_stride != k;
   if (strided && (batch < 1024 || input_stride < k || input_stride % 8 != 0))
@@ -9162,7 +9167,7 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
           (DenseF16GEMMKernel<128, 64, 2, 4, 2, 1, false, false, false, true>),
           dim3((batch + 63) / 64, (m + 127) / 128), dim3(kThreads), 0, stream,
           w, x, out, batch, m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
-          AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0u, 256u, out16);
+          AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0u, 256u, out16, weight_stride);
       return true;
     }
     if (strided) {
@@ -9172,21 +9177,21 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
           (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true, false, true>),
           dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), 0, stream,
           w, x, out, batch, m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
-          AttentionProjectionOutput{}, PassCheckpoints{}, input_stride, 0u, raster, out16);
+          AttentionProjectionOutput{}, PassCheckpoints{}, input_stride, 0u, raster, out16, weight_stride);
       return true;
     }
     hipLaunchKernelGGL(
         (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true>),
         dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), 0, stream,
         w, x, out, batch, m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
-        AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0u, raster, out16);
+        AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0u, raster, out16, weight_stride);
     return true;
   }
   hipLaunchKernelGGL(
       (DenseF16GEMMKernel<64, 64, 2, 2, 4, 1, false, false, false, true>),
       dim3((batch + 63) / 64, (m + 63) / 64), dim3(kThreads), 0, stream, w, x,
       out, batch, m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
-      AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0u, 0u, out16);
+      AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0u, 0u, out16, weight_stride);
   return true;
 }
 

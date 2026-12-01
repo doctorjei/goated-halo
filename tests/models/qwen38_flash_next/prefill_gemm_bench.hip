@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -174,6 +175,55 @@ int main() {
     (void)hipFree(dx);
     (void)hipFree(d_own);
     (void)hipFree(d_lib);
+  }
+  // Row padding of the output projection (rows 12 KiB apart): input rows,
+  // weight rows, both. Outputs must be bit-identical to the unpadded run.
+  for (const Shape& s : {Shape{"out proj", 2560, 6144, 48}, Shape{"attn q+gate", 12288, 2560, 12},
+                         Shape{"shexp gate", 640, 2560, 48}}) {
+    const std::size_t kp = s.k + 32;
+    std::vector<__half> w(static_cast<std::size_t>(s.m) * kp), x(static_cast<std::size_t>(n) * kp);
+    for (auto& v : w) v = __float2half(0.02f * nd(rng));
+    for (auto& v : x) v = __float2half(nd(rng));
+    std::vector<__half> wd(static_cast<std::size_t>(s.m) * s.k), xd(static_cast<std::size_t>(n) * s.k);
+    for (int r = 0; r < s.m; ++r) std::copy_n(&w[r * kp], s.k, &wd[static_cast<std::size_t>(r) * s.k]);
+    for (int r = 0; r < n; ++r) std::copy_n(&x[r * kp], s.k, &xd[static_cast<std::size_t>(r) * s.k]);
+    __half *dw = nullptr, *dx = nullptr, *dwd = nullptr, *dxd = nullptr;
+    float* d_out = nullptr;
+    HIP_OK(hipMalloc(&dw, w.size() * 2));
+    HIP_OK(hipMalloc(&dx, x.size() * 2));
+    HIP_OK(hipMalloc(&dwd, wd.size() * 2));
+    HIP_OK(hipMalloc(&dxd, xd.size() * 2));
+    HIP_OK(hipMalloc(&d_out, static_cast<std::size_t>(n) * s.m * 4));
+    HIP_OK(hipMemcpy(dw, w.data(), w.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dwd, wd.data(), wd.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dxd, xd.data(), xd.size() * 2, hipMemcpyHostToDevice));
+    std::vector<float> ref(static_cast<std::size_t>(n) * s.m), got(ref.size());
+    using gufo::models::qwen38_flash_next::rocm::UnquantizedF16Gemm;
+    for (int v = 0; v < 4; ++v) {
+      const bool pad_x = (v & 1) != 0, pad_w = (v & 2) != 0;
+      const auto fn = [&] {
+        (void)UnquantizedF16Gemm(pad_w ? dw : dwd, pad_x ? dx : dxd, d_out, n, s.m, s.k, nullptr,
+                                 pad_x ? kp : 0, nullptr, pad_w ? kp : 0);
+      };
+      for (int i = 0; i < 3; ++i) fn();
+      HIP_OK(hipEventRecord(e0, nullptr));
+      for (int i = 0; i < 10; ++i) fn();
+      HIP_OK(hipEventRecord(e1, nullptr));
+      HIP_OK(hipEventSynchronize(e1));
+      float ms = 0;
+      HIP_OK(hipEventElapsedTime(&ms, e0, e1));
+      HIP_OK(hipMemcpy(v == 0 ? ref.data() : got.data(), d_out, ref.size() * 4, hipMemcpyDeviceToHost));
+      const bool same = v == 0 || std::memcmp(ref.data(), got.data(), ref.size() * 4) == 0;
+      std::printf("PAD %-12s input rows %s, weight rows %s: %7.3f ms  %s\n", s.name,
+                  pad_x ? "padded" : "dense ", pad_w ? "padded" : "dense ", ms / 10,
+                  same ? "same outputs" : "OUTPUTS DIFFER");
+    }
+    (void)hipFree(dw);
+    (void)hipFree(dx);
+    (void)hipFree(dwd);
+    (void)hipFree(dxd);
+    (void)hipFree(d_out);
   }
   std::printf("TOTAL per prompt token (all layers, n=%d): own %.4f ms; best of own/lib-ws0 %.4f ms; "
               "best of own/lib-ws64M %.4f ms\n",
