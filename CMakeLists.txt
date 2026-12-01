@@ -380,6 +380,8 @@ target_include_directories(gufo_diagnostics PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(gufo_diagnostics PUBLIC gufo_platform gufo_json)
 # For the fingerprint's SHA-256 (src/platform/crypto/sha256.hpp).
 target_link_libraries(gufo_diagnostics PRIVATE gufo_core)
+# `gufo diagnose` probes the NPU (src/cli/diagnose/diagnose.cpp).
+target_link_libraries(gufo_diagnostics PRIVATE gufo_npu)
 target_compile_definitions(gufo_diagnostics PRIVATE
   GUFO_REVISION="${GUFO_REVISION}")
 
@@ -1629,7 +1631,10 @@ endfunction()
   add_test(NAME gpu_queues_test COMMAND gpu_queues_test)
   set_tests_properties(gpu_queues_test PROPERTIES LABELS "cpu;diagnostics;serving")
   add_executable(linux_sysfs_test tests/runtime/diagnostics/linux_sysfs_test.cpp)
-  target_link_libraries(linux_sysfs_test PRIVATE gufo_diagnostics gufo_platform)
+  # gufo_diagnostics reports the built extensions, which only an executable defines.
+  target_sources(linux_sysfs_test PRIVATE src/cli/extension_diagnostics.cpp)
+  target_link_libraries(linux_sysfs_test PRIVATE gufo_diagnostics gufo_platform gufo_core)
+  gufo_target_extensions(linux_sysfs_test EXTENSIONS)
   add_test(NAME linux_sysfs_test COMMAND linux_sysfs_test)
   set_tests_properties(linux_sysfs_test PROPERTIES LABELS "cpu;diagnostics")
 
