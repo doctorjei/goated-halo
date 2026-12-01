@@ -9173,11 +9173,17 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
     if (strided) {
       // Padded rows (the linear-attention output written in f16 by its own
       // epilogue): the same tiles and K order, only the row addressing.
+      // The output projections (2,560 x 6,144) walk 512-token groups: in the
+      // default order a long pass re-read its activations (177 MB at 14,208
+      // tokens) for every row tile; 16.9-17.5 -> 12.3-12.7 ms at 14,208
+      // tokens, 2.10-2.29 -> 1.94-2.05 ms at 2,304 (same values).
+      const std::uint32_t strided_raster = m == 2560 && k == 6144 ? 512u : raster;
       hipLaunchKernelGGL(
           (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true, false, true>),
           dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), 0, stream,
           w, x, out, batch, m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
-          AttentionProjectionOutput{}, PassCheckpoints{}, input_stride, 0u, raster, out16, weight_stride);
+          AttentionProjectionOutput{}, PassCheckpoints{}, input_stride, 0u, strided_raster, out16,
+          weight_stride);
       return true;
     }
     hipLaunchKernelGGL(
