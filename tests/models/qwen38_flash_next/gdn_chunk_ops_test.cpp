@@ -266,5 +266,51 @@ int main() {
       ++fails;
     }
   }
+  // Checkpoints inside a chunk (37, and 41 in the same chunk): each
+  // captured state, and the outputs before it, match a pass that ends
+  // there; the rest of the pass stays close to the uncheckpointed one.
+  {
+    const std::uint32_t n = 100;
+    const Inputs in(n);
+    const Result whole = Run(in, true);
+    Buf cs(kConvState), st(kStateCount), cap0(kStateCount), cap1(kStateCount);
+    cs.up(in.conv_state);
+    st.up(in.state);
+    q::GdnCheckpoint cp{};
+    cp.count = 2;
+    cp.tokens[0] = 37;
+    cp.tokens[1] = 41;
+    cp.state[0] = cap0.p;
+    cp.state[1] = cap1.p;
+    std::vector<float> out_cp;
+    Pass(in, 0, n, true, cs, st, &out_cp, cp);
+    const auto st_cp = st.down();
+    bool ok = true;
+    for (int i = 0; i < 2; ++i) {
+      const std::uint32_t cut = cp.tokens[i];
+      Buf cs3(kConvState), st3(kStateCount);
+      cs3.up(in.conv_state);
+      st3.up(in.state);
+      std::vector<float> o;
+      // The reference walks the same parts: it keeps the earlier checkpoint.
+      Buf dummy(kStateCount);
+      q::GdnCheckpoint before{};
+      before.count = static_cast<std::uint32_t>(i);
+      before.tokens[0] = cp.tokens[0];
+      before.state[0] = dummy.p;
+      Pass(in, 0, cut, true, cs3, st3, &o, before);
+      const bool same_cp = std::memcmp((i == 0 ? cap0 : cap1).down().data(), st3.down().data(), kStateCount * 4) == 0;
+      const bool same_out = std::memcmp(o.data(), out_cp.data(), o.size() * 4) == 0;
+      std::printf("mid-chunk checkpoint at %u: state %s, outputs before it %s\n", cut,
+                  same_cp ? "identical" : "DIFFER", same_out ? "identical" : "DIFFER");
+      ok = ok && same_cp && same_out;
+    }
+    const double eo = WorstOverRms(whole.out, out_cp), es = WorstOverRms(whole.state, st_cp);
+    std::printf("mid-chunk checkpoints vs none: output err/rms %.3e  state err/rms %.3e\n", eo, es);
+    if (!ok || !(eo < 5e-2 && es < 5e-2)) {  // the same-rows tolerance above
+      std::printf("FAIL: mid-chunk checkpoint\n");
+      ++fails;
+    }
+  }
   return fails == 0 ? 0 : 1;
 }
