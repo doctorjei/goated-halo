@@ -1372,6 +1372,21 @@ __device__ __forceinline__ void LoadBlockCodes(const std::uint8_t* const codes_r
   }
 }
 
+// acc += a * b on the matrix cores (wave32 16x16x16 f16 in, f32 accumulate),
+// written as assembly on 32-bit words. Through the builtin, an A operand
+// decoded in registers was rebuilt before every instruction with a no-op
+// shift and 16-bit move per register (true16 lowering on gfx1151): 32 extra
+// vector instructions per K16 step in the prefill expert kernels, about a
+// third of their vector work. Same instruction, same results. No operand here
+// is the result of the instruction before it, the case the hardware needs a
+// wait for.
+__device__ __forceinline__ void WmmaF16(v8f& acc, const v16h& a, const v16h& b) {
+  using u32x8 = __attribute__((__vector_size__(8 * sizeof(std::uint32_t)))) std::uint32_t;
+  asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
+      : "+v"(acc)
+      : "v"(__builtin_bit_cast(u32x8, a)), "v"(__builtin_bit_cast(u32x8, b)));
+}
+
 // One 128-value block from staged input buffer `buf`: this wave's two row
 // tiles against the four token tiles.
 // RT row tiles x (8 / RT) token tiles per wave, token tiles from tbase.
@@ -1394,7 +1409,7 @@ __device__ __forceinline__ void PrefillBlock(const PrefillLds& s, int buf, const
       v16h fb;
       __builtin_memcpy(&fb, &s.b[buf][(tbase + j) * 16 + (lane & 15)][kk * 16], 32);
 #pragma unroll
-      for (int i = 0; i < RT; ++i) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fa[i], fb, acc[i][j]);
+      for (int i = 0; i < RT; ++i) WmmaF16(acc[i][j], fa[i], fb);
     }
   }
 }
@@ -1509,45 +1524,55 @@ __global__ __launch_bounds__(kThreads) void GateUpPrefillKernel(GateUpArgs a) {
     }
     __syncthreads();
   }
-  // Store: element k of lane l is row tile row 2k + l/16, token l%16.
-#pragma unroll
-  for (int i = 0; i < RT; ++i) {
-    const int r256 = (RT * wr + i) * 16 + (lane >> 4);
-    float* part = r256 < 128 ? a.gate_part : a.up_part;
-#pragma unroll
-    for (int j = 0; j < TT; ++j) {
-      const int t = (tbase + j) * 16 + (lane & 15);
-      if (t >= n_tok) continue;
-      float* p = part + static_cast<std::size_t>(a.group_slots[first + t]) * a.ff + tile * 128 + (r256 & 127);
-#pragma unroll
-      for (int k = 0; k < 8; ++k) p[2 * k] = acc[i][j][k];
-    }
-  }
-  __threadfence();
-  __syncthreads();
-  // Finisher for the 128-row tile of each token (8 tokens per wave).
+  // The workgroup holds all 128 gate and 128 up rows of its tile for its
+  // tokens; the finisher needs them per token. They pass through the input
+  // buffers' LDS (free after the loop's last barrier), 32 tokens at a time,
+  // instead of a store to global scratch and coherent reloads (about 0.2 GB
+  // of traffic per layer at 1,800 prompt tokens). Same f32 values, same
+  // finisher arithmetic. Element k of lane l is row 2k + l/16 of its row
+  // tile, token l%16.
+  constexpr int kPartStride = 260;  // floats per token row (256 + 4)
+  static_assert(32 * kPartStride * sizeof(float) <= sizeof(PrefillLds));
+  float(*xs)[kPartStride] = reinterpret_cast<float(*)[kPartStride]>(&s.b[0][0][0]);
 #pragma unroll 1
-  for (int t = wave; t < n_tok; t += kThreads / kWave) {
-    const int ms = a.group_slots[first + t];
-    float* gp = a.gate_part + static_cast<std::size_t>(ms) * a.ff + tile * 128;
-    const float* up = a.up_part + static_cast<std::size_t>(ms) * a.ff + tile * 128;
-    float g[4], u[4];
+  for (int half = 0; half * 32 < n_tok; ++half) {
+    if (half > 0) __syncthreads();  // the first half's finisher reads are done
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      g[j] = LoadPartial(gp + lane + 32 * j);
-      u[j] = LoadPartial(up + lane + 32 * j);
+    for (int i = 0; i < RT; ++i) {
+      const int r256 = (RT * wr + i) * 16 + (lane >> 4);
+#pragma unroll
+      for (int j = 0; j < TT; ++j) {
+        if (((tbase + j) >> 1) != half) continue;  // uniform: this tile's half
+        const int t = ((tbase + j) & 1) * 16 + (lane & 15);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) xs[t][r256 + 2 * k] = acc[i][j][k];
+      }
     }
-    Fwht128Wave(g);
-    Fwht128Wave(u);
-    float h[4];
+    __syncthreads();
+    // Finisher for the 128-row tile of each token (4 tokens per wave).
+    const int n_half = min(32, n_tok - 32 * half);
+#pragma unroll 1
+    for (int t = wave; t < n_half; t += kThreads / kWave) {
+      const int ms = a.group_slots[first + 32 * half + t];
+      float* gp = a.gate_part + static_cast<std::size_t>(ms) * a.ff + tile * 128;
+      float g[4], u[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int i = tile * 128 + lane + 32 * j;
-      h[j] = Silu(g[j] * a.sv_gate[i]) * (u[j] * a.sv_up[i]) * a.su_down[i];
+      for (int j = 0; j < 4; ++j) {
+        g[j] = xs[t][lane + 32 * j];
+        u[j] = xs[t][128 + lane + 32 * j];
+      }
+      Fwht128Wave(g);
+      Fwht128Wave(u);
+      float h[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int i = tile * 128 + lane + 32 * j;
+        h[j] = Silu(g[j] * a.sv_gate[i]) * (u[j] * a.sv_up[i]) * a.su_down[i];
+      }
+      Fwht128Wave(h);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) gp[lane + 32 * j] = h[j];
     }
-    Fwht128Wave(h);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) gp[lane + 32 * j] = h[j];
   }
 }
 
