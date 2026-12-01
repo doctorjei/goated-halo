@@ -28,6 +28,7 @@
 #include "src/runtime/hip/component_cache_resources.hpp"
 #include "src/runtime/hip/transfer_pool.hpp"
 #include "tests/runtime/cache/fake_adapter.hpp"
+#include "src/runtime/diagnostics/gpu_architecture.h"
 
 using namespace gufo;
 using Category = cache::ResourceCategory;
@@ -1253,7 +1254,8 @@ int main(int argc, char** argv) {
     assert(argc == 1);
   hipDeviceProp_t properties{};
   assert(hipGetDeviceProperties(&properties, 0) == hipSuccess);
-  assert(std::strncmp(properties.gcnArchName, "gfx1151", 7) == 0);
+  assert(!gufo::diagnostics::SupportedGpuArchitecture(properties.gcnArchName)
+              .empty());
   Backing();
   GroupedBacking();
   CheckpointLifetimes();

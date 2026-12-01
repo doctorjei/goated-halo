@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "src/families/qwen/bench/kernel_bench.hpp"
+#include "src/runtime/diagnostics/gpu_architecture.h"
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/hip_common/gemm_route.hpp"
 #include "src/families/qwen/kernels/ops.hpp"
@@ -1029,9 +1030,11 @@ int Run(std::span<const char* const> args) {
   HIP_CHECK(hipGetDevice(&device));
   hipDeviceProp_t properties{};
   HIP_CHECK(hipGetDeviceProperties(&properties, device));
-  if (std::string_view(properties.gcnArchName).find("gfx1151") ==
-      std::string_view::npos) {
-    throw std::runtime_error("gufo-kernel-bench requires gfx1151");
+  if (gufo::diagnostics::SupportedGpuArchitecture(properties.gcnArchName)
+          .empty()) {
+    throw std::runtime_error(
+        "gufo-kernel-bench requires " +
+        std::string(gufo::diagnostics::kSupportedGpuArchitecturesText));
   }
 
   const auto inventory = gufo::diagnostics::CollectSystemInventory();

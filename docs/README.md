@@ -7,6 +7,7 @@ pages explain how to install it, run models, and extend it with your own.
 ## Get started
 
 1. [Install](install.md): container, Debian package, Nix, source or Windows.
+   [Strix Point](strix-point.md) (`gfx1150`) needs a build of its own.
 2. [Models](models/README.md): what each official model does, the files to
    download and the speed to expect.
 3. [Command line](cli.md): the `gufo` commands and their main options.
