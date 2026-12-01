@@ -2,7 +2,7 @@
 
 Gufo runs on Linux x86-64 with an AMD Strix Halo GPU (`gfx1151`). This page
 covers the container, the Debian package, Nix, a build from source and the
-Windows ZIP.
+Windows ZIP. For Strix Point (`gfx1150`), see [Strix Point](strix-point.md).
 
 ## Prepare the host
 

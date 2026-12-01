@@ -7,6 +7,7 @@
 
 #include "src/formats/json/cpp/json.hpp"
 #include "src/runtime/diagnostics/fingerprint.hpp"
+#include "src/runtime/diagnostics/gpu_architecture.h"
 
 namespace gufo::diagnostics {
 
@@ -89,7 +90,7 @@ ValidationResult ValidateArtifactContent(std::string_view content) {
     const auto check_architecture = [&](const json::Value& object) {
       if (object.contains("gpuArchitecture")) {
         const auto arch = String(object, "gpuArchitecture");
-        if (!arch.empty() && arch != "gfx1151")
+        if (!arch.empty() && !IsSupportedGpuArchitecture(arch))
           fail("Incompatible GPU architecture: " + arch);
       }
     };

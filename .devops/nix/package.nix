@@ -44,6 +44,10 @@
   # With `checked`: CTest labels whose test executables the package also
   # builds and bundles (tools/ci/ctest_bundle.py), for Devlab's GPU runners.
   ctestLabels ? [ ],
+  # GPU code objects to build. gfx1151 (Strix Halo) is the production target;
+  # gfx1150 (Strix Point) needs a ROCm scope with gfx1150 BLAS libraries too
+  # (the flake's `gfx1150` package).
+  hipArchitectures ? [ "gfx1151" ],
   revision,
   sourceRoot ? ../..,
 }:
@@ -214,6 +218,7 @@ stdenv.mkDerivation ({
     "-DGUFO_FFMPEG_EXECUTABLE=${ffmpeg-headless}/bin/ffmpeg"
     "-DGUFO_FFPROBE_EXECUTABLE=${ffmpeg-headless}/bin/ffprobe"
     "-DCMAKE_HIP_COMPILER=${rocmPackages.llvm.clang}/bin/clang"
+    "-DCMAKE_HIP_ARCHITECTURES=${lib.concatStringsSep ";" hipArchitectures}"
   ] ++ lib.optional (xrt != null) "-DXRT_DIR=${xrt}/opt/xilinx/xrt/share/cmake/XRT"
   ++ lib.optional (npuDesigns != null) "-DGUFO_NPU_PREBUILT_DESIGNS=${npuDesigns}/share/gufo/npu"
   ++ lib.optional (iron != null && npuDesigns == null) "-DGUFO_IRON_PYTHON=${iron}/bin/python3"
@@ -316,7 +321,7 @@ stdenv.mkDerivation ({
     };
     toolchain = {
       targetPlatform = "x86_64-linux";
-      targetGpu = "gfx1151";
+      targetGpu = lib.concatStringsSep ";" hipArchitectures;
       cxxCompiler = stdenv.cc.name;
       rocmVersion = rocmPackages.clr.version;
       hipClangVersion = rocmPackages.llvm.clang.version;
@@ -324,7 +329,7 @@ stdenv.mkDerivation ({
   };
 
   meta = with lib; {
-    description = "Gufo Engine — local inference runtime for AMD Strix Halo (gfx1151 GPU)";
+    description = "Gufo Engine — local inference runtime for AMD Strix Halo (gfx1151 GPU) and Strix Point (gfx1150)";
     homepage = "https://github.com/gufo-org/gufo";
     license = licenses.mit;
     platforms = [ "x86_64-linux" ];
