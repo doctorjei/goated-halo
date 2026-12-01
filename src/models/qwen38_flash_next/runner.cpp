@@ -420,6 +420,24 @@ public:
     return model_->tokenizer().Encode(text);
   }
 
+  [[nodiscard]] std::size_t SharedInstructionTokens(
+      std::span<const TextRunnerToken> prompt) const override {
+    // "<|im_start|>system\n...<|im_end|>": framing tokens appear only as
+    // framing (client text is never tokenized as control).
+    const auto start = TokenizeControl(tokenization::kImStart);
+    const auto end = TokenizeControl(tokenization::kImEnd);
+    const auto role = Tokenize("system");
+    if (start.size() != 1 || end.size() != 1 || role.empty() ||
+        prompt.size() <= role.size() + 1 || prompt[0] != start[0] ||
+        !std::ranges::equal(prompt.subspan(1, role.size()), role))
+      return 0;
+    const auto rest = prompt.subspan(1);
+    const auto it = std::ranges::find(rest, end[0]);
+    return it == rest.end()
+               ? 0
+               : static_cast<std::size_t>(it - rest.begin()) + 2;
+  }
+
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override {
     return tokenization::QwenChatTemplate::RenderAndTokenize(

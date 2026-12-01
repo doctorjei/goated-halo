@@ -519,7 +519,23 @@ struct TextRunnerPool::Request::Impl {
     // would only split prefill passes (and run the tail as decode steps).
     if (!runner->Descriptor().capabilities.prefix_reuse)
       checkpoints.clear();
-    if (alignment > 1 || context) {
+    // A long system message is repeated verbatim by new conversations, which
+    // diverge right after it (often within a few tokens, so no nearby-gap
+    // rule here); keep a checkpoint at its end. Short ones are
+    // cheaper to recompute than to capture.
+    bool instructions = false;
+    if (runner->Descriptor().capabilities.prefix_reuse) {
+      constexpr std::size_t kMinInstructionTokens = 1024;
+      auto end = LegalStop(runner->SharedInstructionTokens(prompt), false);
+      if (alignment > 1)
+        end = Aligned(end);
+      if (end >= kMinInstructionTokens && end > prefill_offset &&
+          end < snapshot_tokens.size()) {
+        checkpoints.push_back(end);
+        instructions = true;
+      }
+    }
+    if (alignment > 1 || context || instructions) {
       for (auto& position : checkpoints)
         position = Aligned(position);
       std::erase_if(checkpoints, [&](std::size_t position) {
