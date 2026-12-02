@@ -146,7 +146,9 @@ admin:
 1. Rebase `staging` onto the new tag on a branch named `rebase/<tag>` (or onto
    a `main` commit on `rebase/main-<commit>`), update "currently Gufo" above
    (`v0.33.0`, or `main` and the commit's first eight hex digits), and open a
-   PR against `staging`.
+   PR against `staging`. A commit the new base makes obsolete may be dropped:
+   name it in a `Drops: <its subject>` trailer of a commit on the branch, and
+   say why in that commit.
 2. Run the GPU checks for every Strycast model and for Gufo's own models, put
    the results in the PR, and add the `gpu-checked` label.
 3. Run the workflow with the PR number. It checks that the branch sits exactly
