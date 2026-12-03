@@ -67,6 +67,15 @@ set_tests_properties(qwen4exp.prompt_lookup PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_prompt_lookup_test)
 
+add_executable(qwen4exp_i4r_experts_test i4r_experts_test.cpp)
+target_include_directories(qwen4exp_i4r_experts_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_i4r_experts_test PRIVATE
+  gufo_qwen_qwen4exp_reference gufo_qwen_vision)
+add_test(NAME qwen4exp.i4r_experts COMMAND qwen4exp_i4r_experts_test)
+set_tests_properties(qwen4exp.i4r_experts PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_i4r_experts_test)
+
 # The F32 oracle alone, under each model's name (reference_probe).
 set_source_files_properties(reference_probe.cpp PROPERTIES COMPILE_OPTIONS "-O2")
 
