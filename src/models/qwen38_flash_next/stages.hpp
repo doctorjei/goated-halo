@@ -144,6 +144,9 @@ enum StageHook : std::uint32_t {
   kNoStageHooks = 0,
   /// PromptLayer() runs before every trunk layer of a prompt pass.
   kPromptLayers = 1U << 0,
+  /// The recurrent state is left to the defaults (LinearAttention is not
+  /// overridden), so the executor may defer its rollback.
+  kDefaultRecurrentState = 1U << 1,
 };
 
 /// The GGUF implementations, and building blocks for overrides of MoeFfn.
