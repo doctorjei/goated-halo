@@ -24,11 +24,11 @@
 #include <thread>
 #include <vector>
 
+#include "src/runtime/diagnostics/gpu_architecture.h"
 #include "src/runtime/hip/committed_backing.hpp"
 #include "src/runtime/hip/component_cache_resources.hpp"
 #include "src/runtime/hip/transfer_pool.hpp"
 #include "tests/runtime/cache/fake_adapter.hpp"
-#include "src/runtime/diagnostics/gpu_architecture.h"
 
 using namespace gufo;
 using Category = cache::ResourceCategory;
