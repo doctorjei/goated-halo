@@ -17,9 +17,9 @@
 #include "src/runtime/diagnostics/bandwidth.hpp"
 #include "src/runtime/diagnostics/compatibility.hpp"
 #include "src/runtime/diagnostics/fingerprint.hpp"
+#include "src/runtime/diagnostics/gpu_architecture.h"
 #include "src/runtime/diagnostics/linux_sysfs.hpp"
 #include "src/runtime/diagnostics/system_inventory.hpp"
-#include "src/runtime/diagnostics/gpu_architecture.h"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>

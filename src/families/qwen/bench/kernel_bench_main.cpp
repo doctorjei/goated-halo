@@ -21,11 +21,11 @@
 #include <vector>
 
 #include "src/families/qwen/bench/kernel_bench.hpp"
-#include "src/runtime/diagnostics/gpu_architecture.h"
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/hip_common/gemm_route.hpp"
 #include "src/families/qwen/kernels/ops.hpp"
 #include "src/runtime/diagnostics/fingerprint.hpp"
+#include "src/runtime/diagnostics/gpu_architecture.h"
 #include "src/runtime/diagnostics/system_inventory.hpp"
 #include "src/runtime/hip/hip_utils.hpp"
 #include "src/runtime/model/model_config.hpp"
