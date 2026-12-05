@@ -251,7 +251,8 @@ __device__ void SharedDownRange(const I4rExpertArgs& a, int w, _Float16* xs) {
     for (int sl = 0; sl < slices; ++sl)
       sum += LoadPartial(a.shared_part +
                          (std::size_t(token) * slices + sl) * a.hidden + i);
-    a.shared_out[std::size_t(token) * a.hidden + i] = sum;
+    // shared_out is this range's own output (read by the down launch).
+    const_cast<float*>(a.shared_out)[std::size_t(token) * a.hidden + i] = sum;
   }
 }
 
