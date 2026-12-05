@@ -1214,9 +1214,10 @@ private:
   /// When ReleaseWidePasses() last asked whether the kept wide set still
   /// leaves WideKeepMargin() free.
   mutable std::chrono::steady_clock::time_point wide_keep_checked_{};
-  /// Bytes that must stay free (device) and available above the host floor
-  /// while the wide set is kept between prompts; zero never keeps it.
-  [[nodiscard]] static std::size_t WideKeepMargin();
+  /// The minimum buffer: bytes that must stay free (device) and available
+  /// above the host floor while the wide set is kept between prompts; empty
+  /// never keeps it.
+  [[nodiscard]] static std::optional<std::size_t> WideKeepMargin();
   /// Runs `map`; if it fails while a kept wide set is mapped (and no wide
   /// pass runs), returns the set and runs `map` once more.
   [[nodiscard]] bool KeepWideOr(const std::function<bool()>& map,

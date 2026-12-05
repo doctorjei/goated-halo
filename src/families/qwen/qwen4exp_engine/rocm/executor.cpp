@@ -1180,12 +1180,17 @@ bool Executor::AcquireWidePasses() const {
   return true;
 }
 
-std::size_t Executor::WideKeepMargin() {
-  static const std::size_t margin = [] {
+std::optional<std::size_t> Executor::WideKeepMargin() {
+  // GUFO_WIDE_KEEP_GIB: the minimum buffer in GiB (default 8; 0 keeps the set
+  // down to the host floor); "off" never keeps it.
+  static const std::optional<std::size_t> margin =
+      []() -> std::optional<std::size_t> {
     const char* v = std::getenv("GUFO_WIDE_KEEP_GIB");
+    if (v != nullptr && std::strcmp(v, "off") == 0)
+      return std::nullopt;
     const double gib = v != nullptr ? std::strtod(v, nullptr) : 8.0;
-    return gib > 0.0 ? static_cast<std::size_t>(gib * double(1ULL << 30))
-                     : std::size_t{0};
+    return static_cast<std::size_t>(std::max(gib, 0.0) *
+                                    static_cast<double>(1ULL << 30));
   }();
   return margin;
 }
@@ -1215,14 +1220,14 @@ void Executor::ReleaseWidePasses() const {
       wide_pass_running_)
     return;
   // Every prompt with a wide pass mapped the set again (it reclaims page
-  // cache) because the first decode step returned it. Keep it while at least
-  // GUFO_WIDE_KEEP_GIB (default 8; 0 never keeps it) stays free in the device
-  // heap and available on the host above its floor. Decode steps and the
-  // idle tick call this, so the answer is re-read a few times a second and
-  // the set goes back once the room is gone; Gufo's own K/V mapping returns
-  // it first when it runs short (KeepWideOr).
-  const std::size_t margin = WideKeepMargin();
-  if (margin != 0) {
+  // cache) because the first decode step returned it. Keep it while a minimum
+  // buffer (WideKeepMargin) stays free in the device heap and available on
+  // the host above its floor. Decode steps and the idle tick call this, so
+  // the answer is re-read a few times a second and the set goes back once
+  // the room is gone; Gufo's own K/V mapping returns it first when it runs
+  // short (KeepWideOr).
+  if (const auto keep = WideKeepMargin()) {
+    const std::size_t margin = *keep;
     const auto now = std::chrono::steady_clock::now();
     if (now - wide_keep_checked_ < std::chrono::milliseconds(250))
       return;
