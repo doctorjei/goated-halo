@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <gufo/ext/sampling.hpp>
 
 #include "src/families/qwen/hip_common/rope.hpp"
@@ -21,6 +22,18 @@
 /// launch is asynchronous on `stream`. Weights referenced here are device
 /// pointers in their GGUF encoding.
 namespace gufo::models::qwen4exp::rocm {
+
+/// GUFO_EXACT=1 selects the exact kernels instead of faster ones whose results
+/// differ within tolerance: indexer scoring on the matrix cores (SelectBlocks)
+/// and the chunked gated delta rule for prompt passes (GatedDeltaNet), whose
+/// bytes also depend on how a prompt is split into passes. Read once.
+inline bool ExactNumerics() {
+  static const bool exact = [] {
+    const char* v = std::getenv("GUFO_EXACT");
+    return v != nullptr && v[0] == '1';
+  }();
+  return exact;
+}
 
 /// Stable per-prefix rollback addresses. Growing the depth does not move
 /// existing buffers or invalidate graphs captured for a smaller batch.
