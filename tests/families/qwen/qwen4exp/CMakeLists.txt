@@ -205,6 +205,9 @@ target_link_libraries(qwen4exp_select_ops_test PRIVATE qwen4exp_test_hip)
 add_test(NAME qwen4exp.select_ops COMMAND qwen4exp_select_ops_test)
 set_tests_properties(qwen4exp.select_ops PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
+add_test(NAME qwen4exp.select_ops_wmma COMMAND qwen4exp_select_ops_test --wmma)
+set_tests_properties(qwen4exp.select_ops_wmma PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
 add_dependencies(qwen4exp_tests qwen4exp_select_ops_test)
 
 add_executable(qwen4exp_snapshot_copy_test snapshot_copy_test.cpp)

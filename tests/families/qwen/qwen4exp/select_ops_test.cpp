@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <numeric>
@@ -28,6 +30,12 @@ constexpr std::uint32_t kHeads = 4;
 constexpr std::uint32_t kDim = 128;
 constexpr std::uint32_t kRatio = 4;
 constexpr std::uint32_t kBudget = 2048 / kRatio;
+
+// --wmma: prompt rows (more than 8) score on the matrix cores, close to the
+// F32 sums but not bit-identical, so scores are held to the F64 tolerance and
+// a split prompt may swap a few blocks at the top-k boundary. Without it the
+// exact SelectScoreKernel contract is checked.
+bool g_wmma = false;
 
 void CheckHip(hipError_t error, const char* operation) {
   if (error != hipSuccess) {
@@ -143,8 +151,18 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
                     mask_words, compact_stride, nullptr,
                     (start_pos + first + count) / kRatio);
   }
-  if (Download(d_mask, mask.size()) != mask) {
+  const auto chunked = Download(d_mask, mask.size());
+  if (!g_wmma && chunked != mask) {
     throw std::runtime_error("chunked selection changed the mask");
+  }
+  if (g_wmma) {
+    // A ragged tail of 8 rows or fewer scores exactly: allow boundary swaps
+    // in at most 1 of 10,000 selected blocks.
+    std::size_t changed = 0;
+    for (std::size_t i = 0; i < mask.size(); ++i)
+      changed += std::popcount(chunked[i] ^ mask[i]);
+    if (changed * 10000 > std::size_t{n_tokens} * kBudget * 2)
+      throw std::runtime_error("chunked selection changed the mask");
   }
   CheckHip(hipFree(d_chunk_scores), "free chunk scores");
 
@@ -191,7 +209,7 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
       // A loose numerical tolerance cannot detect exchanges at the top-k
       // boundary. Keep the established F32 reduction as well as the FP64
       // formula check below when changing kernel layout.
-      if (got != rounded_total)
+      if (!g_wmma && got != rounded_total)
         throw std::runtime_error("selector changed the F32 reduction");
       const double err = std::abs(total - got) / std::max(1.0, total);
       worst_score = std::max(worst_score, err);
@@ -413,7 +431,10 @@ void CheckPooling(unsigned start, unsigned capacity, float factor = 1.0F) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  g_wmma = argc > 1 && std::string(argv[1]) == "--wmma";
+  // SelectBlocks reads the mode once per process.
+  setenv("GUFO_SELECT_WMMA", g_wmma ? "1" : "0", 1);
   try {
     CheckQueryPrecisionBoundary();
     CheckPositionPastRows();
