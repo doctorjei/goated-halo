@@ -1180,17 +1180,18 @@ bool Executor::AcquireWidePasses() const {
   return true;
 }
 
-std::optional<std::size_t> Executor::WideKeepMargin() {
+std::size_t Executor::WideKeepMargin() {
   // GUFO_WIDE_KEEP_GIB: the minimum buffer in GiB (default 8; 0 keeps the set
-  // down to the host floor); "off" never keeps it.
-  static const std::optional<std::size_t> margin =
-      []() -> std::optional<std::size_t> {
+  // down to the host floor). A value above the machine's memory never keeps
+  // it.
+  static const std::size_t margin = [] {
     const char* v = std::getenv("GUFO_WIDE_KEEP_GIB");
-    if (v != nullptr && std::strcmp(v, "off") == 0)
-      return std::nullopt;
-    const double gib = v != nullptr ? std::strtod(v, nullptr) : 8.0;
-    return static_cast<std::size_t>(std::max(gib, 0.0) *
-                                    static_cast<double>(1ULL << 30));
+    const double gib =
+        std::max(v != nullptr ? std::strtod(v, nullptr) : 8.0, 0.0);
+    const double bytes = gib * static_cast<double>(1ULL << 30);
+    return bytes >= static_cast<double>(std::numeric_limits<std::size_t>::max())
+               ? std::numeric_limits<std::size_t>::max()
+               : static_cast<std::size_t>(bytes);
   }();
   return margin;
 }
@@ -1226,8 +1227,8 @@ void Executor::ReleaseWidePasses() const {
   // the answer is re-read a few times a second and the set goes back once
   // the room is gone; Gufo's own K/V mapping returns it first when it runs
   // short (KeepWideOr).
-  if (const auto keep = WideKeepMargin()) {
-    const std::size_t margin = *keep;
+  {
+    const std::size_t margin = WideKeepMargin();
     const auto now = std::chrono::steady_clock::now();
     if (now - wide_keep_checked_ < std::chrono::milliseconds(250))
       return;
