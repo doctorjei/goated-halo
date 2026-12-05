@@ -1168,6 +1168,90 @@ __device__ __forceinline__ std::uint16_t GdnHalfBits(float x) {
   return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(x));
 }
 
+// The convolution for GdnChunkKernel<..., kIn16>: the same values as
+// SsmConv4Kernel, stored as the bf16 bits the chunk kernel rounds them to
+// anyway (GdnBf16Bits), so its results are unchanged. Queries and keys go in
+// rows qk_width (2 * k_heads * kGdnDim) wide; the values follow them in chunk
+// order, [head][16-token chunk][column][16 tokens] (zero past the end), so
+// the chunk kernel reads a column's 16 tokens with two 16-byte loads. Both
+// fit below the launcher's history staging (n_tokens * channels floats) for
+// the passes that use it (more than kSsmConvTokensPerThread tokens). A thread
+// takes kSsmConv16Tokens tokens of one channel.
+constexpr std::uint32_t kSsmConv16Tokens = 32;
+
+__global__ void SsmConv4Bf16Kernel(const float* qkv, std::uint32_t qkv_stride,
+                                   const float* w, const float* conv_state,
+                                   std::uint16_t* out, std::uint32_t n_tokens,
+                                   std::uint32_t channels,
+                                   std::uint32_t qk_width) {
+  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels)
+    return;
+  const std::uint32_t t0 = blockIdx.y * kSsmConv16Tokens;
+  const float4 taps = *reinterpret_cast<const float4*>(w + c * kSsmConvTaps);
+  // window[i] holds token t0 - 3 + i.
+  float window[kSsmConvTaps - 1];
+#pragma unroll
+  for (std::uint32_t i = 0; i < kSsmConvTaps - 1; ++i) {
+    const std::int32_t src_t =
+        static_cast<std::int32_t>(t0) - 3 + static_cast<std::int32_t>(i);
+    window[i] =
+        src_t >= 0
+            ? qkv[static_cast<std::size_t>(src_t) * qkv_stride + c]
+            : conv_state[static_cast<std::size_t>(kSsmConvTaps - 1 + src_t) *
+                             channels +
+                         c];
+  }
+  if (c >= qk_width) {
+    constexpr std::uint32_t kD = kGdnDim;
+    const std::uint32_t vc = c - qk_width, head = vc / kD, col = vc % kD;
+    const std::uint32_t n_chunks = (n_tokens + 15) / 16;
+    std::uint16_t* values = out + static_cast<std::size_t>(n_tokens) * qk_width;
+#pragma unroll
+    for (std::uint32_t g = 0; g < kSsmConv16Tokens / 16; ++g) {
+      const std::uint32_t chunk = t0 / 16 + g;
+      if (chunk >= n_chunks)
+        break;
+      std::uint32_t packed[8];
+#pragma unroll
+      for (std::uint32_t i = 0; i < 16; ++i) {
+        const std::uint32_t t = t0 + 16 * g + i;
+        const float v = t < n_tokens
+                            ? qkv[static_cast<std::size_t>(t) * qkv_stride + c]
+                            : 0.0F;
+        const float y = SsmConv4Value(taps, window[0], window[1], window[2], v);
+        const std::uint32_t bits = t < n_tokens ? GdnBf16Bits(y) : 0U;
+        if (i % 2 == 0)
+          packed[i / 2] = bits;
+        else
+          packed[i / 2] |= bits << 16;
+        window[0] = window[1];
+        window[1] = window[2];
+        window[2] = v;
+      }
+      auto* dst = reinterpret_cast<uint4*>(
+          values +
+          ((((static_cast<std::size_t>(head) * n_chunks) + chunk) * kD) + col) *
+              16);
+      dst[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+      dst[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+    }
+    return;
+  }
+#pragma unroll
+  for (std::uint32_t i = 0; i < kSsmConv16Tokens; ++i) {
+    const std::uint32_t t = t0 + i;
+    if (t >= n_tokens)
+      break;
+    const float v = qkv[static_cast<std::size_t>(t) * qkv_stride + c];
+    out[(static_cast<std::size_t>(t) * qk_width) + c] =
+        GdnBf16Bits(SsmConv4Value(taps, window[0], window[1], window[2], v));
+    window[0] = window[1];
+    window[1] = window[2];
+    window[2] = v;
+  }
+}
+
 // Buffer view of a whole array (gfx11 descriptor, no range limit): a load's
 // address is the scalar base plus a uniform byte offset (SGPR) plus a 32-bit
 // per-lane byte offset, so per-chunk addresses need no 64-bit lane pointers.
@@ -1207,7 +1291,10 @@ __device__ __forceinline__ int GdnWalkEnd(const GdnCheckpoint& c, int lo,
 // k are parked in shared memory first). Shared memory (33 KB per workgroup)
 // then limits a WGP to three workgroups, which still runs all 48 heads at
 // once on 20 WGPs; the 192 cap is not binding at that occupancy.
-template<GdnOutput kOutput>
+// kIn16: the convolved rows come from SsmConv4Bf16Kernel (bf16 bits, values
+// in chunk order) instead of f32 rows: the same values after this kernel's
+// own bf16 rounding.
+template<GdnOutput kOutput, bool kIn16 = false>
 __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__
     void GdnChunkKernel(const float* conv_out, const float* alpha_beta,
                         const float* a, const float* dt, const float* z,
@@ -1280,6 +1367,28 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__
   const auto fetch_qk = [&](int cc, int lo, int hi, int pi, int pj) {
     const int tok = cc * C + pi;
     const bool live_tok = tok >= lo && tok < hi;
+    if constexpr (kIn16) {
+      // 8 bf16 values = 16 bytes per row part, already in pq/pk's packing.
+      const int qk_width = 2 * static_cast<int>(k_heads) * d;
+      const std::uint32_t soff16 =
+          static_cast<std::uint32_t>(cc * C * qk_width) * 2U;
+      const std::uint32_t qoff16 =
+          static_cast<std::uint32_t>(min(pi, n - 1 - cc * C) * qk_width +
+                                     kh * d + pj) *
+          2U;
+      const std::uint32_t koff16 =
+          qoff16 + static_cast<std::uint32_t>(k_heads) * d * 2U;
+      const auto qw =
+          __builtin_amdgcn_raw_buffer_load_b128(conv_rsrc, qoff16, soff16, 0);
+      const auto kw =
+          __builtin_amdgcn_raw_buffer_load_b128(conv_rsrc, koff16, soff16, 0);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        pq[j] = live_tok ? qw[j] : 0U;
+        pk[j] = live_tok ? kw[j] : 0U;
+      }
+      return;
+    }
     // Row min(tok, n - 1): uniform chunk offset plus this lane's row in it.
     const std::uint32_t soff =
         static_cast<std::uint32_t>(cc * C * channels) * 4u;
@@ -1325,6 +1434,26 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__
   // This chunk's values, this lane's column, positions 0..15.
   std::uint32_t pv[C / 2];
   const auto fetch_v = [&](int cc, int col) {
+    if constexpr (kIn16) {
+      // This column's 16 tokens in chunk order, already in pv's packing
+      // (zero past the end).
+      const std::uint32_t n_chunks =
+          static_cast<std::uint32_t>((n + C - 1) / C);
+      const std::uint32_t sv =
+          static_cast<std::uint32_t>(n) * (2U * k_heads * d) * 2U +
+          (static_cast<std::uint32_t>(h) * n_chunks + cc) * d * 32U;
+      const std::uint32_t vv = static_cast<std::uint32_t>(col) * 32U;
+      const auto w0 =
+          __builtin_amdgcn_raw_buffer_load_b128(conv_rsrc, vv, sv, 0);
+      const auto w1 =
+          __builtin_amdgcn_raw_buffer_load_b128(conv_rsrc, vv + 16U, sv, 0);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        pv[j] = w0[j];
+        pv[4 + j] = w1[j];
+      }
+      return;
+    }
     const std::uint32_t voff =
         static_cast<std::uint32_t>((2 * static_cast<int>(k_heads) + h) * d +
                                    col) *
@@ -2125,7 +2254,20 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                        dim3(256), 0, stream, state, conv_state, pending,
                        k_heads, v_heads, (kernel - 1) * channels);
   }
-  if (!convolved && !fused_decode) {
+  // The chunked prompt kernel reads bf16 rows from its own convolution.
+  const bool chunk_in16 = !ExactNumerics() && row_split && d == kGdnDim &&
+                          state_snapshots.rows[0] == nullptr && !convolved &&
+                          !saved_history && !fused_decode &&
+                          kernel == kSsmConvTaps;
+  if (chunk_in16) {
+    hipLaunchKernelGGL(
+        SsmConv4Bf16Kernel,
+        dim3(Blocks(channels),
+             (n_tokens + kSsmConv16Tokens - 1) / kSsmConv16Tokens),
+        dim3(kThreads), 0, stream, qkv, qkv_stride, conv_w, conv_state,
+        reinterpret_cast<std::uint16_t*>(conv_scratch), n_tokens, channels,
+        2 * k_heads * d);
+  } else if (!convolved && !fused_decode) {
     if (saved_history) {
       hipLaunchKernelGGL((SsmConv4Kernel<true, false>), dim3(Blocks(channels)),
                          dim3(kThreads), 0, stream, qkv, qkv_stride, conv_w,
@@ -2181,17 +2323,33 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
     // how a prompt is split into passes.
     const bool exact = ExactNumerics();
     if (out_q8 != nullptr) {
-      launch(exact ? GdnPrefillKernel<GdnOutput::kQ8>
-                   : GdnChunkKernel<GdnOutput::kQ8>);
+      if (exact)
+        launch(GdnPrefillKernel<GdnOutput::kQ8>);
+      else if (chunk_in16)
+        launch(GdnChunkKernel<GdnOutput::kQ8, true>);
+      else
+        launch(GdnChunkKernel<GdnOutput::kQ8>);
     } else if (out_half != nullptr) {
-      launch(exact ? GdnPrefillKernel<GdnOutput::kHalf>
-                   : GdnChunkKernel<GdnOutput::kHalf>);
+      if (exact)
+        launch(GdnPrefillKernel<GdnOutput::kHalf>);
+      else if (chunk_in16)
+        launch(GdnChunkKernel<GdnOutput::kHalf, true>);
+      else
+        launch(GdnChunkKernel<GdnOutput::kHalf>);
     } else if (out_q8_1_rows != nullptr) {
-      launch(exact ? GdnPrefillKernel<GdnOutput::kF32Q8_1>
-                   : GdnChunkKernel<GdnOutput::kF32Q8_1>);
+      if (exact)
+        launch(GdnPrefillKernel<GdnOutput::kF32Q8_1>);
+      else if (chunk_in16)
+        launch(GdnChunkKernel<GdnOutput::kF32Q8_1, true>);
+      else
+        launch(GdnChunkKernel<GdnOutput::kF32Q8_1>);
     } else {
-      launch(exact ? GdnPrefillKernel<GdnOutput::kF32>
-                   : GdnChunkKernel<GdnOutput::kF32>);
+      if (exact)
+        launch(GdnPrefillKernel<GdnOutput::kF32>);
+      else if (chunk_in16)
+        launch(GdnChunkKernel<GdnOutput::kF32, true>);
+      else
+        launch(GdnChunkKernel<GdnOutput::kF32>);
     }
     return true;
   }
