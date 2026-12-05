@@ -360,8 +360,17 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (session.mtp_enabled_ && prefill_phase && n > 1) {
     // Every successor except the last one is already known. Consume it while
     // the trunk residual is still in shared scratch. MtpBody reads that
-    // residual into xn before reusing res for the predictor output.
-    PrefillPhase draft_phase(false);
+    // residual into xn before reusing res for the predictor output. The
+    // predictor takes the prompt pass's wide routes and GEMMs (DenseBatch);
+    // its cached rows then differ from decode's in the last bits, so
+    // GUFO_EXACT=1 keeps decode's.
+    const bool wide = !ExactNumerics();
+    PrefillPhase draft_phase(wide);
+    struct WideDenseScope {
+      bool& flag;
+      ~WideDenseScope() { flag = false; }
+    } wide_dense{mtp_wide_dense_};
+    mtp_wide_dense_ = wide;
     if (!MtpForward(session, tokens.subspan(1), 0, {.kv_only = true}, error_msg,
                     s_.res))
       return false;
