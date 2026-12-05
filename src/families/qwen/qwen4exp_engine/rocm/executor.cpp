@@ -990,7 +990,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     // An extension's stages may read the recurrent state themselves.
     e->default_stages_ = options.stages == nullptr ||
                          typeid(*options.stages) == typeid(fn::Stages);
-    e->lazy_rollback_ = e->default_stages_;
+    e->lazy_rollback_ = e->default_stages_ || (options.stages->Hooks() &
+                                               fn::kDefaultRecurrentState) != 0;
     e->stage_impl_.executor = e.get();
     const auto& layers = model.layers();
     e->stage_layers_.reserve(layers.size());
