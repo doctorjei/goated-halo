@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -718,8 +719,10 @@ public:
   /// state promised to sessions. It never evicts the RAM cache or waits.
   /// True when wide passes may run.
   [[nodiscard]] bool AcquireWidePasses() const;
-  /// Returns the wide scratch to the driver. Waits for in-flight GPU work;
-  /// call it between passes. A no-op while a wide pass runs.
+  /// Returns the wide scratch to the driver unless the host can spare as
+  /// much again (it then stays mapped for the next prompt). Waits for
+  /// in-flight GPU work; call it between passes. A no-op while a wide pass
+  /// runs.
   void ReleaseWidePasses() const;
   [[nodiscard]] std::uint32_t max_speculative() const noexcept {
     return options_.max_speculative;
@@ -1208,6 +1211,11 @@ private:
   mutable std::uint32_t scratch_rows_{1};
   /// Set while a pass wider than narrow_batch_ is in flight.
   mutable bool wide_pass_running_{false};
+  /// What AcquireWidePasses() required free before it mapped the set, and
+  /// when ReleaseWidePasses() last asked whether the host can still spare
+  /// that much with the set mapped.
+  mutable std::size_t wide_spare_bytes_{0};
+  mutable std::chrono::steady_clock::time_point wide_keep_checked_{};
   [[nodiscard]] Scratch RowScratch(const Scratch& base,
                                    std::uint32_t offset) const;
   void UseScratch(const Scratch& scratch) const;

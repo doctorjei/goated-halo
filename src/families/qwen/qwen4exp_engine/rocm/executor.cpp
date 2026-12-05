@@ -1174,7 +1174,11 @@ bool Executor::AcquireWidePasses() const {
   if (free_bytes < bytes ||
       gufo::mem::HostAvailableBytes() < gufo::mem::HostFreeFloorBytes() + bytes)
     return false;
-  return scratch_arena_->MapTransient(nullptr);
+  if (!scratch_arena_->MapTransient(nullptr))
+    return false;
+  wide_spare_bytes_ = bytes;
+  wide_keep_checked_ = {};
+  return true;
 }
 
 void Executor::ReleaseWidePasses() const {
@@ -1184,6 +1188,32 @@ void Executor::ReleaseWidePasses() const {
   if (!scratch_arena_ || !scratch_arena_->transient_mapped() ||
       wide_pass_running_)
     return;
+  // Every prompt with a wide pass mapped the set again (it reclaims page
+  // cache) because the first decode step returned it. Keep it while
+  // AcquireWidePasses() would map it again: the device heap and the host's
+  // available memory can spare as much once more. Decode steps and the idle
+  // tick call this, so the answer is re-read a few times a second and the set
+  // goes back once the room is gone. GUFO_WIDE_KEEP=0 returns it every time.
+  static const bool keep = [] {
+    const char* v = std::getenv("GUFO_WIDE_KEEP");
+    return v == nullptr || v[0] != '0';
+  }();
+  if (keep) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - wide_keep_checked_ < std::chrono::milliseconds(250))
+      return;
+    wide_keep_checked_ = now;
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    if (gufo::mem::MemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
+      (void)hipGetLastError();
+      free_bytes = 0;
+    }
+    if (free_bytes >= wide_spare_bytes_ &&
+        gufo::mem::HostAvailableBytes() >=
+            gufo::mem::HostFreeFloorBytes() + wide_spare_bytes_)
+      return;
+  }
   scratch_arena_->ReleaseTransient();
 }
 
