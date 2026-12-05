@@ -206,6 +206,10 @@ add_test(NAME qwen4exp.select_ops COMMAND qwen4exp_select_ops_test)
 set_tests_properties(qwen4exp.select_ops PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
 add_dependencies(qwen4exp_tests qwen4exp_select_ops_test)
+# Indexer scoring timing and masks per mode (manual; needs a GPU).
+add_executable(qwen4exp_select_bench EXCLUDE_FROM_ALL select_bench.cpp)
+target_include_directories(qwen4exp_select_bench PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_select_bench PRIVATE qwen4exp_test_hip)
 
 add_executable(qwen4exp_snapshot_copy_test snapshot_copy_test.cpp)
 target_include_directories(qwen4exp_snapshot_copy_test PRIVATE ${PROJECT_SOURCE_DIR})
