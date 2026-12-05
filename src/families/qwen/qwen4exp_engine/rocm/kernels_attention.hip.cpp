@@ -309,12 +309,6 @@ __device__ __forceinline__ v16h LoadFrag(const __half* p) {
   return cvt.f;
 }
 
-// A workgroup scores kRows consecutive rows: each thread loads its key once
-// and reuses it for every row, so a prompt pass reads the keys once per
-// kRows rows instead of once per row. Each (row, block) score keeps the same
-// FMA order and reduction tree as a single-row launch, so the bytes do not
-// depend on kRows or on how a prompt is split into launches.
-template<unsigned kRows>
 __global__ void SelectScoreKernel(const float* q, const __half* blocks,
                                   float* scores, std::uint32_t n_tokens,
                                   const std::uint32_t* start_pos,
@@ -322,16 +316,12 @@ __global__ void SelectScoreKernel(const float* q, const __half* blocks,
                                   std::uint32_t ratio, std::uint32_t budget,
                                   std::uint32_t max_blocks) {
 #pragma clang fp reassociate(off)
-  const auto row0 = blockIdx.x * kRows;
+  const auto t0 = blockIdx.x;
+  const auto complete = (*start_pos + first_token + t0 + 1) / ratio;
   const auto b = blockIdx.y * blockDim.x + threadIdx.x;
-  if (row0 >= n_tokens)
-    return;
-  const auto last = min(row0 + kRows, n_tokens) - 1;
-  // Completed blocks grow with the row: the last row bounds the tile.
-  const auto last_complete = (*start_pos + first_token + last + 1) / ratio;
   // The position comes from the device, the row size from the host: a block
   // past max_blocks has no score slot in this row.
-  if (last_complete <= budget || b >= last_complete || b >= max_blocks)
+  if (t0 >= n_tokens || complete <= budget || b >= complete || b >= max_blocks)
     return;
   // Load both stored halves together. Unpacking preserves their exact F32
   // values while avoiding a separate narrow memory load for each component.
@@ -340,50 +330,44 @@ __global__ void SelectScoreKernel(const float* q, const __half* blocks,
   for (unsigned i = 0; i < kSelectDim / 2; ++i)
     key[i] = reinterpret_cast<const std::uint32_t*>(
         blocks)[std::size_t{b} * kSelectDim / 2 + i];
-#pragma unroll 1
-  for (auto t0 = row0; t0 <= last; ++t0) {
-    const auto complete = (*start_pos + first_token + t0 + 1) / ratio;
-    if (complete <= budget || b >= complete)
-      continue;
-    float total = 0.0F;
+  float total = 0.0F;
 #if __clang_major__ >= 23
-    // Newer LLVM versions hoist queries from all four unrolled heads,
-    // overflowing the scalar register file. LLVM 23 also spills into private
-    // memory. Keep one head live without changing the FMA or reduction order.
+  // Newer LLVM versions hoist queries from all four unrolled heads,
+  // overflowing the scalar register file. LLVM 23 also spills into private
+  // memory. Keep one head live without changing the FMA or reduction order.
 #pragma unroll 1
 #else
 #pragma unroll
 #endif
-    for (unsigned h = 0; h < kSelectHeads; ++h) {
-      __builtin_amdgcn_sched_barrier(0);
-      const auto* query = q + (std::size_t{t0} * kSelectHeads + h) * kSelectDim;
-      float partial[32];
+  for (unsigned h = 0; h < kSelectHeads; ++h) {
+    __builtin_amdgcn_sched_barrier(0);
+    const auto* query = q + (std::size_t{t0} * kSelectHeads + h) * kSelectDim;
+    float partial[32];
 #pragma unroll
-      for (unsigned lane = 0; lane < 32; ++lane) {
-        float dot = 0.0F;
+    for (unsigned lane = 0; lane < 32; ++lane) {
+      float dot = 0.0F;
 #pragma unroll
-        for (unsigned i = 0; i < 4; ++i) {
-          const auto bits = static_cast<unsigned short>(
-              key[(lane + i * 32) / 2] >> ((lane & 1) * 16));
-          dot = fmaf(query[lane + i * 32], __half2float(__ushort_as_half(bits)),
-                     dot);
-        }
-        partial[lane] = dot;
-        // Bound query-load hoisting: keeping all 128 scalar values live spills
-        // registers on gfx1151. Scheduling groups retain every FMA and sum.
-        if ((lane + 1) % 16 == 0)
-          __builtin_amdgcn_sched_barrier(0);
+      for (unsigned i = 0; i < 4; ++i) {
+        const auto bits = static_cast<unsigned short>(
+            key[(lane + i * 32) / 2] >> ((lane & 1) * 16));
+        dot = fmaf(query[lane + i * 32], __half2float(__ushort_as_half(bits)),
+                   dot);
       }
-#pragma unroll
-      for (unsigned delta = 16; delta; delta >>= 1) {
-#pragma unroll
-        for (unsigned lane = 0; lane < delta; ++lane)
-          partial[lane] += partial[lane + delta];
-      }
-      total += fmaxf(partial[0], 0.0F);
+      partial[lane] = dot;
+      // Bound query-load hoisting: keeping all 128 scalar values live spills
+      // registers on gfx1151. Scheduling groups retain every FMA and sum.
+      if ((lane + 1) % 16 == 0)
+        __builtin_amdgcn_sched_barrier(0);
     }
-    scores[std::size_t{t0} * max_blocks + b] = total;
+#pragma unroll
+    for (unsigned delta = 16; delta; delta >>= 1) {
+#pragma unroll
+      for (unsigned lane = 0; lane < delta; ++lane)
+        partial[lane] += partial[lane + delta];
+    }
+    total += fmaxf(partial[0], 0.0F);
   }
+  scores[std::size_t{t0} * max_blocks + b] = total;
 }
 
 /// Locate a descending histogram rank cooperatively over kBins bins with a
@@ -2116,16 +2100,10 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
   // launch passes its live range, sparing the empty workgroups.
   const std::uint32_t grid_blocks =
       live_blocks != 0 ? std::min(live_blocks, max_blocks) : max_blocks;
-  // Prompt passes share each key over kSelectRows rows; decode and short
-  // verification keep one row a workgroup. Both give the same bytes.
-  constexpr std::uint32_t kSelectRows = 16;
-  const std::uint32_t rows = n_tokens > 8 ? kSelectRows : 1;
-  const dim3 grid((n_tokens + rows - 1) / rows,
-                  (grid_blocks + kThreads - 1) / kThreads);
-  hipLaunchKernelGGL(
-      rows == 1 ? SelectScoreKernel<1> : SelectScoreKernel<kSelectRows>, grid,
-      dim3(kThreads), 0, stream, q, blocks, scores, n_tokens, start_pos,
-      first_token, ratio, budget, max_blocks);
+  const dim3 grid(n_tokens, (grid_blocks + kThreads - 1) / kThreads);
+  hipLaunchKernelGGL(SelectScoreKernel, grid, dim3(kThreads), 0, stream, q,
+                     blocks, scores, n_tokens, start_pos, first_token, ratio,
+                     budget, max_blocks);
   constexpr std::uint32_t kNarrowMarkThreads = 1024;
   const auto mark = n_tokens <= 4 ? SelectMarkKernel<kNarrowMarkThreads>
                                   : SelectMarkKernel<kThreads>;
