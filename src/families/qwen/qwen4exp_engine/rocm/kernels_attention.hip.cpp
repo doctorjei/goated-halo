@@ -1,5 +1,3 @@
-#include <cstdlib>
-
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
 
@@ -2121,12 +2119,7 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
   // Prompt passes share each key over kSelectRows rows; decode and short
   // verification keep one row a workgroup. Both give the same bytes.
   constexpr std::uint32_t kSelectRows = 16;
-  // GUFO_SELECT_ROWS=1 keeps one row a workgroup everywhere (A/B only).
-  static const bool tiled = [] {
-    const char* v = std::getenv("GUFO_SELECT_ROWS");
-    return v == nullptr || v[0] != '1';
-  }();
-  const std::uint32_t rows = tiled && n_tokens > 8 ? kSelectRows : 1;
+  const std::uint32_t rows = n_tokens > 8 ? kSelectRows : 1;
   const dim3 grid((n_tokens + rows - 1) / rows,
                   (grid_blocks + kThreads - 1) / kThreads);
   hipLaunchKernelGGL(
