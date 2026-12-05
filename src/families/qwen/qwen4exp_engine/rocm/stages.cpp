@@ -194,6 +194,14 @@ bool DefaultStages::SharedExpert(const StageContext& ctx,
   return true;
 }
 
+bool DefaultStages::SharedExpertUp(const StageContext& ctx,
+                                   const float* x) const {
+  const auto& e = *impl_->executor;
+  const DeviceLayer& l = LayerAccess::Device(ctx.layer);
+  return e.GatedDense(l.shexp_up, l.shexp_gate, x, e.s_.shexp_up, ctx.n_tokens,
+                      nullptr, ctx.error);
+}
+
 bool DefaultStages::JoinSide(const StageContext& ctx) const {
   return impl_->executor->JoinSide(ctx.error);
 }

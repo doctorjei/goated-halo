@@ -183,6 +183,78 @@ __device__ __forceinline__ float RowDot(const u32x4 (&c)[NB], const __half* s,
   return acc + __shfl_xor(acc, 2, kWave);
 }
 
+// The shared expert's down projection, as extra workgroups of the gate+up
+// launch: one 128-row output tile times one 128-value input slice per
+// workgroup, two lanes per row with 64 codes (two Q8_0 blocks) each. The last
+// slice to arrive at a tile sums the slices into shared_out.
+__device__ void SharedDownRange(const I4rExpertArgs& a, int w, _Float16* xs) {
+  const int tiles = static_cast<int>(a.hidden / 128);
+  const int slices = static_cast<int>(a.shared_ff / 128);
+  const int token = w / (tiles * slices);
+  const int r = w % (tiles * slices);
+  const int tile = r / slices, slice = r % slices;
+  const int tid = threadIdx.x, hq = tid & 1;
+  const int row = tile * 128 + (tid >> 1);
+  const std::size_t row_bytes = a.shared_ff;
+  const std::uint8_t* codes =
+      a.shared_down + row * row_bytes + slice * 128 + hq * 64;
+  u32x4 c[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k)
+    c[k] = __builtin_nontemporal_load(
+        reinterpret_cast<const u32x4*>(codes + 16 * k));
+  const __half* scales =
+      reinterpret_cast<const __half*>(a.shared_down +
+                                      std::size_t{a.hidden} * row_bytes) +
+      row * (row_bytes / 32) + slice * 4 + hq * 2;
+  const float* in =
+      a.shared_in + std::size_t(token) * a.shared_ff + slice * 128;
+  if (tid < 128)
+    Stage(xs, tid, in[tid]);
+  __syncthreads();
+  // An int8 code xor 0x80 or'ed into 0x6400 is the f16 1024 + 128 + code.
+  const half2_t bias = AsHalf2(0x64806480u);
+  const half2_t* x = reinterpret_cast<const half2_t*>(xs + hq * 64);
+  float acc = 0.0f;
+#pragma unroll
+  for (int blk = 0; blk < 2; ++blk) {
+    float bsum = 0.0f;
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) {
+      const u32x4 v = c[blk * 2 + kk];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const std::uint32_t wv = v[j] ^ 0x80808080u;
+        const half2_t c02 = AsHalf2((wv & 0x00FF00FFu) | 0x64006400u) - bias;
+        const half2_t c13 =
+            AsHalf2(((wv >> 8) & 0x00FF00FFu) | 0x64006400u) - bias;
+        const int p = (blk * 32 + kk * 16 + 4 * j) / 2;
+        bsum = __builtin_amdgcn_fdot2(c02, x[p], bsum, false);
+        bsum = __builtin_amdgcn_fdot2(c13, x[p + 1], bsum, false);
+      }
+    }
+    acc = fmaf(bsum, __half2float(scales[blk]), acc);
+  }
+  acc += __shfl_xor(acc, 1, kWave);
+  float* part =
+      a.shared_part + (std::size_t(token) * slices + slice) * a.hidden;
+  if (hq == 0)
+    part[row] = acc;
+  if (!LastArrival(a.shared_counters + token * tiles + tile,
+                   static_cast<unsigned>(slices)) ||
+      tid >= kWave)
+    return;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int i = tile * 128 + tid + 32 * j;
+    float sum = 0.0f;
+    for (int sl = 0; sl < slices; ++sl)
+      sum += LoadPartial(a.shared_part +
+                         (std::size_t(token) * slices + sl) * a.hidden + i);
+    a.shared_out[std::size_t(token) * a.hidden + i] = sum;
+  }
+}
+
 // grid.x = slots * (ff / 128) * 4: per slot and 128-row tile, gate and up
 // (bit 1) times the two 64-row halves (bit 0).
 template<int NB>
@@ -190,6 +262,11 @@ __global__ __launch_bounds__(kThreads) void GateUpKernel(I4rExpertArgs a) {
   __shared__ __attribute__((aligned(16))) _Float16 xs[NB * 128];
   __shared__ int members[kMaxMembers];
   const int tiles = a.ff / 128;
+  if (const int routed = a.n_tokens * a.used * tiles * 4;
+      static_cast<int>(blockIdx.x) >= routed) {
+    SharedDownRange(a, static_cast<int>(blockIdx.x) - routed, xs);
+    return;
+  }
   const int slot = blockIdx.x / (tiles * 4);
   const int r = blockIdx.x % (tiles * 4);
   const int tile = r >> 2, up = (r >> 1) & 1, half = r & 1;
@@ -334,6 +411,22 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
         tid < kWave)
       Combine(a, mt, tile);
   }
+}
+
+__global__ void RepackQ8Kernel(const std::uint8_t* __restrict__ src,
+                               std::uint8_t* __restrict__ dst,
+                               std::size_t n_blocks) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n_blocks)
+    return;
+  const std::uint8_t* b = src + i * 34;
+  std::uint8_t* codes = dst + i * 32;
+#pragma unroll
+  for (int k = 0; k < 32; ++k)
+    codes[k] = b[2 + k];
+  std::uint8_t* scales = dst + n_blocks * 32 + i * 2;
+  scales[0] = b[0];
+  scales[1] = b[1];
 }
 
 __global__ void RepackKernel(const std::uint8_t* __restrict__ src,
@@ -811,6 +904,13 @@ int PromptTile(const I4rExpertArgs& a) {
   return a.n_tokens >= kWideTileTokens ? 128 : 64;
 }
 
+bool I4rFusesShared(const I4rExpertArgs& a) {
+  // The staged slice needs NB * 128 >= 128 values of LDS, which every built
+  // hidden width has; the partials reuse down_part (used slices per token).
+  return PromptTile(a) == 0 && a.shared_ff != 0 && a.shared_ff % 128 == 0 &&
+         a.shared_ff / 128 <= a.used && a.hidden % 128 == 0;
+}
+
 bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream) {
   if (const int tile = PromptTile(a); tile != 0) {
     const int slots = a.n_tokens * a.used, blocks = a.n_tokens * a.hidden / 128;
@@ -833,8 +933,14 @@ bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream) {
     GUFO_I4R_LAUNCH(GateUpPromptKernel, a.hidden / 128, (a.ff / 128) * items, a,
                     stream, 64);
   }
+  const std::uint32_t shared_wgs =
+      a.shared_down != nullptr
+          ? a.n_tokens * (a.hidden / 128) * (a.shared_ff / 128)
+          : 0;
+  if (a.shared_down != nullptr && !I4rFusesShared(a))
+    return false;
   GUFO_I4R_LAUNCH(GateUpKernel, a.hidden / 128,
-                  a.n_tokens * a.used * (a.ff / 32), a, stream);
+                  a.n_tokens * a.used * (a.ff / 32) + shared_wgs, a, stream);
 }
 
 bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
@@ -857,6 +963,16 @@ bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
   }
   GUFO_I4R_LAUNCH(DownKernel, a.ff / 128,
                   a.n_tokens * (a.hidden / 128) * a.used * 2, a, stream);
+}
+
+bool I4rRepackQ8(const void* src, void* dst, std::size_t n_blocks,
+                 hipStream_t stream) {
+  if (n_blocks == 0)
+    return true;
+  RepackQ8Kernel<<<(n_blocks + 255) / 256, 256, 0, stream>>>(
+      static_cast<const std::uint8_t*>(src), static_cast<std::uint8_t*>(dst),
+      n_blocks);
+  return hipGetLastError() == hipSuccess;
 }
 
 bool I4rRepack(const void* src, void* dst, std::size_t n_blocks,

@@ -174,6 +174,10 @@ public:
   /// stream when `side`; JoinSide orders the main stream after it.
   bool SharedExpert(const StageContext& ctx, const MoeRouting& routing,
                     const float* x, bool side) const;
+  /// The shared expert's gate and up with SwiGLU only, into
+  /// MoeScratch::shared_up (F32 rows), on the main stream: for overrides that
+  /// run its down projection themselves.
+  bool SharedExpertUp(const StageContext& ctx, const float* x) const;
   bool JoinSide(const StageContext& ctx) const;
   /// Waits for the expert row counts (host_counts) on wide passes; queues
   /// nothing.
