@@ -358,8 +358,18 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (session.mtp_enabled_ && prefill_phase && n > 1) {
     // Every successor except the last one is already known. Consume it while
     // the trunk residual is still in shared scratch. MtpBody reads that
-    // residual into xn before reusing res for the predictor output.
-    PrefillPhase draft_phase(false);
+    // residual into xn before reusing res for the predictor output. The
+    // predictor keeps the prompt pass's wide routes, and its wide Q8
+    // projections take the prompt pass's GEMMs (DenseBatch): decode's row-wise
+    // arithmetic costs about 10 us per new token here. Drafts are verified, so
+    // greedy replies are unchanged; the predictor's cached rows can differ from
+    // decode's in the last bits.
+    PrefillPhase draft_phase(true);
+    struct WideDenseScope {
+      bool& flag;
+      ~WideDenseScope() { flag = false; }
+    } wide_dense{mtp_wide_dense_};
+    mtp_wide_dense_ = true;
     if (!MtpForward(session, tokens.subspan(1), 0, {.kv_only = true}, error_msg,
                     s_.res))
       return false;
