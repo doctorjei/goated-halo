@@ -1181,7 +1181,43 @@ bool Executor::AcquireWidePasses() const {
   if (free_bytes < bytes ||
       gufo::mem::HostAvailableBytes() < gufo::mem::HostFreeFloorBytes() + bytes)
     return false;
-  return scratch_arena_->MapTransient(nullptr);
+  if (!scratch_arena_->MapTransient(nullptr))
+    return false;
+  wide_keep_checked_ = {};
+  return true;
+}
+
+std::size_t Executor::WideKeepMargin() {
+  // GUFO_WIDE_KEEP_GIB: the minimum buffer in GiB (default 8; 0 keeps the set
+  // down to the host floor). A value above the machine's memory never keeps
+  // it.
+  static const std::size_t margin = [] {
+    const char* v = std::getenv("GUFO_WIDE_KEEP_GIB");
+    const double gib =
+        std::max(v != nullptr ? std::strtod(v, nullptr) : 8.0, 0.0);
+    const double bytes = gib * static_cast<double>(1ULL << 30);
+    return bytes >= static_cast<double>(std::numeric_limits<std::size_t>::max())
+               ? std::numeric_limits<std::size_t>::max()
+               : static_cast<std::size_t>(bytes);
+  }();
+  return margin;
+}
+
+bool Executor::KeepWideOr(const std::function<bool()>& map,
+                          std::string* error) const {
+  if (map())
+    return true;
+  // A kept wide set must never make Gufo's own mapping fail: return it and
+  // try once more (not while a wide pass uses it).
+  if (!scratch_arena_ || !scratch_arena_->transient_mapped() ||
+      wide_pass_running_)
+    return false;
+  scratch_arena_->ReleaseTransient();
+  if (!map())
+    return false;
+  if (error != nullptr)
+    error->clear();
+  return true;
 }
 
 void Executor::ReleaseWidePasses() const {
@@ -1191,6 +1227,29 @@ void Executor::ReleaseWidePasses() const {
   if (!scratch_arena_ || !scratch_arena_->transient_mapped() ||
       wide_pass_running_)
     return;
+  // Every prompt with a wide pass mapped the set again (it reclaims page
+  // cache) because the first decode step returned it. Keep it while a minimum
+  // buffer (WideKeepMargin) stays free in the device heap and available on
+  // the host above its floor. Decode steps and the idle tick call this, so
+  // the answer is re-read a few times a second and the set goes back once
+  // the room is gone; Gufo's own K/V mapping returns it first when it runs
+  // short (KeepWideOr).
+  {
+    const std::size_t margin = WideKeepMargin();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - wide_keep_checked_ < std::chrono::milliseconds(250))
+      return;
+    wide_keep_checked_ = now;
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    if (gufo::mem::MemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
+      (void)hipGetLastError();
+      free_bytes = 0;
+    }
+    if (free_bytes >= margin && gufo::mem::HostAvailableBytes() >=
+                                    gufo::mem::HostFreeFloorBytes() + margin)
+      return;
+  }
   scratch_arena_->ReleaseTransient();
 }
 
@@ -1617,9 +1676,14 @@ bool Executor::EnsureKv(Session& session, std::uint32_t trunk_end,
       return region->Ensure(region->shape().rows, error);
     });
   };
-  return ensure(session.kv_regions_, trunk_end) &&
-         ensure(session.mtp_kv_regions_, mtp_end) &&
-         whole(session.pooled_regions_) && whole(session.mtp_pooled_regions_);
+  return KeepWideOr(
+      [&] {
+        return ensure(session.kv_regions_, trunk_end) &&
+               ensure(session.mtp_kv_regions_, mtp_end) &&
+               whole(session.pooled_regions_) &&
+               whole(session.mtp_pooled_regions_);
+      },
+      error);
 }
 
 void Executor::MapKvAhead(Session& session, std::uint32_t trunk_end,
@@ -1634,14 +1698,21 @@ bool Executor::UnshareKv(Session& session, bool draft, std::uint32_t first,
                          std::uint32_t end, std::uint32_t kept,
                          std::uint32_t first_block, std::uint32_t end_block,
                          std::uint32_t kept_block, std::string* error) const {
-  for (const auto& region :
-       draft ? session.mtp_kv_regions_ : session.kv_regions_)
-    if (!region->PrepareWrite(first, end, kept, error))
-      return false;
-  for (const auto& region :
-       draft ? session.mtp_pooled_regions_ : session.pooled_regions_)
-    if (!region->PrepareWrite(first_block, end_block, kept_block, error))
-      return false;
+  const bool prepared = KeepWideOr(
+      [&] {
+        for (const auto& region :
+             draft ? session.mtp_kv_regions_ : session.kv_regions_)
+          if (!region->PrepareWrite(first, end, kept, error))
+            return false;
+        for (const auto& region :
+             draft ? session.mtp_pooled_regions_ : session.pooled_regions_)
+          if (!region->PrepareWrite(first_block, end_block, kept_block, error))
+            return false;
+        return true;
+      },
+      error);
+  if (!prepared)
+    return false;
   // Replaced pages reach the device, and get their copies, only now: one
   // barrier for every buffer. Two atomic reads when nothing was replaced.
   const auto& regions = draft ? session.mtp_kv_regions_ : session.kv_regions_;
