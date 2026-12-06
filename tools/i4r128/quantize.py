@@ -151,6 +151,9 @@ def main() -> int:
     ap.add_argument("--source", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--seed", type=int, default=128)
+    ap.add_argument("--resume", action="store_true",
+                    help="continue an interrupted run: keep the complete tensors of an existing --out "
+                         "with the same plan and write the rest")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2),
                     help="worker processes (one expert matrix each)")
     ap.add_argument("--layers", type=str, default="",
@@ -236,10 +239,31 @@ def main() -> int:
     pad = (-len(head)) % align
 
     t0 = time.time()
-    with args.out.open("wb") as f:
-        f.write(head + b"\0" * pad)
-        for (name, ne, ttype, nbytes, (kind, obj)), off in zip(plan, offsets):
-            assert f.tell() - len(head) - pad == off
+    start = len(head) + pad
+    first = 0
+    if args.resume and args.out.exists():
+        size = args.out.stat().st_size
+        with args.out.open("rb") as old:
+            same = old.read(start) == head + b"\0" * pad
+        if not same:
+            raise SystemExit(f"{args.out}: header differs from this run's plan; not resuming")
+        # Tensors are written in plan order at fixed offsets: those that end
+        # within the file are complete.
+        while first < len(plan):
+            nb = plan[first][3]
+            if start + offsets[first] + (nb + align - 1) // align * align > size:
+                break
+            first += 1
+        print(f"resuming: {first} of {len(plan)} tensors already written", flush=True)
+    mode = "r+b" if first > 0 else "wb"
+    with args.out.open(mode) as f:
+        if first == 0:
+            f.write(head + b"\0" * pad)
+        else:
+            f.seek(start + offsets[first])
+            f.truncate()
+        for (name, ne, ttype, nbytes, (kind, obj)), off in list(zip(plan, offsets))[first:]:
+            assert f.tell() - start == off
             if kind == "copy":
                 f.write(obj["file"].raw(obj))
                 written = obj["span"]

@@ -18,6 +18,7 @@ python3 tools/i4r128/quantize.py \
 - Split sets are found from any one shard; the output is one file.
 - Signs are random per layer from `--seed`; each 128-value block gets the f16
   scale with the least squared error.
+- `--resume` continues an interrupted run from its last complete tensor.
 - `--layers` limits the conversion (Gufo runs I4R128 only on trunk layers, so
   leave an MTP layer out); `--jobs` sets the worker processes.
 - Needs Python 3 and numpy. Checks: `test_i4r128.py` (format, rotation,

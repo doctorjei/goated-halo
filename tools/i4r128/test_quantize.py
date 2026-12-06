@@ -98,7 +98,17 @@ def main() -> int:
                 ref = w[e][x]
                 worst = max(worst, float(np.linalg.norm(back - ref) / np.linalg.norm(ref)))
         assert worst < 0.13, worst
-        print(f"PASS: quantize.py end to end (worst expert rms {worst:.4f})")
+        # Resume: cut the output inside the down tensor, rerun with --resume,
+        # and the result must match the uninterrupted file byte for byte.
+        full = (tmp / "out.gguf").read_bytes()
+        cut = t["blk.0.ffn_down_exps.weight"]["offset"] + g.data_offset + 100
+        (tmp / "out.gguf").write_bytes(full[:cut])
+        r = subprocess.run([sys.executable, str(HERE / "quantize.py"), "--base", str(tmp / "base.gguf"),
+                            "--source", str(tmp / "src-00001-of-00002.gguf"), "--out", str(tmp / "out.gguf"),
+                            "--resume"], capture_output=True, text=True)
+        assert r.returncode == 0 and "resuming: 3 of" in r.stdout, r.stdout + r.stderr
+        assert (tmp / "out.gguf").read_bytes() == full
+        print(f"PASS: quantize.py end to end (worst expert rms {worst:.4f}; resume reproduces the file)")
     return 0
 
 
