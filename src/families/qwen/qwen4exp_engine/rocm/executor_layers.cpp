@@ -1379,7 +1379,7 @@ bool Executor::DefaultAttention(
                    s_.mask + static_cast<std::size_t>(t0) * mask_words_,
                    s_.scores, n, pos, t0, c.indexer_heads, c.indexer_head_dim,
                    c.compress_ratio, c.indexer_top_k / c.compress_ratio,
-                   mask_words_, max_blocks, stream_, live);
+                   mask_words_, max_blocks, stream_, live, &indexer_shortlist_);
     }
     mask = s_.mask;
   }

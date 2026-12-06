@@ -1324,6 +1324,7 @@ private:
   RopeScaling yarn_max_{};  ///< configured static scaling (dynamic ceiling)
   /// Bounded score scratch, shared by sequential selector chunks.
   std::size_t select_score_floats_{0};
+  mutable IndexerShortlist indexer_shortlist_;  // scratch and means cache
   std::vector<void*> allocations_;
   /// Coherent pinned storage, read directly by the GPU through s_.ple_emb.
   /// Reused only after the preceding forward has drained its stream.

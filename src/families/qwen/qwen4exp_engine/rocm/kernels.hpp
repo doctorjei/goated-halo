@@ -676,13 +676,34 @@ void RerotateKeys(const __half* source, __half* destination,
 /// device position (`mask_words` * 32 must cover max_blocks).
 /// `live_blocks`, when nonzero, bounds the complete blocks of the last
 /// query (eager launches only: a captured graph must cover max_blocks).
+/// GUFO_INDEXER_SHORTLIST=N (blocks; default 32768, 0 = exact selection):
+/// prompt passes whose context holds more than 2N blocks rank 8-block
+/// super-blocks by their mean key, keep the best N / 8 per 32-row tile, score
+/// only their blocks and take the top-k over that shortlist. It can select
+/// different blocks than the exact path.
+std::uint32_t IndexerShortlistBlocks();
+
+/// One executor's shortlist scratch (IndexerShortlistBytes) and the layer
+/// whose super-block means it holds.
+struct IndexerShortlist {
+  void* scratch{nullptr};
+  std::size_t bytes{0};
+  const void* means_of{nullptr};
+  std::uint32_t means_max{0};
+  std::uint32_t means_first{0};
+};
+
+/// Scratch for passes of up to `rows` rows over `max_blocks` blocks.
+std::size_t IndexerShortlistBytes(std::uint32_t max_blocks, std::uint32_t rows);
+
 void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   float* scores, std::uint32_t n_tokens,
                   const std::uint32_t* start_pos, std::uint32_t first_token,
                   std::uint32_t heads, std::uint32_t dim, std::uint32_t ratio,
                   std::uint32_t budget, std::uint32_t mask_words,
                   std::uint32_t max_blocks, hipStream_t stream,
-                  std::uint32_t live_blocks = 0);
+                  std::uint32_t live_blocks = 0,
+                  IndexerShortlist* shortlist = nullptr);
 
 /// Per-token attention (decode and narrow batches). With `partials`
 /// (n_tokens * heads * splits * (d + 2) floats) the key tiles are split

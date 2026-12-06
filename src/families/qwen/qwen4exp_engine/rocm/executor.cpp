@@ -780,6 +780,13 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       std::max(kVecBatch * score_stride,
                std::min(std::size_t{5 * 1024 * 1024}, 512 * score_stride));
   s.scores = f32(e->select_score_floats_);
+  // The indexer shortlist works on passes of up to 512 rows (SelectBlocks
+  // chunks); nothing is allocated when it is off.
+  e->indexer_shortlist_.bytes =
+      IndexerShortlistBytes(static_cast<std::uint32_t>(score_stride), 512);
+  if (e->indexer_shortlist_.bytes != 0)
+    e->indexer_shortlist_.scratch =
+        Alloc<std::uint8_t>(a, e->indexer_shortlist_.bytes, error_msg);
   s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
                         kAttnSplits * (c.head_dim + 2));
   s.attn_lists = Alloc<std::uint32_t>(

@@ -381,15 +381,24 @@ __global__ void SelectScoreKernel(const float* q, const __half* blocks,
 // in 500,000 selected). Each row's arithmetic is the same however rows are
 // grouped into launches.
 constexpr std::uint32_t kSelTok = 32;
+// Blocks per super-block of the indexer shortlist (GUFO_INDEXER_SHORTLIST).
+constexpr std::uint32_t kSuper = 8;
+// GUFO_INDEXER_SHORTLIST when unset.
+constexpr std::uint32_t kDefaultShortlist = 32768;
 constexpr std::uint32_t kSelKeys = 128;
 constexpr std::uint32_t kSelKStride = kSelectDim + 8;
 constexpr std::uint32_t kSelChunks = 8;
 
+// kGather: columns are a tile's shortlist (list, tile_len), scores land in
+// compact rows and row t keeps only its first row_len[t] columns.
+template<bool kGather>
 __global__ __launch_bounds__(256) void SelectScoreWmmaKernel(
     const float* q, const __half* blocks, float* scores, std::uint32_t n_tokens,
     const std::uint32_t* start_pos, std::uint32_t first_token,
     std::uint32_t ratio, std::uint32_t budget, std::uint32_t max_blocks,
-    std::uint32_t grid_blocks) {
+    std::uint32_t grid_blocks, const std::uint32_t* list = nullptr,
+    std::uint32_t list_stride = 0, const std::uint32_t* tile_len = nullptr,
+    const std::uint32_t* row_len = nullptr) {
   __shared__ __attribute__((aligned(16))) __half k_lds[kSelKeys * kSelKStride];
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t lane = tid & 31U;
@@ -425,7 +434,12 @@ __global__ __launch_bounds__(256) void SelectScoreWmmaKernel(
   }
   const std::uint32_t last_tok = min(tok0 + kSelTok, n_tokens) - 1U;
   const std::uint32_t limit =
-      min(min((start + last_tok + 1U) / ratio, max_blocks), grid_blocks);
+      kGather
+          ? min(tile_len[blockIdx.x], max_blocks)
+          : min(min((start + last_tok + 1U) / ratio, max_blocks), grid_blocks);
+  const std::uint32_t* tile_list =
+      kGather ? list + static_cast<std::size_t>(blockIdx.x) * list_stride
+              : nullptr;
   const std::uint32_t key_base = blockIdx.y * kSelKeys * kSelChunks;
   for (std::uint32_t c = 0; c < kSelChunks; ++c) {
     const std::uint32_t k0 = key_base + (c * kSelKeys);
@@ -436,9 +450,13 @@ __global__ __launch_bounds__(256) void SelectScoreWmmaKernel(
       const std::uint32_t kb = i / (kSelectDim / 8);
       const std::uint32_t part = i % (kSelectDim / 8);
       uint4 v = {0, 0, 0, 0};
-      if (k0 + kb < limit)
+      if (k0 + kb < limit) {
+        const std::uint32_t c = k0 + kb;
+        const std::uint32_t src =
+            kGather ? tile_list[c / kSuper] * kSuper + c % kSuper : c;
         v = reinterpret_cast<const uint4*>(
-            blocks + (static_cast<std::size_t>(k0 + kb) * kSelectDim))[part];
+            blocks + (static_cast<std::size_t>(src) * kSelectDim))[part];
+      }
       *reinterpret_cast<uint4*>(&k_lds[(kb * kSelKStride) + (part * 8)]) = v;
     }
     __syncthreads();
@@ -462,8 +480,9 @@ __global__ __launch_bounds__(256) void SelectScoreWmmaKernel(
         part_sum += __shfl_xor(part_sum, 16, 32);
         const std::uint32_t tok = tok0 + (wave * 4U) + t;
         if (half_id == 0 && tok < n_tokens) {
-          const std::uint32_t complete = (start + tok + 1U) / ratio;
-          if (complete > budget && b < complete && b < max_blocks)
+          const std::uint32_t complete =
+              kGather ? row_len[tok] : (start + tok + 1U) / ratio;
+          if ((kGather || complete > budget) && b < complete && b < max_blocks)
             scores[(static_cast<std::size_t>(tok) * max_blocks) + b] = part_sum;
         }
       }
@@ -533,7 +552,8 @@ __launch_bounds__(kBlock) __global__
                           const std::uint32_t* start_pos,
                           std::uint32_t first_token, std::uint32_t ratio,
                           std::uint32_t budget, std::uint32_t mask_words,
-                          std::uint32_t max_blocks) {
+                          std::uint32_t max_blocks,
+                          const std::uint32_t* row_len = nullptr) {
   __shared__ std::uint32_t candidates[4096];
   __shared__ std::uint32_t hist[256];
   __shared__ std::uint32_t candidate_count;
@@ -541,8 +561,10 @@ __launch_bounds__(kBlock) __global__
   __shared__ std::uint32_t state[3];  // threshold, remaining, bin count
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t pos = *start_pos + first_token + t;
-  // Only max_blocks scores exist per row (see SelectScoreKernel).
-  const std::uint32_t complete = min((pos + 1) / ratio, max_blocks);
+  // Only max_blocks scores exist per row (see SelectScoreKernel); a
+  // shortlist row has its own length.
+  const std::uint32_t complete =
+      min(row_len != nullptr ? row_len[t] : (pos + 1) / ratio, max_blocks);
   std::uint32_t* words = mask + static_cast<std::size_t>(t) * mask_words;
   for (std::uint32_t w = threadIdx.x; w < mask_words; w += blockDim.x) {
     words[w] = complete <= budget ? 0xFFFFFFFFu : 0u;
@@ -2186,13 +2208,188 @@ void RerotateKeys(const __half* source, __half* destination,
                        rotary, pos_stride, theta, rope, from, to);
 }
 
+// GUFO_INDEXER_SHORTLIST=N (opt-in, N blocks): prompt passes whose context
+// holds more than 2N blocks score 8-block super-blocks by their mean key,
+// keep the best N / 8 of them (plus the partial last one), score only their
+// blocks exactly and take the top-k over that shortlist. Off by default;
+// unlike the exact path it can select different blocks.
+__global__ void SuperMeanKernel(const __half* blocks, __half* means,
+                                std::uint32_t n_super) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_super * kSelectDim)
+    return;
+  const std::uint32_t sb = i / kSelectDim, d = i % kSelectDim;
+  float sum = 0.0F;
+  for (std::uint32_t j = 0; j < kSuper; ++j)
+    sum += __half2float(
+        blocks[(static_cast<std::size_t>(sb) * kSuper + j) * kSelectDim + d]);
+  means[i] = __float2half(sum * (1.0F / kSuper));
+}
+
+// Per 32-token tile and super-block: the best score over the tile's rows
+// that already hold the super-block; tile_complete is the last row's count.
+__global__ void TileMaxKernel(const float* sscores, std::uint32_t s_stride,
+                              std::uint32_t n_tokens,
+                              const std::uint32_t* start_pos,
+                              std::uint32_t first_token, std::uint32_t ratio,
+                              float* tile_scores,
+                              std::uint32_t* tile_complete) {
+  const std::uint32_t tile = blockIdx.x;
+  const std::uint32_t sb = blockIdx.y * blockDim.x + threadIdx.x;
+  const std::uint32_t t0 = tile * kSelTok;
+  const std::uint32_t t1 = min(t0 + kSelTok, n_tokens);
+  const std::uint32_t base = *start_pos + first_token;
+  const std::uint32_t last = (base + t1) / (ratio * kSuper);
+  if (sb == 0 && threadIdx.x == 0)
+    tile_complete[tile] = min(last, s_stride);
+  if (sb >= min(last, s_stride))
+    return;
+  float best = 0.0F;
+  for (std::uint32_t t = t0; t < t1; ++t)
+    if (sb < (base + t + 1) / (ratio * kSuper))
+      best = fmaxf(best, sscores[static_cast<std::size_t>(t) * s_stride + sb]);
+  tile_scores[static_cast<std::size_t>(tile) * s_stride + sb] = best;
+}
+
+// One workgroup per tile: the super-blocks its mask selected, ascending,
+// then the last row's partial one (tile_len blocks); row_len[t] counts the
+// shortlist blocks row t can see.
+__global__ void ShortlistKernel(
+    const std::uint32_t* smask, std::uint32_t smask_words,
+    const std::uint32_t* tile_complete, std::uint32_t n_tokens,
+    const std::uint32_t* start_pos, std::uint32_t first_token,
+    std::uint32_t ratio, std::uint32_t* list, std::uint32_t list_stride,
+    std::uint32_t* tile_len, std::uint32_t* row_len) {
+  __shared__ std::uint32_t before[257];
+  const std::uint32_t tile = blockIdx.x;
+  const std::uint32_t t0 = tile * kSelTok;
+  const std::uint32_t t1 = min(t0 + kSelTok, n_tokens);
+  const std::uint32_t base = *start_pos + first_token;
+  const std::uint32_t complete = (base + t1) / ratio;
+  const std::uint32_t full = tile_complete[tile];
+  const std::uint32_t n_words = min((full + 31) / 32, smask_words);
+  const std::uint32_t per = (n_words + blockDim.x - 1) / blockDim.x;
+  const std::uint32_t* words =
+      smask + static_cast<std::size_t>(tile) * smask_words;
+  const auto word = [&](std::uint32_t w) {
+    std::uint32_t bits = words[w];
+    if ((w + 1) * 32 > full)
+      bits &= w * 32 >= full ? 0u : (1u << (full % 32)) - 1u;
+    return bits;
+  };
+  std::uint32_t count = 0;
+  for (std::uint32_t w = threadIdx.x * per;
+       w < min(n_words, (threadIdx.x + 1) * per); ++w)
+    count += __popc(word(w));
+  before[threadIdx.x + 1] = count;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    before[0] = 0;
+    for (std::uint32_t i = 1; i <= blockDim.x; ++i)
+      before[i] += before[i - 1];
+  }
+  __syncthreads();
+  std::uint32_t* out = list + static_cast<std::size_t>(tile) * list_stride;
+  std::uint32_t at = before[threadIdx.x];
+  for (std::uint32_t w = threadIdx.x * per;
+       w < min(n_words, (threadIdx.x + 1) * per); ++w)
+    for (std::uint32_t bits = word(w); bits != 0; bits &= bits - 1)
+      out[at++] = w * 32 + __ffs(bits) - 1;
+  const std::uint32_t chosen = before[blockDim.x];
+  const std::uint32_t tail = complete - full * kSuper;
+  if (threadIdx.x == 0) {
+    if (tail != 0)
+      out[chosen] = full;
+    tile_len[tile] = chosen * kSuper + tail;
+  }
+  __syncthreads();
+  // Shortlist blocks ascend, so the ones a row cannot see yet are a suffix.
+  const std::uint32_t t = t0 + threadIdx.x;
+  if (threadIdx.x < kSelTok && t < t1) {
+    const std::uint32_t seen = (base + t + 1) / ratio;
+    std::uint32_t n = chosen * kSuper + tail;
+    while (n > 0 && out[(n - 1) / kSuper] * kSuper + (n - 1) % kSuper >= seen)
+      --n;
+    row_len[t] = n;
+  }
+}
+
+// Shortlist positions back to block indices in each row's selection mask.
+__global__ void ShortlistMaskKernel(
+    const std::uint32_t* cmask, std::uint32_t cwords, const std::uint32_t* list,
+    std::uint32_t list_stride, const std::uint32_t* row_len,
+    std::uint32_t* mask, std::uint32_t mask_words) {
+  const std::uint32_t t = blockIdx.x;
+  std::uint32_t* words = mask + static_cast<std::size_t>(t) * mask_words;
+  for (std::uint32_t w = threadIdx.x; w < mask_words; w += blockDim.x)
+    words[w] = 0;
+  __syncthreads();
+  const std::uint32_t* bits = cmask + static_cast<std::size_t>(t) * cwords;
+  const std::uint32_t* row =
+      list + static_cast<std::size_t>(t / kSelTok) * list_stride;
+  for (std::uint32_t j = threadIdx.x; j < row_len[t]; j += blockDim.x) {
+    if ((bits[j / 32] >> (j % 32)) & 1u) {
+      const std::uint32_t b = row[j / kSuper] * kSuper + j % kSuper;
+      atomicOr(&words[b / 32], 1u << (b % 32));
+    }
+  }
+}
+
+// Offsets of the shortlist scratch for `rows` rows over `max_blocks`.
+struct ShortlistLayout {
+  std::uint32_t keep, s_stride, tiles, list_stride, c_stride;
+  std::size_t means, sscores, tscores, tcomplete, smask, list, tile_len,
+      row_len, cand, cmask, bytes;
+  ShortlistLayout(std::uint32_t shortlist, std::uint32_t max_blocks,
+                  std::uint32_t rows) {
+    keep = shortlist / kSuper;
+    s_stride = (max_blocks / kSuper + 31) / 32 * 32;
+    tiles = (rows + kSelTok - 1) / kSelTok;
+    list_stride = keep + 1;
+    c_stride = (list_stride * kSuper + 31) / 32 * 32;
+    const std::size_t n = rows;
+    bytes = 0;
+    const auto take = [&](std::size_t b) {
+      const std::size_t at = bytes;
+      bytes += (b + 255) / 256 * 256;
+      return at;
+    };
+    means = take(std::size_t{s_stride} * kSelectDim * 2);
+    sscores = take(n * s_stride * 4);
+    tscores = take(std::size_t{tiles} * s_stride * 4);
+    tcomplete = take(std::size_t{tiles} * 4);
+    smask = take(std::size_t{tiles} * (s_stride / 32) * 4);
+    list = take(std::size_t{tiles} * list_stride * 4);
+    tile_len = take(std::size_t{tiles} * 4);
+    row_len = take(n * 4);
+    cand = take(n * c_stride * 4);
+    cmask = take(n * (c_stride / 32) * 4);
+  }
+};
+
+std::uint32_t IndexerShortlistBlocks() {
+  static const std::uint32_t blocks = [] {
+    const char* v = std::getenv("GUFO_INDEXER_SHORTLIST");
+    const unsigned long n =
+        v != nullptr ? std::strtoul(v, nullptr, 10) : kDefaultShortlist;
+    return static_cast<std::uint32_t>(n / kSuper * kSuper);
+  }();
+  return blocks;
+}
+
+std::size_t IndexerShortlistBytes(std::uint32_t max_blocks,
+                                  std::uint32_t rows) {
+  const std::uint32_t n = IndexerShortlistBlocks();
+  return n == 0 ? 0 : ShortlistLayout(n, max_blocks, rows).bytes;
+}
+
 void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   float* scores, std::uint32_t n_tokens,
                   const std::uint32_t* start_pos, std::uint32_t first_token,
                   std::uint32_t heads, std::uint32_t dim, std::uint32_t ratio,
                   std::uint32_t budget, std::uint32_t mask_words,
                   std::uint32_t max_blocks, hipStream_t stream,
-                  std::uint32_t live_blocks) {
+                  std::uint32_t live_blocks, IndexerShortlist* state) {
   if (heads != kSelectHeads || dim != kSelectDim) {
     return;
   }
@@ -2201,15 +2398,81 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
   // launch passes its live range, sparing the empty workgroups.
   const std::uint32_t grid_blocks =
       live_blocks != 0 ? std::min(live_blocks, max_blocks) : max_blocks;
+  const std::uint32_t shortlist = IndexerShortlistBlocks();
+  if (state != nullptr && shortlist != 0 && n_tokens > 8 && ratio == 4 &&
+      live_blocks != 0 && grid_blocks > 2 * shortlist) {
+    const ShortlistLayout lay(shortlist, max_blocks, n_tokens);
+    const std::uint32_t keep = lay.keep, s_stride = lay.s_stride,
+                        tiles = lay.tiles, list_stride = lay.list_stride,
+                        c_stride = lay.c_stride;
+    const std::uint32_t n_super = grid_blocks / kSuper;
+    if (auto* base = static_cast<char*>(
+            lay.bytes <= state->bytes ? state->scratch : nullptr)) {
+      auto* means = reinterpret_cast<__half*>(base + lay.means);
+      auto* sscores = reinterpret_cast<float*>(base + lay.sscores);
+      auto* tscores = reinterpret_cast<float*>(base + lay.tscores);
+      auto* tcomplete = reinterpret_cast<std::uint32_t*>(base + lay.tcomplete);
+      auto* smask = reinterpret_cast<std::uint32_t*>(base + lay.smask);
+      auto* list = reinterpret_cast<std::uint32_t*>(base + lay.list);
+      auto* tile_len = reinterpret_cast<std::uint32_t*>(base + lay.tile_len);
+      auto* row_len = reinterpret_cast<std::uint32_t*>(base + lay.row_len);
+      auto* cand = reinterpret_cast<float*>(base + lay.cand);
+      auto* cmask = reinterpret_cast<std::uint32_t*>(base + lay.cmask);
+      // A pass selects in chunks of rows per layer after pooling all its
+      // blocks: the super-block means are computed once per layer and pass.
+      if (blocks != state->means_of || max_blocks != state->means_max ||
+          first_token <= state->means_first) {
+        const std::uint32_t all = max_blocks / kSuper;
+        hipLaunchKernelGGL(SuperMeanKernel,
+                           dim3((all * kSelectDim + 255) / 256), dim3(256), 0,
+                           stream, blocks, means, all);
+        state->means_of = blocks;
+        state->means_max = max_blocks;
+      }
+      state->means_first = first_token;
+      const dim3 sgrid(tiles, (n_super + (kSelKeys * kSelChunks) - 1) /
+                                  (kSelKeys * kSelChunks));
+      hipLaunchKernelGGL(SelectScoreWmmaKernel<false>, sgrid, dim3(256), 0,
+                         stream, q, means, sscores, n_tokens, start_pos,
+                         first_token, ratio * kSuper, 0, s_stride, n_super,
+                         nullptr, 0, nullptr, nullptr);
+      hipLaunchKernelGGL(TileMaxKernel,
+                         dim3(tiles, (s_stride + kThreads - 1) / kThreads),
+                         dim3(kThreads), 0, stream, sscores, s_stride, n_tokens,
+                         start_pos, first_token, ratio, tscores, tcomplete);
+      hipLaunchKernelGGL(SelectMarkKernel<kThreads>, dim3(tiles),
+                         dim3(kThreads), 0, stream, smask, tscores, start_pos,
+                         first_token, ratio * kSuper, keep, s_stride / 32,
+                         s_stride, tcomplete);
+      hipLaunchKernelGGL(ShortlistKernel, dim3(tiles), dim3(256), 0, stream,
+                         smask, s_stride / 32, tcomplete, n_tokens, start_pos,
+                         first_token, ratio, list, list_stride, tile_len,
+                         row_len);
+      const dim3 cgrid(tiles, (c_stride + (kSelKeys * kSelChunks) - 1) /
+                                  (kSelKeys * kSelChunks));
+      hipLaunchKernelGGL(SelectScoreWmmaKernel<true>, cgrid, dim3(256), 0,
+                         stream, q, blocks, cand, n_tokens, start_pos,
+                         first_token, ratio, 0, c_stride, c_stride, list,
+                         list_stride, tile_len, row_len);
+      hipLaunchKernelGGL(SelectMarkKernel<kThreads>, dim3(n_tokens),
+                         dim3(kThreads), 0, stream, cmask, cand, start_pos,
+                         first_token, ratio, budget, c_stride / 32, c_stride,
+                         row_len);
+      hipLaunchKernelGGL(ShortlistMaskKernel, dim3(n_tokens), dim3(256), 0,
+                         stream, cmask, c_stride / 32, list, list_stride,
+                         row_len, mask, mask_words);
+      return;
+    }
+  }
   // Prompt passes (more than 8 rows) score on the matrix cores unless
   // GUFO_PRECISION=exact; decode and draft verification keep SelectScoreKernel.
   if (!ExactNumerics() && n_tokens > 8) {
     const dim3 wgrid(
         (n_tokens + kSelTok - 1) / kSelTok,
         (grid_blocks + (kSelKeys * kSelChunks) - 1) / (kSelKeys * kSelChunks));
-    hipLaunchKernelGGL(SelectScoreWmmaKernel, wgrid, dim3(256), 0, stream, q,
-                       blocks, scores, n_tokens, start_pos, first_token, ratio,
-                       budget, max_blocks, grid_blocks);
+    hipLaunchKernelGGL(SelectScoreWmmaKernel<false>, wgrid, dim3(256), 0,
+                       stream, q, blocks, scores, n_tokens, start_pos,
+                       first_token, ratio, budget, max_blocks, grid_blocks);
   } else {
     const dim3 grid(n_tokens, (grid_blocks + kThreads - 1) / kThreads);
     hipLaunchKernelGGL(SelectScoreKernel, grid, dim3(kThreads), 0, stream, q,
@@ -2222,7 +2485,7 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
   hipLaunchKernelGGL(mark, dim3(n_tokens),
                      dim3(n_tokens <= 4 ? kNarrowMarkThreads : kThreads), 0,
                      stream, mask, scores, start_pos, first_token, ratio,
-                     budget, mask_words, max_blocks);
+                     budget, mask_words, max_blocks, nullptr);
 }
 
 void Attention(const float* q, const __half* k_cache, const __half* v_cache,

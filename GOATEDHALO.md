@@ -40,6 +40,7 @@ Q8_0 MTP head unless noted; times are first token unless noted.
 | I4R128 experts: f16 hand-off between gate/up and down | −1.1 % more on long passes | within one f16 rounding |
 | I4R128 experts: deferred recurrent rollback | decode −2.8 to −3.9 % with MTP, −1.5 % without | yes |
 | I4R128 experts: verify-batch members staged together | decode −0.7 % with MTP | yes |
+| Indexer shortlist above 262K context | warm turns −6 % at 300K, −17 % at 500–700K, −30 % at 900K+ (Qwen4 35B-A3B) | no (`GUFO_INDEXER_SHORTLIST=0`) |
 
 Together on deep cached turns, the indexer, chunked delta rule and scratch
 changes give −3.7 % at 65K growing to −10 % at 225K against Gufo's exact
@@ -64,6 +65,14 @@ kernels.
 - **I4R128 quantizer**: `tools/i4r128/` writes I4R128 models from BF16
   weights, including the rotation metadata and sign tensors
   ([README](tools/i4r128/README.md)).
+- **Indexer shortlist** (long contexts): the sparse-attention indexer scores
+  every 4-token block of the context for each new token, so its cost grows
+  with depth (about a quarter of GPU time at 860K). Above 262K tokens the
+  shortlist first scores 32-token super-blocks by their mean key and runs the
+  exact block scoring only inside the best 128K tokens of them. As of
+  December 2026 on Qwen4 35B-A3B: warm turns from 48K to 993K took 15.9 %
+  less prompt time in total (−30 % at 900K+, unchanged below 262K), with
+  matched-token NLL within ±0.07 % of exact at 800K.
 - **System prompt warm-up**: the server saves the newest system message of
   1,024 tokens or more and prefills it at the next start, so the first
   conversation after a restart finds it cached (`--warm-system-prompt`;
@@ -75,6 +84,7 @@ kernels.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
+| `GUFO_INDEXER_SHORTLIST` | `32768` | Blocks (4 tokens each) the long-context indexer shortlist keeps. Above twice that context (262K tokens by default), prompt passes rank 32-token super-blocks by their mean key and score only the best ones exactly; below it, selection is exact. `0` keeps exact selection at every length. |
 | `GUFO_PRECISION` | `fp16` | `exact`: Gufo's exact kernels for the indexer, the gated delta rule and the draft head's prompt pass. `fp16`: the faster kernels, which differ within tolerance. |
 | `--warm-system-prompt` | `auto` | `auto`: save the newest system message of 1,024+ tokens, one file per model, under `--cache-disk` or `~/.cache/gufo`, and prefill it at startup. `FILE`: warm from a fixed file, written only while it is missing. `off`: neither. |
 | `GUFO_WIDE_KEEP_GIB` | `8` | Minimum free memory (GiB, device and host, above Gufo's floor) for keeping the wide pass scratch mapped between prompts; `0` keeps it down to the floor, a value above installed memory never keeps it. Gufo's own memory mapping takes it back first when it runs short. |
