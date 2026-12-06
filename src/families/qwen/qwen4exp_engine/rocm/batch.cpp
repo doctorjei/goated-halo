@@ -802,9 +802,8 @@ bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
 
 bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                           std::uint32_t rows, std::string* error) const {
-  // The predictor's prompt pass: wide Q8 rows take the prompt pass's GEMMs.
-  // The predictor rewrites its buffers in place, so the staged copies Dense
-  // keys by address may be stale; stage this input afresh.
+  // The predictor's prompt pass: wide Q8 rows take Dense's GEMMs, with the
+  // input staged afresh (the predictor rewrites its buffers in place).
   if (mtp_wide_dense_ && w.type == core::GgmlType::kQ8_0 &&
       rows > kDecodeRows && w.format_state == nullptr) {
     half_src_ = nullptr;

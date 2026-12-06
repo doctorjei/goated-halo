@@ -359,11 +359,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     // Every successor except the last one is already known. Consume it while
     // the trunk residual is still in shared scratch. MtpBody reads that
     // residual into xn before reusing res for the predictor output. The
-    // predictor keeps the prompt pass's wide routes, and its wide Q8
-    // projections take the prompt pass's GEMMs (DenseBatch): decode's row-wise
-    // arithmetic costs about 10 us per new token here. Drafts are verified, so
-    // greedy replies are unchanged; the predictor's cached rows can differ from
-    // decode's in the last bits, so GUFO_EXACT=1 keeps decode's routes.
+    // predictor takes the prompt pass's wide routes and GEMMs (DenseBatch);
+    // its cached rows then differ from decode's in the last bits, so
+    // GUFO_EXACT=1 keeps decode's.
     const bool wide = !ExactNumerics();
     PrefillPhase draft_phase(wide);
     struct WideDenseScope {
