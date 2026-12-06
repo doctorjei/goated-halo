@@ -1,18 +1,6 @@
-> **Goated Halo**: *Gufo Optimized for AMD, Technical Experimental Design,
-> Halo Build.* This repository is a fork of
-> [Gufo](https://github.com/gufo-org/gufo) with extra speed work for Strix
-> Halo, fast by default (`GUFO_PRECISION=exact` for Gufo's exact kernels). See
-> [GOATEDHALO.md](GOATEDHALO.md) for what differs; the rest of this README is
-> Gufo's.
+# Goated Halo
+*Gufo Optimized for AMD, Technical Experimental Design, Halo Build.* This repository is a fork of [Gufo](https://github.com/gufo-org/gufo) with extra speed work for Strix Halo, fast by default (`GUFO_PRECISION=exact` for Gufo's exact kernels). See [GOATEDHALO.md](GOATEDHALO.md) for what differs.
 
-# Gufo: The ***Open Source*** Strix Halo AI engine
-
-<p align="center">
-  <img src="assets/gufo-logo.jpg" alt="Gufo logo" width="180">
-</p>
-
-<p align="center">
-  <a href="https://github.com/gufo-org/gufo/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/gufo-org/gufo?label=release&amp;logo=github&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
   <a href="https://gufo.blog/docs"><img alt="Documentation" src="https://img.shields.io/badge/docs-gufo.blog-2f5d3a?logo=readthedocs&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
   <a href="docs/extension-api.md#versions"><img alt="Extension API series" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgufo-org%2Fgufo%2Fmain%2Finclude%2Fgufo%2Fext%2Fapi-series.json&amp;query=%24.minor&amp;prefix=0.&amp;label=extension%20API&amp;logo=cplusplus&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/gufo-org/gufo?logo=opensourceinitiative&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
