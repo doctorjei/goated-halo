@@ -219,6 +219,8 @@ struct InferenceBackend::Impl {
       return;
     const auto end =
         current.scheduler->runner().SharedInstructionTokens(tokens);
+    Logger::Debug("cache",
+                  "event=system_prompt_seen tokens=" + std::to_string(end));
     if (context == nullptr || context->CacheIdentity(end).empty())
       saver->Capture(tokens, end);
   }
@@ -867,6 +869,9 @@ void InferenceBackend::warm_system_prompt(
     const std::lock_guard<std::mutex> lock(impl_->state_mutex);
     impl_->warmer = warmer;
   }
+  Logger::Info("cache",
+               "event=system_prompt_file path=" + warmer->path().string() +
+                   " tokens=" + std::to_string(tokens.size()));
   if (tokens.empty())
     return;
   // The saved block must still be this model's whole system block; it is

@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "src/platform/os/fs.hpp"
+#include "src/runtime/logging/logging.hpp"
 
 namespace gufo::server {
 namespace {
@@ -81,12 +82,21 @@ void SystemPromptWarmer::Capture(std::span<const std::uint32_t> prompt,
   tmp += ".tmp";
   {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out.write(data.data(), static_cast<std::streamsize>(data.size())))
+    if (!out.write(data.data(), static_cast<std::streamsize>(data.size()))) {
+      Logger::Warn("cache",
+                   "event=system_prompt_save_failed path=" + tmp.string());
       return;
+    }
   }
   std::filesystem::rename(tmp, path_, ec);
-  if (!ec)
-    saved_.assign(block.begin(), block.end());
+  if (ec) {
+    Logger::Warn("cache", "event=system_prompt_save_failed path=" +
+                              path_.string() + " error=" + ec.message());
+    return;
+  }
+  saved_.assign(block.begin(), block.end());
+  Logger::Info("cache", "event=system_prompt_saved tokens=" +
+                            std::to_string(block.size()));
 }
 
 std::vector<std::uint32_t> SystemPromptWarmer::Load() const {
