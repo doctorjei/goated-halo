@@ -14,7 +14,7 @@ those still in review and those that relax upstream's exactness rules.
 **Fast by default.** Gufo keeps several computations bit-exact: the same bytes
 however a prompt is split into passes, and exact F32 indexer scores. Goated Halo
 uses faster kernels whose results differ within tolerance (greedy replies were
-identical in every A/B below). `GUFO_EXACT=1` brings back Gufo's exact
+identical in every A/B below). `GUFO_PRECISION=exact` brings back Gufo's exact
 kernels for all of them.
 
 Everything else here gives the same results as Gufo. Binaries, options,
@@ -28,9 +28,9 @@ Q8_0 MTP head unless noted; times are first token unless noted.
 
 | Change | Effect | Exact? |
 | --- | --- | --- |
-| Indexer block scoring on the matrix cores, prompt passes | first token −3 % at 65K to −8 % at 225K deep cached turns | no (`GUFO_EXACT=1`) |
-| Chunked gated delta rule for prompt passes | about 1–2 % more on top of the indexer change | no (`GUFO_EXACT=1`) |
-| Draft head's prompt pass on the wide routes | about −1 % on long cached turns | no (`GUFO_EXACT=1`) |
+| Indexer block scoring on the matrix cores, prompt passes | first token −3 % at 65K to −8 % at 225K deep cached turns | no (`GUFO_PRECISION=exact`) |
+| Chunked gated delta rule for prompt passes | about 1–2 % more on top of the indexer change | no (`GUFO_PRECISION=exact`) |
+| Draft head's prompt pass on the wide routes | about −1 % on long cached turns | no (`GUFO_PRECISION=exact`) |
 | Wide pass scratch kept mapped between prompts | −6.5 to −7.5 % on turns at 92K–105K depth; up to −5 to −9 % on warm 8K prompts | yes |
 | Wide pass scratch mapped at load | first prompt after start −5 % | yes |
 | Prompt lookup splices the next list entry into copied lines | tool-call turns −27 to −42 % ms per token | yes |
@@ -60,7 +60,7 @@ kernels.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `GUFO_EXACT=1` | off | Gufo's exact kernels for the indexer, the gated delta rule and the draft head's prompt pass |
+| `GUFO_PRECISION` | `fp16` | `exact`: Gufo's exact kernels for the indexer, the gated delta rule and the draft head's prompt pass. `fp16`: the faster kernels, which differ within tolerance. |
 | `GUFO_WIDE_KEEP_GIB` | `8` | Minimum free memory (GiB, device and host, above Gufo's floor) for keeping the wide pass scratch mapped between prompts; `0` keeps it down to the floor, a value above installed memory never keeps it. Gufo's own memory mapping takes it back first when it runs short. |
 
 ## Upstream

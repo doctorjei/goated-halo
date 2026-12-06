@@ -373,8 +373,8 @@ __global__ void SelectScoreKernel(const float* q, const __half* blocks,
 }
 
 // Indexer scores on the matrix cores, for prompt passes (SelectBlocks picks it
-// above 8 rows; GUFO_EXACT=1 keeps SelectScoreKernel). A workgroup takes
-// 32 rows (8 waves x 16 query rows: 4 rows x 4 heads) and sweeps up to
+// above 8 rows; GUFO_PRECISION=exact keeps SelectScoreKernel). A workgroup
+// takes 32 rows (8 waves x 16 query rows: 4 rows x 4 heads) and sweeps up to
 // kSelChunks x 128 key blocks staged through LDS. Queries enter as an f16 high
 // part plus an f16 remainder, accumulated in f32: close to SelectScoreKernel's
 // F32 sums, not bit-identical (blocks at the top-k boundary can swap, about 1
@@ -2202,7 +2202,7 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
   const std::uint32_t grid_blocks =
       live_blocks != 0 ? std::min(live_blocks, max_blocks) : max_blocks;
   // Prompt passes (more than 8 rows) score on the matrix cores unless
-  // GUFO_EXACT=1; decode and draft verification keep SelectScoreKernel.
+  // GUFO_PRECISION=exact; decode and draft verification keep SelectScoreKernel.
   if (!ExactNumerics() && n_tokens > 8) {
     const dim3 wgrid(
         (n_tokens + kSelTok - 1) / kSelTok,

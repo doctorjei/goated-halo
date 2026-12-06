@@ -2171,8 +2171,8 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                          out_half_stride, n_tokens, k_heads, v_heads, eps,
                          checkpoint);
     };
-    // GUFO_EXACT=1 keeps the row-split kernel, whose bytes do not depend on
-    // how a prompt is split into passes.
+    // GUFO_PRECISION=exact keeps the row-split kernel, whose bytes do not
+    // depend on how a prompt is split into passes.
     const bool exact = ExactNumerics();
     if (out_q8 != nullptr) {
       launch(exact ? GdnPrefillKernel<GdnOutput::kQ8>
