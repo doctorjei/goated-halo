@@ -59,6 +59,8 @@ struct TextServeConfig {
   std::chrono::seconds cache_disk_max_age{0};
   /// --cache-events: serve GET /cache and GET /cache/events (experimental).
   bool cache_events = false;
+  /// `--warm-system-prompt`: empty (auto), `off` or a file.
+  std::string warm_system_prompt;
   bool log_progress = false;
   bool enable_yarn = false;
   std::string trace_path;

@@ -833,6 +833,7 @@ Cache:
       --cache-disk-staging-bytes <N>   Flash-Next: pinned disk transfer buffer allocated at startup within the RAM ceiling, not a checkpoint size limit (default: 0 = 8 MiB). Other models: RAM limit for queued snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8 available RAM)
       --cache-disk-max-age <DURATION>  Retire a disk checkpoint not stored or restored for DURATION: a whole number followed by s, m, h or d, such as 24h (default: no limit)
       --cache-events                   Serve the experimental GET /cache listing and GET /cache/events stream of retained checkpoints
+      --warm-system-prompt <FILE|off>  Prefill a saved system prompt at startup (default: auto: save the newest system message of 1024+ tokens per model, under --cache-disk or the user cache directory; FILE: warm from FILE, written only while missing; off: neither)
 
 Logging:
       --log-progress       Log live prefill and decode progress (needs --log-level=info or debug)

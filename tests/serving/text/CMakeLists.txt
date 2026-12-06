@@ -99,3 +99,8 @@ if(NOT WIN32)
   target_compile_definitions(text_generation_scheduler_scenario_test PRIVATE
     GUFO_TEXT_SCHEDULER_SCENARIOS="${CMAKE_CURRENT_SOURCE_DIR}/text_generation_scheduler_scenarios.golden")
 endif()
+
+gufo_add_test(system_prompt_warmer_test
+  SOURCES system_prompt_warmer_test.cpp
+  LIBS gufo_serving
+  LABELS cpu server cache)

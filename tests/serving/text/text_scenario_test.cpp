@@ -336,6 +336,7 @@ void Launch(std::string_view name, const fs::path& base,
             server::TextServeConfig config, Given given = {},
             const Use& use = {}) {
   transcript << name << ":\n";
+  config.warm_system_prompt = "off";  // its file is under the user's cache
   if (given.server.port == 8080)
     given.server.port = FreePort();
   const int port = given.server.port;
@@ -944,6 +945,7 @@ int RunRank(char** argv) {
   (rank == 0 ? config.tp_bind : config.tp_peer) =
       "127.0.0.1:" + std::string(argv[4]);
   config.tp_token_file = argv[5];
+  config.warm_system_prompt = "off";
   config.tp_transport = "tcp";
   config.tp_options_given = true;
   if (scenario == "no factory")

@@ -738,7 +738,8 @@ add_library(gufo_serving STATIC
   src/serving/text/text_model_runner.cpp
   src/serving/text/text_generation_scheduler.cpp
   src/serving/text/inference_backend.cpp
-  src/serving/text/speculative_settings.cpp)
+  src/serving/text/speculative_settings.cpp
+  src/serving/text/system_prompt_warmer.cpp)
 target_link_libraries(gufo_serving PUBLIC gufo_ext_runtime gufo_logging
   gufo_core gufo_cache gufo_sched gufo_mem)
 # Rank 1's store of rank 0's cache entries, mirrored over the bulk connection,
