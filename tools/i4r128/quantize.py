@@ -154,13 +154,16 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2),
                     help="worker processes (one expert matrix each)")
     ap.add_argument("--layers", type=str, default="",
-                    help="comma-separated layer numbers to convert (default: all)")
+                    help="layers to convert, e.g. 0-39 or 1,3,5 (default: all)")
     args = ap.parse_args()
 
     base = [Gguf(p) for p in shard_set(args.base)]
     source = [Gguf(p) for p in shard_set(args.source)]
     src = {t["name"]: t for g in source for t in g.tensors}
-    only = {int(x) for x in args.layers.split(",") if x}
+    only = set()
+    for part in filter(None, args.layers.split(",")):
+        lo, _, hi = part.partition("-")
+        only.update(range(int(lo), int(hi or lo) + 1))
     first = base[0]
 
     # Output tensor list: base order, experts retyped, signs after a layer's
