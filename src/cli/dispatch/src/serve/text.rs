@@ -52,6 +52,7 @@ pub struct GufoCliServeLlm {
     pub cache_disk_directory: GufoCliBytes,
     pub cache_disk_bytes: GufoCliUnsigned,
     pub cache_disk_staging_bytes: GufoCliUnsigned,
+    pub warm_system_prompt: GufoCliBytes,
     pub log_progress: bool,
     pub trace_path: GufoCliBytes,
 }
@@ -89,6 +90,7 @@ pub(crate) struct Config {
     pub cache_disk_directory: Vec<u8>,
     pub cache_disk_bytes: Option<u64>,
     pub cache_disk_staging_bytes: Option<u64>,
+    pub warm_system_prompt: Vec<u8>,
     pub log_progress: bool,
     pub trace_path: Vec<u8>,
 }
@@ -135,6 +137,7 @@ impl Config {
             cache_disk_directory: bytes(&self.cache_disk_directory),
             cache_disk_bytes: unsigned(self.cache_disk_bytes),
             cache_disk_staging_bytes: unsigned(self.cache_disk_staging_bytes),
+            warm_system_prompt: bytes(&self.warm_system_prompt),
             log_progress: self.log_progress,
             trace_path: bytes(&self.trace_path),
         };
@@ -179,6 +182,7 @@ pub(crate) struct Options {
     cache_disk: usize,
     cache_disk_bytes: usize,
     cache_disk_staging_bytes: usize,
+    warm_system_prompt: usize,
     log_progress: usize,
     trace: usize,
 }
@@ -413,6 +417,16 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
             b"Cache",
             Kind::Unsigned,
         );
+        let warm_system_prompt = add(
+            b"",
+            b"--warm-system-prompt",
+            b"auto|off|FILE",
+            b"Prefill a saved system prompt at startup (default: auto: save the newest system \
+message of 1024+ tokens per model, under --cache-disk or the user cache directory; FILE: warm \
+from FILE, written only while missing; off: neither)",
+            b"Cache",
+            Kind::Bytes,
+        );
         let log_progress = add(
             b"",
             b"--log-progress",
@@ -454,6 +468,7 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
             cache_disk,
             cache_disk_bytes,
             cache_disk_staging_bytes,
+            warm_system_prompt,
             log_progress,
             trace,
         }
@@ -506,6 +521,7 @@ impl Options {
             cache_disk_directory: bytes(self.cache_disk),
             cache_disk_bytes: parsed.unsigned(self.cache_disk_bytes),
             cache_disk_staging_bytes: parsed.unsigned(self.cache_disk_staging_bytes),
+            warm_system_prompt: bytes(self.warm_system_prompt),
             log_progress: parsed.flag(self.log_progress),
             trace_path: bytes(self.trace),
         }

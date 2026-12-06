@@ -95,6 +95,7 @@ server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
   text.cache_disk_directory = PathOf(options.cache_disk_directory);
   Set(options.cache_disk_bytes, &text.cache_disk_bytes);
   Set(options.cache_disk_staging_bytes, &text.cache_disk_staging_bytes);
+  text.warm_system_prompt = Native(options.warm_system_prompt);
   text.log_progress = options.log_progress;
   text.trace_path = Native(options.trace_path);
   // As `gufo --version` prints it; CMake defines both for this target.

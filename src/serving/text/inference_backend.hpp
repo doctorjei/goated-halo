@@ -175,6 +175,11 @@ public:
   [[nodiscard]] std::optional<std::string> render_chat_prompt(
       const ChatRequest& request) const override;
 
+  /// Saves long system blocks of chat prompts and prefills the saved one in
+  /// the background (`--warm-system-prompt`; system_prompt_warmer.hpp).
+  void warm_system_prompt(std::string_view setting,
+                          const std::filesystem::path& cache_disk);
+
   /// Token ids of raw text, as complete() tokenizes a prompt.
   [[nodiscard]] std::optional<std::vector<std::uint32_t>> tokenize(
       std::string_view text) const override;

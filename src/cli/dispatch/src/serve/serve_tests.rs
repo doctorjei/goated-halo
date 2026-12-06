@@ -35,6 +35,18 @@ fn text_options_keep_defaults_unless_given() {
     assert_eq!(config.sampling.top_p, None);
     assert_eq!(config.served_model_names, [b"x".to_vec()]);
     assert_eq!(config.max_pending_requests_per_client, None);
+    assert!(config.warm_system_prompt.is_empty());
+}
+
+#[test]
+fn warm_system_prompt_takes_off_or_a_file() {
+    for value in ["off", "auto", "prompt.tokens"] {
+        let (_, _, config) =
+            text::parse(&args(&["-m", "a.gguf", "--warm-system-prompt", value]), &[], &float)
+                .unwrap()
+                .unwrap();
+        assert_eq!(config.warm_system_prompt, value.as_bytes());
+    }
 }
 
 /// The first line of clap's message, after `error: `.
