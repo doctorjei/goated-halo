@@ -47,15 +47,19 @@ struct I4rExpertArgs {
   int2* group_items;            ///< [I4rPromptItems(slots, n_experts)]
   std::int32_t* group_n_items;  ///< [1]
   __half* xr;                   ///< [n_tokens][hidden]
-  /// Optional (decode and verify batches, I4rFusesShared): the shared
-  /// expert's down projection as extra workgroups of the gate+up launch.
-  /// shared_down is its Q8_0 [hidden][shared_ff] in I4rRepackQ8's layout;
-  /// the last slice to arrive at a 128-row tile writes shared_out. Null
-  /// shared_down: the shared expert is computed elsewhere.
+  /// Optional (decode and verify batches, I4rFusesShared): the whole shared
+  /// expert as extra workgroups of the two launches. Its Q8_0 matrices are
+  /// in I4rRepackQ8's layout: gate and up [shared_ff][hidden] (gate+up
+  /// launch, which writes the SwiGLU rows), down [hidden][shared_ff] (down
+  /// launch, whose combine adds its slices). Null shared_down: the shared
+  /// expert comes from shared_out.
+  const std::uint8_t* shared_gate_w;
+  const std::uint8_t* shared_up_w;
   const std::uint8_t* shared_down;
-  const float* shared_in;     ///< [n_tokens][shared_ff] SwiGLU rows
+  float* shared_gu;           ///< [n_tokens][2][shared_ff] gate, up rows
+  float* shared_in;           ///< [n_tokens][shared_ff] SwiGLU rows
   float* shared_part;         ///< [n_tokens][shared_ff / 128][hidden]
-  unsigned* shared_counters;  ///< [n_tokens][hidden / 128], zero
+  unsigned* shared_counters;  ///< [n_tokens][shared_ff / 128], zero
   std::uint32_t shared_ff;
 };
 
@@ -72,8 +76,10 @@ struct I4rExpertArgs {
 
 /// Whether the kernels are built for this hidden size and expert width.
 [[nodiscard]] bool I4rExpertsSupported(std::uint32_t hidden, std::uint32_t ff);
-/// Whether I4rGateUp computes the shared expert's down projection itself
-/// for this batch (decode and verify kernels, supported widths).
+/// Widest batch whose shared expert the I4R launches compute themselves.
+inline constexpr std::uint32_t kMaxFusedTokens = 32;
+/// Whether the I4R launches compute the shared expert themselves for this
+/// batch (decode and verify kernels, supported widths).
 [[nodiscard]] bool I4rFusesShared(const I4rExpertArgs& a);
 /// Leaves the down input of every slot in gate_part.
 [[nodiscard]] bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream);

@@ -2,6 +2,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <array>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp"
@@ -46,24 +47,47 @@ public:
       }
       words = (words + 3) / 4 * 4;
       offsets_.push_back(words);
-      // The shared-expert down counters, then (16-byte aligned) each I4R
-      // layer's Q8_0 shared down in I4rRepackQ8's layout.
+      // The fused shared expert (rocm::I4rFusesShared): counters and F32
+      // rows for kMaxFusedTokens tokens, then (16-byte aligned) each I4R
+      // layer's Q8_0 gate, up and down in I4rRepackQ8's layout.
       std::size_t bytes =
           words * 4 + std::size_t{limits.max_batch} * gate.cols() * 2;
-      bytes = (bytes + 15) / 16 * 16;
-      shared_counters_ = bytes;
-      bytes += std::size_t{limits.max_batch} * (gate.cols() / 128) * 4;
-      shared_down_.assign(limits.layers.size(), 0);
+      shared_ff_ = 0;
+      shared_layers_.assign(limits.layers.size(), {});
       for (const Layer& l : limits.layers) {
+        const Tensor sg = l.tensor(TensorId::kShexpGate);
+        const Tensor su = l.tensor(TensorId::kShexpUp);
         const Tensor sd = l.tensor(TensorId::kShexpDown);
+        const auto q8 = ::gufo::core::GgmlType::kQ8_0;
         if (State(l.tensor(TensorId::kFfnGateExps)) == nullptr ||
-            sd.type() != ::gufo::core::GgmlType::kQ8_0 ||
+            sg.type() != q8 || su.type() != q8 || sd.type() != q8 ||
             sd.cols() % 128 != 0 || sd.rows() != gate.cols() ||
-            l.index() >= shared_down_.size())
+            sg.rows() != sd.cols() || su.rows() != sd.cols() ||
+            sg.cols() != gate.cols() || su.cols() != gate.cols() ||
+            (shared_ff_ != 0 && sd.cols() != shared_ff_) ||
+            l.index() >= shared_layers_.size())
           continue;
-        bytes = (bytes + 15) / 16 * 16;
-        shared_down_[l.index()] = bytes;
-        bytes += std::size_t{sd.rows()} * sd.cols() / 32 * 34;
+        shared_ff_ = sd.cols();
+        const std::size_t matrix = std::size_t{sd.rows()} * sd.cols() / 32 * 34;
+        auto& off = shared_layers_[l.index()];
+        for (std::size_t& o : off) {
+          bytes = (bytes + 15) / 16 * 16;
+          o = bytes;
+          bytes += matrix;
+        }
+      }
+      if (shared_ff_ != 0) {
+        const std::size_t t = rocm::kMaxFusedTokens;
+        const auto region = [&](std::size_t* at, std::size_t n) {
+          bytes = (bytes + 15) / 16 * 16;
+          *at = bytes;
+          bytes += n;
+        };
+        region(&shared_counters_, t * (shared_ff_ / 128) * 4);
+        region(&shared_gu_, t * 2 * shared_ff_ * 4);
+        region(&shared_in_, t * shared_ff_ * 4);
+        region(&shared_part_,
+               t * (shared_ff_ / 128) * std::size_t{gate.cols()} * 4);
       }
       return bytes;
     }
@@ -77,13 +101,17 @@ public:
     bool ok = hipMemsetAsync(counters_, 0, attachment.scratch_bytes,
                              attachment.stream) == hipSuccess;
     for (const Layer& l : attachment.limits.layers) {
-      if (!ok || l.index() >= shared_down_.size() ||
-          shared_down_[l.index()] == 0)
+      if (!ok || l.index() >= shared_layers_.size() ||
+          shared_layers_[l.index()][0] == 0)
         continue;
-      const Tensor sd = l.tensor(TensorId::kShexpDown);
-      ok = rocm::I4rRepackQ8(sd.data(), Bytes(shared_down_[l.index()]),
-                             std::size_t{sd.rows()} * sd.cols() / 32,
-                             attachment.stream);
+      const TensorId ids[3] = {TensorId::kShexpGate, TensorId::kShexpUp,
+                               TensorId::kShexpDown};
+      for (int i = 0; i < 3 && ok; ++i) {
+        const Tensor t = l.tensor(ids[i]);
+        ok = rocm::I4rRepackQ8(t.data(), Bytes(shared_layers_[l.index()][i]),
+                               std::size_t{t.rows()} * t.cols() / 32,
+                               attachment.stream);
+      }
     }
     if (ok && hipStreamSynchronize(attachment.stream) == hipSuccess)
       return true;
@@ -137,24 +165,28 @@ public:
                           .group_items = Words<int2>(3),
                           .group_n_items = Words<std::int32_t>(4),
                           .xr = Words<__half>(5)};
-    // Decode and verify batches run the shared expert's down projection as
-    // extra workgroups of the gate+up launch (GUFO_EXACT=1: on its own, as
-    // the defaults do); its gate and up go first on the main stream.
+    // Decode and verify batches run the whole shared expert as extra
+    // workgroups of the two launches (GUFO_EXACT=1: the defaults' shared
+    // expert on its own).
     const std::uint32_t li = ctx.layer.index();
-    if (!rocm::ExactNumerics() && li < shared_down_.size() &&
-        shared_down_[li] != 0) {
-      const Tensor sd = ctx.layer.tensor(TensorId::kShexpDown);
-      a.shared_down = static_cast<const std::uint8_t*>(Bytes(shared_down_[li]));
-      a.shared_in = routing.scratch.shared_up;
-      a.shared_part = routing.scratch.down;
-      a.shared_counters = reinterpret_cast<unsigned*>(Bytes(shared_counters_));
-      a.shared_ff = sd.cols();
+    if (!rocm::ExactNumerics() && li < shared_layers_.size() &&
+        shared_layers_[li][0] != 0) {
+      const auto at = [&](std::size_t o) {
+        return static_cast<std::uint8_t*>(Bytes(o));
+      };
+      a.shared_gate_w = at(shared_layers_[li][0]);
+      a.shared_up_w = at(shared_layers_[li][1]);
+      a.shared_down = at(shared_layers_[li][2]);
+      a.shared_gu = reinterpret_cast<float*>(at(shared_gu_));
+      a.shared_in = reinterpret_cast<float*>(at(shared_in_));
+      a.shared_part = reinterpret_cast<float*>(at(shared_part_));
+      a.shared_counters = reinterpret_cast<unsigned*>(at(shared_counters_));
+      a.shared_ff = shared_ff_;
       if (!rocm::I4rFusesShared(a))
         a.shared_down = nullptr;
     }
-    if (a.shared_down != nullptr
-            ? !ctx.defaults.SharedExpertUp(ctx, x)
-            : !ctx.defaults.SharedExpert(ctx, routing, x, routing.overlap))
+    if (a.shared_down == nullptr &&
+        !ctx.defaults.SharedExpert(ctx, routing, x, routing.overlap))
       return false;
     if (rocm::I4rGateUp(a, ctx.stream) && ctx.defaults.JoinSide(ctx) &&
         rocm::I4rDown(a, ctx.stream))
@@ -175,10 +207,14 @@ private:
   }
 
   mutable std::size_t up_counters_{0};
-  /// Byte offsets in the scratch: the shared-down counters, and per layer
-  /// index its repacked shared down (0: not fused).
+  /// Byte offsets in the scratch of the fused shared expert's regions, and
+  /// per layer index its repacked gate, up and down (0: not fused).
+  mutable std::uint32_t shared_ff_{0};
   mutable std::size_t shared_counters_{0};
-  mutable std::vector<std::size_t> shared_down_;
+  mutable std::size_t shared_gu_{0};
+  mutable std::size_t shared_in_{0};
+  mutable std::size_t shared_part_{0};
+  mutable std::vector<std::array<std::size_t, 3>> shared_layers_;
   mutable std::vector<std::size_t> offsets_;
   unsigned* counters_{nullptr};
 };
