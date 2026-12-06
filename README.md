@@ -1,4 +1,4 @@
-> **GoatedHalo**: *Gufo Optimized for AMD, Technical Experimental Design,
+> **Goated Halo**: *Gufo Optimized for AMD, Technical Experimental Design,
 > Halo Build.* This repository is a fork of
 > [Gufo](https://github.com/gufo-org/gufo) with extra speed work for Strix
 > Halo, fast by default (`GUFO_EXACT=1` for Gufo's exact kernels). See

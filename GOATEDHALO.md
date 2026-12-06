@@ -1,8 +1,8 @@
-# GoatedHalo
+# Goated Halo
 
 **Gufo Optimized for AMD, Technical Experimental Design, Halo Build.**
 
-GoatedHalo is a fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix
+Goated Halo is a fork of [Gufo](https://github.com/gufo-org/gufo) for AMD Strix
 Halo (`gfx1151`). It tracks Gufo's `main` closely and adds speed work on top,
 with long cached conversations as the main target: a large system prompt,
 then turns of new tokens at growing depth. Changes that upstream Gufo might
@@ -12,7 +12,7 @@ those still in review and those that relax upstream's exactness rules.
 ## What differs from Gufo
 
 **Fast by default.** Gufo keeps several computations bit-exact: the same bytes
-however a prompt is split into passes, and exact F32 indexer scores. GoatedHalo
+however a prompt is split into passes, and exact F32 indexer scores. Goated Halo
 uses faster kernels whose results differ within tolerance (greedy replies were
 identical in every A/B below). `GUFO_EXACT=1` brings back Gufo's exact
 kernels for all of them.
@@ -72,5 +72,5 @@ Pull requests from this work to Gufo:
 [#1672](https://github.com/gufo-org/gufo/pull/1672) (system-message checkpoint);
 [#1687](https://github.com/gufo-org/gufo/pull/1687) is merged.
 
-GoatedHalo merges Gufo's `main` regularly. Build, run and documentation are
+Goated Halo merges Gufo's `main` regularly. Build, run and documentation are
 otherwise exactly Gufo's: see the [README](README.md).
