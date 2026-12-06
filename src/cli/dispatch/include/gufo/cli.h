@@ -264,6 +264,7 @@ typedef struct GufoCliServeLlm {
   GufoCliUnsigned cache_ram_reserve_bytes;
   GufoCliUnsigned cache_disk_bytes;
   GufoCliUnsigned cache_disk_staging_bytes;
+  GufoCliBytes warm_system_prompt;
   bool log_progress;
   GufoCliBytes trace_path;
 } GufoCliServeLlm;

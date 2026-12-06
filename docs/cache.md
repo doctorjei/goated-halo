@@ -121,6 +121,16 @@ gufo serve llm --model "$MODEL" \
 As of October 2026, restoring a 24,866-token prompt from disk after a restart
 took 1.8 s, against about 50 s from scratch.
 
+## System prompt warm-up
+
+A server saves the newest system message of 1,024 tokens or more, per model,
+and prefills it in the background when it next starts, so your first
+conversation finds it cached. It is saved under `--cache-disk`, or under your
+user cache directory without one; requests with `cache_persist: false` are never
+saved. `--warm-system-prompt FILE` warms from a fixed file instead, and
+`--warm-system-prompt off` turns both off. The file format is in
+[`internal/warm-system-prompt.md`](internal/warm-system-prompt.md).
+
 ## Per-request controls
 
 | Field | Effect |
