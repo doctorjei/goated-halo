@@ -363,13 +363,14 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     // projections take the prompt pass's GEMMs (DenseBatch): decode's row-wise
     // arithmetic costs about 10 us per new token here. Drafts are verified, so
     // greedy replies are unchanged; the predictor's cached rows can differ from
-    // decode's in the last bits.
-    PrefillPhase draft_phase(true);
+    // decode's in the last bits, so GUFO_EXACT=1 keeps decode's routes.
+    const bool wide = !ExactNumerics();
+    PrefillPhase draft_phase(wide);
     struct WideDenseScope {
       bool& flag;
       ~WideDenseScope() { flag = false; }
     } wide_dense{mtp_wide_dense_};
-    mtp_wide_dense_ = true;
+    mtp_wide_dense_ = wide;
     if (!MtpForward(session, tokens.subspan(1), 0, {.kv_only = true}, error_msg,
                     s_.res))
       return false;
