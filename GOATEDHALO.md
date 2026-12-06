@@ -60,7 +60,7 @@ kernels.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `GUFO_PRECISION` | `int8` | `exact`: Gufo's exact kernels for the indexer, the gated delta rule and the draft head's prompt pass. `fp16`: the faster kernels, which differ within tolerance. `int8`: `fp16` plus int8 activations for I4R128 prompt passes. |
+| `GUFO_PRECISION` | `fp16` | `exact`: Gufo's exact kernels for the indexer, the gated delta rule and the draft head's prompt pass. `fp16`: the faster kernels, which differ within tolerance. |
 | `GUFO_WIDE_KEEP_GIB` | `8` | Minimum free memory (GiB, device and host, above Gufo's floor) for keeping the wide pass scratch mapped between prompts; `0` keeps it down to the floor, a value above installed memory never keeps it. Gufo's own memory mapping takes it back first when it runs short. |
 
 ## Upstream
