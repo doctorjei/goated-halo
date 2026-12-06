@@ -183,114 +183,119 @@ __device__ __forceinline__ float RowDot(const u32x4 (&c)[NB], const __half* s,
   return acc + __shfl_xor(acc, 2, kWave);
 }
 
-// Dot of 32 Q8_0 codes (two 16-byte loads) with 32 staged inputs (half2
-// pairs from p): an int8 code xor 0x80 or'ed into 0x6400 is the f16
-// 1024 + 128 + code.
-__device__ __forceinline__ float DotQ8Block(const u32x4 (&c)[2],
-                                            const half2_t* x) {
-  const half2_t bias = AsHalf2(0x64806480u);
-  float acc = 0.0f;
+// The fused shared expert works like the tuned Q8_0 GEMVs: one wave per
+// weight row, the row's input quantized to int8 per 32 values (scale
+// amax / 127) once per workgroup, integer dots (sudot4) scaled by the weight
+// and input scales. kSharedRows rows per workgroup, one per wave.
+constexpr int kSharedRows = kThreads / kWave;
+
+// Quantizes n inputs (a multiple of 32) into LDS: int8 codes, then one float
+// scale per 32 values. Every thread of the workgroup calls it.
+__device__ __forceinline__ void QuantizeInput(const float* x, int n,
+                                              std::int8_t* qs, float* ds) {
+  const int lane = threadIdx.x & (kWave - 1);
+  for (int blk = threadIdx.x / kWave; blk < n / 32; blk += kSharedRows) {
+    const float v = x[blk * 32 + lane];
+    float amax = fabsf(v);
 #pragma unroll
-  for (int kk = 0; kk < 2; ++kk) {
+    for (int o = 16; o > 0; o >>= 1)
+      amax = fmaxf(amax, __shfl_xor(amax, o, kWave));
+    const float d = amax / 127.0f;
+    qs[blk * 32 + lane] =
+        static_cast<std::int8_t>(d > 0.0f ? __float2int_rn(v / d) : 0);
+    if (lane == 0)
+      ds[blk] = d;
+  }
+}
+
+// Dot of n_blocks Q8_0 blocks of one repacked row (codes, then f16 scales)
+// with the quantized input, lane `lane` taking blocks lane, lane + 32, ...
+__device__ __forceinline__ float RowDotQ8(const std::uint8_t* codes,
+                                          const __half* scales,
+                                          const std::int8_t* qs,
+                                          const float* ds, int n_blocks,
+                                          int lane) {
+  float acc = 0.0f;
+  for (int blk = lane; blk < n_blocks; blk += kWave) {
+    const u32x4 w0 = *reinterpret_cast<const u32x4*>(codes + blk * 32);
+    const u32x4 w1 = *reinterpret_cast<const u32x4*>(codes + blk * 32 + 16);
+    const u32x4 x0 = *reinterpret_cast<const u32x4*>(qs + blk * 32);
+    const u32x4 x1 = *reinterpret_cast<const u32x4*>(qs + blk * 32 + 16);
+    int dot = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const std::uint32_t wv = c[kk][j] ^ 0x80808080u;
-      const half2_t c02 = AsHalf2((wv & 0x00FF00FFu) | 0x64006400u) - bias;
-      const half2_t c13 =
-          AsHalf2(((wv >> 8) & 0x00FF00FFu) | 0x64006400u) - bias;
-      const int p = (kk * 16 + 4 * j) / 2;
-      acc = __builtin_amdgcn_fdot2(c02, x[p], acc, false);
-      acc = __builtin_amdgcn_fdot2(c13, x[p + 1], acc, false);
+      dot = __builtin_amdgcn_sudot4(true, int(w0[j]), true, int(x0[j]), dot,
+                                    false);
+      dot = __builtin_amdgcn_sudot4(true, int(w1[j]), true, int(x1[j]), dot,
+                                    false);
     }
+    acc = fmaf(float(dot), __half2float(scales[blk]) * ds[blk], acc);
   }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+    acc += __shfl_xor(acc, o, kWave);
   return acc;
 }
 
-// The shared expert's gate and up, as extra workgroups of the gate+up launch:
-// per token and 128-row tile of shared_ff, gate and up (bit 1) times the two
-// 64-row halves (bit 0), four lanes per row, each a quarter of the row's
-// Q8_0 blocks. The last of the four to arrive writes the tile's SwiGLU rows.
-template<int NB>
-__device__ void SharedGateUpRange(const I4rExpertArgs& a, int w, _Float16* xs) {
-  const int tiles = static_cast<int>(a.shared_ff / 128);
-  const int token = w / (tiles * 4);
-  const int r = w % (tiles * 4);
-  const int tile = r >> 2, up = (r >> 1) & 1, half = r & 1;
-  const int tid = threadIdx.x, q = tid & 3;
-  const int row = tile * 128 + half * 64 + (tid >> 2);
-  const float* x = a.x + std::size_t(token) * NB * 128;
-  for (int i = tid; i < NB * 128; i += kThreads)
-    Stage(xs, i, x[i]);
-  __syncthreads();
-  constexpr int kBlocks = NB * 128 / 32, kPerLane = kBlocks / 4;
-  const std::uint8_t* base = up ? a.shared_up_w : a.shared_gate_w;
-  const std::uint8_t* codes = base + std::size_t(row) * NB * 128;
-  const __half* scales = reinterpret_cast<const __half*>(
-                             base + std::size_t{a.shared_ff} * NB * 128) +
-                         std::size_t(row) * kBlocks;
-  const half2_t* xh = reinterpret_cast<const half2_t*>(xs);
-  float acc = 0.0f;
-#pragma unroll 4
-  for (int k = 0; k < kPerLane; ++k) {
-    const int blk = q * kPerLane + k;
-    u32x4 c[2];
-    c[0] = *reinterpret_cast<const u32x4*>(codes + blk * 32);
-    c[1] = *reinterpret_cast<const u32x4*>(codes + blk * 32 + 16);
-    acc = fmaf(DotQ8Block(c, xh + blk * 16), __half2float(scales[blk]), acc);
-  }
-  acc += __shfl_xor(acc, 1, kWave);
-  acc += __shfl_xor(acc, 2, kWave);
-  float* gu = a.shared_gu + std::size_t(token) * 2 * a.shared_ff;
-  if (q == 0)
-    gu[up * a.shared_ff + row] = acc;
-  if (!LastArrival(a.shared_counters + token * tiles + tile, 4u) ||
-      tid >= kWave)
-    return;
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const int i = tile * 128 + tid + 32 * j;
-    a.shared_in[std::size_t(token) * a.shared_ff + i] =
-        Silu(LoadPartial(gu + i)) * LoadPartial(gu + a.shared_ff + i);
+// The shared expert's gate and up with SwiGLU, as extra workgroups of the
+// gate+up launch: a wave computes one row of both for every token.
+// `lds` holds one token's quantized input (hidden bytes, then hidden / 32
+// floats).
+__device__ void SharedGateUpRange(const I4rExpertArgs& a, int w,
+                                  std::uint8_t* lds) {
+  const int hidden = static_cast<int>(a.hidden);
+  const int wave = threadIdx.x / kWave, lane = threadIdx.x & (kWave - 1);
+  const int row = w * kSharedRows + wave;
+  auto* qs = reinterpret_cast<std::int8_t*>(lds);
+  auto* ds = reinterpret_cast<float*>(lds + hidden);
+  const std::size_t row_bytes = hidden;
+  const auto scale_row = [&](const std::uint8_t* base) {
+    return reinterpret_cast<const __half*>(base + std::size_t{a.shared_ff} *
+                                                      row_bytes) +
+           std::size_t(row) * (hidden / 32);
+  };
+  const std::uint8_t* gc = a.shared_gate_w + row * row_bytes;
+  const std::uint8_t* uc = a.shared_up_w + row * row_bytes;
+  const __half* gs = scale_row(a.shared_gate_w);
+  const __half* us = scale_row(a.shared_up_w);
+#pragma unroll 1
+  for (std::uint32_t t = 0; t < a.n_tokens; ++t) {
+    if (t > 0)
+      __syncthreads();
+    QuantizeInput(a.x + std::size_t(t) * hidden, hidden, qs, ds);
+    __syncthreads();
+    const float g = RowDotQ8(gc, gs, qs, ds, hidden / 32, lane);
+    const float u = RowDotQ8(uc, us, qs, ds, hidden / 32, lane);
+    if (lane == 0)
+      a.shared_in[std::size_t(t) * a.shared_ff + row] = Silu(g) * u;
   }
 }
 
-// One 128-value slice of the shared expert's down projection for one
-// 128-row output tile, as an extra workgroup of the down launch; two lanes
-// per row, 64 codes each. Returns the token; the slice's partial goes to
-// shared_part for the tile's combine.
-__device__ int SharedDownPart(const I4rExpertArgs& a, int w, _Float16* xs,
-                              int* tile_out) {
-  const int tiles = static_cast<int>(a.hidden / 128);
-  const int slices = static_cast<int>(a.shared_ff / 128);
-  const int token = w / (tiles * slices);
-  const int r = w % (tiles * slices);
-  const int tile = r / slices, slice = r % slices;
-  const int tid = threadIdx.x, hq = tid & 1;
-  const int row = tile * 128 + (tid >> 1);
-  const std::size_t row_bytes = a.shared_ff;
-  const std::uint8_t* codes =
-      a.shared_down + row * row_bytes + slice * 128 + hq * 64;
-  u32x4 c[2][2];
-#pragma unroll
-  for (int k = 0; k < 4; ++k)
-    c[k / 2][k % 2] = *reinterpret_cast<const u32x4*>(codes + 16 * k);
-  const __half* scales =
-      reinterpret_cast<const __half*>(a.shared_down +
-                                      std::size_t{a.hidden} * row_bytes) +
-      row * (row_bytes / 32) + slice * 4 + hq * 2;
-  const float* in =
-      a.shared_in + std::size_t(token) * a.shared_ff + slice * 128;
-  if (tid < 128)
-    Stage(xs, tid, in[tid]);
-  __syncthreads();
-  const half2_t* x = reinterpret_cast<const half2_t*>(xs + hq * 64);
-  float acc = fmaf(DotQ8Block(c[0], x), __half2float(scales[0]), 0.0f);
-  acc = fmaf(DotQ8Block(c[1], x + 16), __half2float(scales[1]), acc);
-  acc += __shfl_xor(acc, 1, kWave);
-  if (hq == 0)
-    a.shared_part[(std::size_t(token) * slices + slice) * a.hidden + row] = acc;
-  *tile_out = tile;
-  return token;
+// The shared expert's down projection, as extra workgroups of the down
+// launch: a wave computes one output row for every token into shared_part;
+// returns after the workgroup's rows are stored (the caller arrives at the
+// tile's counter once per token).
+__device__ void SharedDownRows(const I4rExpertArgs& a, int w,
+                               std::uint8_t* lds) {
+  const int sff = static_cast<int>(a.shared_ff);
+  const int wave = threadIdx.x / kWave, lane = threadIdx.x & (kWave - 1);
+  const int row = w * kSharedRows + wave;
+  auto* qs = reinterpret_cast<std::int8_t*>(lds);
+  auto* ds = reinterpret_cast<float*>(lds + sff);
+  const std::uint8_t* codes = a.shared_down + std::size_t(row) * sff;
+  const __half* scales = reinterpret_cast<const __half*>(
+                             a.shared_down + std::size_t{a.hidden} * sff) +
+                         std::size_t(row) * (sff / 32);
+#pragma unroll 1
+  for (std::uint32_t t = 0; t < a.n_tokens; ++t) {
+    if (t > 0)
+      __syncthreads();
+    QuantizeInput(a.shared_in + std::size_t(t) * sff, sff, qs, ds);
+    __syncthreads();
+    const float v = RowDotQ8(codes, scales, qs, ds, sff / 32, lane);
+    if (lane == 0)
+      a.shared_part[std::size_t(t) * a.hidden + row] = v;
+  }
 }
 
 // grid.x = slots * (ff / 128) * 4: per slot and 128-row tile, gate and up
@@ -302,7 +307,8 @@ __global__ __launch_bounds__(kThreads) void GateUpKernel(I4rExpertArgs a) {
   const int tiles = a.ff / 128;
   if (const int routed = a.n_tokens * a.used * tiles * 4;
       static_cast<int>(blockIdx.x) >= routed) {
-    SharedGateUpRange<NB>(a, static_cast<int>(blockIdx.x) - routed, xs);
+    SharedGateUpRange(a, static_cast<int>(blockIdx.x) - routed,
+                      reinterpret_cast<std::uint8_t*>(xs));
     return;
   }
   const int slot = blockIdx.x / (tiles * 4);
@@ -393,17 +399,12 @@ __device__ __forceinline__ void Combine(const I4rExpertArgs& a, int token,
   const float gate =
       Sigmoid(a.shared_gate[std::size_t(token) * a.shared_gate_stride]);
   const std::size_t base = std::size_t(token) * a.hidden + tile * 128;
-  const int slices = a.shared_down != nullptr ? int(a.shared_ff / 128) : 0;
+  const bool fused = a.shared_down != nullptr;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const int i = lane + 32 * j;
-    float shared = 0.0f;
-    if (slices == 0)
-      shared = a.shared_out[base + i];
-    for (int sl = 0; sl < slices; ++sl)
-      shared += LoadPartial(a.shared_part +
-                            (std::size_t(token) * slices + sl) * a.hidden +
-                            tile * 128 + i);
+    const float shared =
+        fused ? LoadPartial(a.shared_part + base + i) : a.shared_out[base + i];
     a.out[base + i] =
         fmaf(gate, shared, sum[j] * At(a.sv_down, tile * 128 + i));
   }
@@ -420,17 +421,21 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
   __shared__ int members[kMaxMembers];
   const int tiles = a.hidden / 128;
   const int per_tile = a.used * 2;
-  // The fused shared expert's slices arrive at the same tile counters.
+  // The fused shared expert's rows arrive at the same tile counters: each of
+  // its workgroups covers kSharedRows rows of one tile, for every token.
+  constexpr int kSharedPerTile = 128 / kSharedRows;
   const unsigned expected =
-      per_tile + (a.shared_down != nullptr ? a.shared_ff / 128 : 0u);
+      per_tile + (a.shared_down != nullptr ? kSharedPerTile : 0u);
   if (const int routed = a.n_tokens * tiles * per_tile;
       static_cast<int>(blockIdx.x) >= routed) {
-    int tile = 0;
-    const int token =
-        SharedDownPart(a, static_cast<int>(blockIdx.x) - routed, xs, &tile);
-    if (LastArrival(a.down_counters + token * tiles + tile, expected) &&
-        threadIdx.x < kWave)
-      Combine(a, token, tile);
+    const int w = static_cast<int>(blockIdx.x) - routed;
+    SharedDownRows(a, w, reinterpret_cast<std::uint8_t*>(xs));
+    const int tile = w / kSharedPerTile;
+#pragma unroll 1
+    for (std::uint32_t t = 0; t < a.n_tokens; ++t)
+      if (LastArrival(a.down_counters + t * tiles + tile, expected) &&
+          threadIdx.x < kWave)
+        Combine(a, static_cast<int>(t), tile);
     return;
   }
   const int token = blockIdx.x / (tiles * per_tile);
@@ -1005,7 +1010,7 @@ bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream) {
   if (a.shared_down != nullptr && !I4rFusesShared(a))
     return false;
   const std::uint32_t shared_wgs =
-      a.shared_down != nullptr ? a.n_tokens * (a.shared_ff / 128) * 4 : 0;
+      a.shared_down != nullptr ? a.shared_ff / kSharedRows : 0;
   GUFO_I4R_LAUNCH(GateUpKernel, a.hidden / 128,
                   a.n_tokens * a.used * (a.ff / 32) + shared_wgs, a, stream);
 }
@@ -1029,9 +1034,7 @@ bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
     return hipGetLastError() == hipSuccess;
   }
   const std::uint32_t shared_wgs =
-      a.shared_down != nullptr
-          ? a.n_tokens * (a.hidden / 128) * (a.shared_ff / 128)
-          : 0;
+      a.shared_down != nullptr ? a.hidden / kSharedRows : 0;
   GUFO_I4R_LAUNCH(DownKernel, a.ff / 128,
                   a.n_tokens * (a.hidden / 128) * a.used * 2 + shared_wgs, a,
                   stream);
