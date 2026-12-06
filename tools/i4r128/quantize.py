@@ -15,6 +15,8 @@ Sources may be given as any one shard; the rest of the set is found next to it.
 from __future__ import annotations
 
 import argparse
+import multiprocessing as mp
+import os
 import mmap
 import re
 import struct
@@ -130,6 +132,14 @@ def values(t) -> np.ndarray:
     return a.reshape(list(reversed(t["ne"])))
 
 
+_JOB = None  # (experts f32, su, sv) shared with forked workers
+
+
+def _quantize_expert(e: int) -> bytes:
+    w, su, sv = _JOB
+    return q.quantize_matrix(w[e], su, sv).tobytes()
+
+
 def gguf_string(s: str) -> bytes:
     b = s.encode("utf-8")
     return struct.pack("<Q", len(b)) + b
@@ -141,6 +151,8 @@ def main() -> int:
     ap.add_argument("--source", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--seed", type=int, default=128)
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2),
+                    help="worker processes (one expert matrix each)")
     ap.add_argument("--layers", type=str, default="",
                     help="comma-separated layer numbers to convert (default: all)")
     args = ap.parse_args()
@@ -238,9 +250,12 @@ def main() -> int:
                 sv = signs[li][{"ffn_gate_exps": "ffn_gate_exps_rot.sv",
                                 "ffn_up_exps": "ffn_up_exps_rot.sv",
                                 "ffn_down_exps": "ffn_down_exps_rot.sv"}[which]]
+                global _JOB
                 w = values(src[name])  # [experts, rows, cols]
-                for e in range(w.shape[0]):
-                    f.write(q.quantize_matrix(w[e], su, sv).tobytes())
+                _JOB = (w, su, sv)
+                with mp.get_context("fork").Pool(args.jobs) as pool:
+                    for blocks in pool.imap(_quantize_expert, range(w.shape[0]), chunksize=4):
+                        f.write(blocks)
                 written = nbytes
                 print(f"{name}: {w.shape[0]} experts of {w.shape[1]}x{w.shape[2]} "
                       f"({time.time() - t0:.0f} s)", flush=True)
