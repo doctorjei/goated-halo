@@ -1,10 +1,9 @@
 > **Goated Halo**: *Gufo Optimized for AMD, Technical Experimental Design,
 > Halo Build.* This repository is a fork of
 > [Gufo](https://github.com/gufo-org/gufo) with extra speed work for Strix
-> Halo, fast by default (`GUFO_PRECISION=exact` for Gufo's exact kernels),
-> I4R128 rotated 4-bit experts and a system prompt warm-up
-> (`--warm-system-prompt`). See [GOATEDHALO.md](GOATEDHALO.md) for what
-> differs and its settings; the rest of this README is Gufo's.
+> Halo, fast by default (`GUFO_PRECISION=exact` for Gufo's exact kernels). See
+> [GOATEDHALO.md](GOATEDHALO.md) for what differs; the rest of this README is
+> Gufo's.
 
 # Gufo: The ***Open Source*** Strix Halo AI engine
 

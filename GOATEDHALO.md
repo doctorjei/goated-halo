@@ -50,24 +50,9 @@ kernels.
 - **I4R128 routed experts**: a rotated 4-bit expert format (4.125 bits per
   weight) with decode, verify and prompt-pass kernels, for Flash-Next and
   Qwen4 35B-A3B (`src/runtime/quant/i4r_rotation.hpp`, upstream PR
-  [#1608](https://github.com/gufo-org/gufo/pull/1608)). Each expert matrix is
-  stored as W = diag(sv)·H·M·H·diag(su): random ±1 sign vectors and a
-  128-point Hadamard rotation spread outliers before M is quantized to 4 bits
-  in 128-value blocks. A file loads I4R128 experts only when it carries the
-  metadata `qwen4exp.experts.rotation = hadamard128` and each converted layer
-  has its five sign tensors (`blk.N.ffn_experts_rot.su`,
-  `ffn_gate_exps_rot.sv`, `ffn_up_exps_rot.sv`, `ffn_down_exps_rot.su`,
-  `ffn_down_exps_rot.sv`); other layers and quants load as in Gufo. As of
-  December 2026, a Qwen4 35B-A3B I4R128 file (experts from BF16, the rest from
-  UD-Q4_K_XL) matched Q4_K_M within 0.15 % NLL and ran deep cached turns about
-  32 % faster.
+  [#1608](https://github.com/gufo-org/gufo/pull/1608)).
 - **I4R128 quantizer**: `tools/i4r128/` writes I4R128 models from BF16
-  weights, including the rotation metadata and sign tensors
-  ([README](tools/i4r128/README.md)).
-- **System prompt warm-up**: the server saves the newest system message of
-  1,024 tokens or more and prefills it at the next start, so the first
-  conversation after a restart finds it cached (`--warm-system-prompt`;
-  [cache docs](docs/cache.md#system-prompt-warm-up)).
+  weights ([README](tools/i4r128/README.md)).
 - Tool calls glued to a closing code fence parse correctly (merged upstream
   as [#1687](https://github.com/gufo-org/gufo/pull/1687)).
 
@@ -76,7 +61,6 @@ kernels.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `GUFO_PRECISION` | `fp16` | `exact`: Gufo's exact kernels for the indexer, the gated delta rule and the draft head's prompt pass. `fp16`: the faster kernels, which differ within tolerance. |
-| `--warm-system-prompt` | `auto` | `auto`: save the newest system message of 1,024+ tokens, one file per model, under `--cache-disk` or `~/.cache/gufo`, and prefill it at startup. `FILE`: warm from a fixed file, written only while it is missing. `off`: neither. |
 | `GUFO_WIDE_KEEP_GIB` | `8` | Minimum free memory (GiB, device and host, above Gufo's floor) for keeping the wide pass scratch mapped between prompts; `0` keeps it down to the floor, a value above installed memory never keeps it. Gufo's own memory mapping takes it back first when it runs short. |
 
 ## Upstream
