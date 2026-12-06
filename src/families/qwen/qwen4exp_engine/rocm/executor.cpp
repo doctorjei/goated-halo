@@ -1,5 +1,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 
+#include <cstdio>
+
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -1307,6 +1309,11 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   // A tie keeps the serial layout. The layouts' outputs are identical, so
   // either choice changes only speed.
   decode_overlap_ = best[1] < best[0];
+  // DIAGNOSTIC (not for main): GUFO_DECODE_OVERLAP=0/1 overrides the choice.
+  if (const char* v = std::getenv("GUFO_DECODE_OVERLAP"); v != nullptr)
+    decode_overlap_ = v[0] == '1';
+  std::fprintf(stderr, "[diag] decode overlap %s (serial %.3f ms, overlap %.3f ms)\n",
+               decode_overlap_ ? "on" : "off", best[0] * 1e3, best[1] * 1e3);
   return true;
 }
 
