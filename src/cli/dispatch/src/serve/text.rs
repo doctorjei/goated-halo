@@ -58,6 +58,7 @@ pub struct GufoCliServeLlm {
     pub cache_disk_staging_bytes: GufoCliUnsigned,
     /// `--cache-disk-max-age`, already checked, in seconds.
     pub cache_disk_max_age_seconds: GufoCliUnsigned,
+    pub warm_system_prompt: GufoCliBytes,
     pub log_progress: bool,
     pub trace_path: GufoCliBytes,
     /// `--tp-*`: one rank of a TP=2 pair.
@@ -112,6 +113,7 @@ pub(crate) struct Config {
     pub cache_disk_bytes: Option<u64>,
     pub cache_disk_staging_bytes: Option<u64>,
     pub cache_disk_max_age_seconds: Option<u64>,
+    pub warm_system_prompt: Vec<u8>,
     pub log_progress: bool,
     pub trace_path: Vec<u8>,
     pub tp_world_size: Option<u64>,
@@ -173,6 +175,7 @@ impl Config {
             cache_disk_bytes: unsigned(self.cache_disk_bytes),
             cache_disk_staging_bytes: unsigned(self.cache_disk_staging_bytes),
             cache_disk_max_age_seconds: unsigned(self.cache_disk_max_age_seconds),
+            warm_system_prompt: bytes(&self.warm_system_prompt),
             log_progress: self.log_progress,
             trace_path: bytes(&self.trace_path),
             tp_world_size: unsigned(self.tp_world_size),
@@ -230,6 +233,7 @@ pub(crate) struct Options {
     cache_disk_bytes: usize,
     cache_disk_staging_bytes: usize,
     cache_disk_max_age: usize,
+    warm_system_prompt: usize,
     log_progress: usize,
     trace: usize,
     tp: TpOptions,
@@ -497,6 +501,16 @@ followed by s, m, h or d, such as 24h (default: no limit)",
             b"Cache",
             Kind::Custom,
         );
+        let warm_system_prompt = add(
+            b"",
+            b"--warm-system-prompt",
+            b"auto|off|FILE",
+            b"Prefill a saved system prompt at startup (default: auto: save the newest system \
+message of 1024+ tokens per model, under --cache-disk or the user cache directory; FILE: warm \
+from FILE, written only while missing; off: neither)",
+            b"Cache",
+            Kind::Bytes,
+        );
         let log_progress = add(
             b"",
             b"--log-progress",
@@ -622,6 +636,7 @@ or 0400)",
             cache_disk_bytes,
             cache_disk_staging_bytes,
             cache_disk_max_age,
+            warm_system_prompt,
             log_progress,
             trace,
             tp,
@@ -712,6 +727,7 @@ impl Options {
             cache_disk_max_age_seconds: parsed
                 .bytes(self.cache_disk_max_age)
                 .and_then(|value| duration_seconds(&value)),
+            warm_system_prompt: bytes(self.warm_system_prompt),
             log_progress: parsed.flag(self.log_progress),
             trace_path: bytes(self.trace),
             tp_world_size: parsed.unsigned(self.tp.world_size),
