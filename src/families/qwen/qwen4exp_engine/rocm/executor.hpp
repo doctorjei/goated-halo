@@ -1224,6 +1224,7 @@ private:
   /// The minimum buffer: bytes that must stay free (device) and available
   /// above the host floor while the wide set is kept between prompts.
   [[nodiscard]] static std::size_t WideKeepMargin();
+  [[nodiscard]] bool HasRoomFor(std::size_t bytes) const;
   /// Runs `map`; if it fails while a kept wide set is mapped (and no wide
   /// pass runs), returns the set and runs `map` once more.
   [[nodiscard]] bool KeepWideOr(const std::function<bool()>& map,
