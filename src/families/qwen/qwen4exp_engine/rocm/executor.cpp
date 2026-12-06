@@ -975,6 +975,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // the shared-expert overlap; where those cost more than the overlap saves
   // (issue #1107), the prefetch would too.
   e->decode_prefetch_ = e->decode_overlap_;
+  // Map the wide scratch set now, not at the first wide prompt (which then
+  // waited for it); it stays mapped while ReleaseWidePasses() finds the
+  // minimum buffer free, as after any wide pass.
+  if (e->scratch_arena_)
+    (void)e->AcquireWidePasses();
   return e;
 }
 
