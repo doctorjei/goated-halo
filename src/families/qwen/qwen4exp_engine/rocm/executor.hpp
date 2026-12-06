@@ -1379,6 +1379,9 @@ private:
   mutable std::uint32_t q8t_rows_{0};
   mutable std::size_t q8t_cols_{0};
   mutable const float* half_src_{nullptr};
+  /// Set while the predictor consumes a prompt pass: its wide Q8 projections
+  /// then take Dense's prompt-pass GEMMs (DenseBatch).
+  mutable bool mtp_wide_dense_{false};
   mutable std::uint32_t half_rows_{0};
   mutable std::size_t half_cols_{0};
   mutable bool half_bf16_{false};
