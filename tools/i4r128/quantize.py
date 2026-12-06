@@ -224,7 +224,14 @@ def main() -> int:
             for sname, sv in signs[li].items():
                 plan.append((f"blk.{li}.{sname}", [len(sv)], F16, 2 * len(sv), ("sign", sv)))
 
-    kv = [(k, raw) for k, raw in first.kv if not k.startswith("split.")]
+    # The engine loads I4R128 experts only from files carrying
+    # <arch>.experts.rotation = hadamard128.
+    raw = dict(first.kv)["general.architecture"]  # key, string tag, value
+    arch = raw[8 + len("general.architecture") + 4 + 8:].decode()
+    marker = f"{arch}.experts.rotation"
+    kv = [(k, raw) for k, raw in first.kv if not k.startswith("split.") and k != marker]
+    if layers:
+        kv.append((marker, gguf_string(marker) + struct.pack("<I", 8) + gguf_string("hadamard128")))
     align = first.alignment
     header = b"GGUF" + struct.pack("<IQQ", 3, len(plan), len(kv))
     infos = bytearray()

@@ -79,6 +79,7 @@ def main() -> int:
                          "blk.0.ffn_down_exps_rot.sv", "output_norm.weight"], names
         assert all(t["offset"] % 32 == 0 for t in g.tensors)
         assert not any(k.startswith("split.") for k, _ in g.kv)
+        assert dict(g.kv)["test.experts.rotation"].endswith(b"\x08\0\0\0" + struct.pack("<Q", 11) + b"hadamard128")
         t = {t["name"]: t for t in g.tensors}
         sig = {n.split(".", 2)[2]: np.frombuffer(g.raw(t[n], 2 * t[n]["ne"][0]), "<f2").astype(np.float32)
                for n in names if "_rot." in n}
