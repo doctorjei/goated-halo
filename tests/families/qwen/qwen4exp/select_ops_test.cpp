@@ -434,7 +434,7 @@ void CheckPooling(unsigned start, unsigned capacity, float factor = 1.0F) {
 int main(int argc, char** argv) {
   g_wmma = argc > 1 && std::string(argv[1]) == "--wmma";
   // SelectBlocks reads the mode once per process.
-  setenv("GUFO_EXACT", g_wmma ? "0" : "1", 1);
+  setenv("GUFO_PRECISION", g_wmma ? "fp16" : "exact", 1);
   try {
     CheckQueryPrecisionBoundary();
     CheckPositionPastRows();

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <gufo/ext/sampling.hpp>
+#include <string_view>
 
 #include "src/families/qwen/hip_common/rope.hpp"
 #include "src/families/qwen/qwen4exp_kernels/hc_mix.hpp"
@@ -23,16 +24,28 @@
 /// pointers in their GGUF encoding.
 namespace gufo::models::qwen4exp::rocm {
 
-/// GUFO_EXACT=1 selects the exact kernels instead of faster ones whose results
-/// differ within tolerance: indexer scoring on the matrix cores (SelectBlocks)
-/// and the chunked gated delta rule for prompt passes (GatedDeltaNet), whose
-/// bytes also depend on how a prompt is split into passes. Read once.
-inline bool ExactNumerics() {
-  static const bool exact = [] {
-    const char* v = std::getenv("GUFO_EXACT");
-    return v != nullptr && v[0] == '1';
+/// GUFO_PRECISION: how far kernels may trade precision for speed. Read once.
+/// - `exact`: Gufo's exact kernels.
+/// - `fp16`: faster kernels whose results differ within tolerance: indexer
+///   scoring on the matrix cores (SelectBlocks), the chunked gated delta rule
+///   for prompt passes (GatedDeltaNet), whose bytes also depend on how a
+///   prompt is split into passes, and the draft head's wide prompt pass.
+/// - `int8` (default): `fp16` plus int8 activations for I4R128 prompt passes.
+enum class Precision { kExact, kFp16, kInt8 };
+
+inline Precision PrecisionLevel() {
+  static const Precision level = [] {
+    const char* v = std::getenv("GUFO_PRECISION");
+    const std::string_view s = v != nullptr ? v : "";
+    return s == "exact"  ? Precision::kExact
+           : s == "fp16" ? Precision::kFp16
+                         : Precision::kInt8;
   }();
-  return exact;
+  return level;
+}
+
+inline bool ExactNumerics() {
+  return PrecisionLevel() == Precision::kExact;
 }
 
 /// Stable per-prefix rollback addresses. Growing the depth does not move

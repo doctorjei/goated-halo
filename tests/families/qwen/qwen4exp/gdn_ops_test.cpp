@@ -1391,7 +1391,7 @@ void CheckChainedPasses() {
 int main() {
   // These checks pin the exact row-split prompt kernel, including its
   // split invariance; the default chunked kernel differs within tolerance.
-  setenv("GUFO_EXACT", "1", 1);
+  setenv("GUFO_PRECISION", "exact", 1);
   try {
     // Short batches cover every rollback prefix and the no-snapshot case.
     // Longer batches exercise full and ragged recurrence windows.

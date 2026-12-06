@@ -361,7 +361,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     // residual into xn before reusing res for the predictor output. The
     // predictor takes the prompt pass's wide routes and GEMMs (DenseBatch);
     // its cached rows then differ from decode's in the last bits, so
-    // GUFO_EXACT=1 keeps decode's.
+    // GUFO_PRECISION=exact keeps decode's.
     const bool wide = !ExactNumerics();
     PrefillPhase draft_phase(wide);
     struct WideDenseScope {
