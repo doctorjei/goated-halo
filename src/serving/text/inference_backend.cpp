@@ -1,6 +1,7 @@
 #include "src/serving/text/inference_backend.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -13,12 +14,14 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "gufo/ext/text.hpp"
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/runtime/logging/logging.hpp"
+#include "src/serving/text/system_prompt_warmer.hpp"
 #include "src/serving/text/text_generation_scheduler.hpp"
 #include "src/serving/text/text_model_runner.hpp"
 
@@ -202,8 +205,37 @@ struct InferenceBackend::Impl {
     return generation.Wait(on_token, {}, {});
   }
 
+  // Saves the system block of a cacheable chat prompt (warmer is null with
+  // --warm-system-prompt off); image inputs in the block are not kept.
+  void Capture(const State& current, const ChatRequest& request,
+               std::span<const TextRunnerToken> tokens,
+               const TextPromptContext* context) const {
+    std::shared_ptr<SystemPromptWarmer> saver;
+    {
+      const std::lock_guard<std::mutex> lock(state_mutex);
+      saver = warmer;
+    }
+    if (saver == nullptr || !request.cache_prompt || !request.cache_persist)
+      return;
+    const auto end =
+        current.scheduler->runner().SharedInstructionTokens(tokens);
+    Logger::Debug("cache",
+                  "event=system_prompt_seen tokens=" + std::to_string(end));
+    if (context == nullptr || context->CacheIdentity(end).empty())
+      saver->Capture(tokens, end);
+  }
+
+  ~Impl() {
+    stopping = true;
+    if (warm_thread.joinable())
+      warm_thread.join();
+  }
+
   mutable std::mutex state_mutex;
   std::shared_ptr<const State> state;
+  std::shared_ptr<SystemPromptWarmer> warmer;
+  std::atomic<bool> stopping{false};
+  std::thread warm_thread;
 #endif
 };
 
@@ -632,6 +664,7 @@ InferenceBackend::Result InferenceBackend::chat(
   if (!prompt.has_value() || prompt->tokens.empty()) {
     return {};
   }
+  impl_->Capture(*state, request, prompt->tokens, prompt->context.get());
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);
   if (request.reasoning.budget_tokens &&
@@ -722,6 +755,7 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
     return TextGenerationBackend::start_chat(
         request, max_tokens, sampling_config, is_cancelled, stream_output);
   }
+  impl_->Capture(*state, request, prompt->tokens, prompt->context.get());
 
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);
@@ -814,6 +848,68 @@ std::optional<std::string> InferenceBackend::render_chat_prompt(
 #else
   (void)request;
   return std::nullopt;
+#endif
+}
+
+void InferenceBackend::warm_system_prompt(
+    std::string_view setting, const std::filesystem::path& cache_disk) {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  if (state == nullptr || impl_->warm_thread.joinable())
+    return;
+  auto& runner = state->scheduler->runner();
+  if (!runner.Descriptor().capabilities.prefix_reuse)
+    return;
+  std::shared_ptr<SystemPromptWarmer> warmer =
+      SystemPromptWarmer::Create(setting, cache_disk, state->model_id);
+  if (warmer == nullptr)
+    return;
+  auto tokens = warmer->Load();
+  {
+    const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    impl_->warmer = warmer;
+  }
+  Logger::Info("cache",
+               "event=system_prompt_file path=" + warmer->path().string() +
+                   " tokens=" + std::to_string(tokens.size()));
+  if (tokens.empty())
+    return;
+  // The saved block must still be this model's whole system block; it is
+  // cut to the prefill alignment, where requests restore checkpoints.
+  const auto vocab = runner.VocabularySize();
+  if (tokens.size() < SystemPromptWarmer::kMinTokens ||
+      tokens.size() >= state->max_context ||
+      runner.SharedInstructionTokens(tokens) != tokens.size() ||
+      (vocab != 0 &&
+       std::ranges::any_of(tokens, [&](auto t) { return t >= vocab; }))) {
+    Logger::Info("cache", "event=system_prompt_warm_skip path=" +
+                              warmer->path().string());
+    return;
+  }
+  const std::size_t alignment = std::max<std::size_t>(
+      1, runner.Descriptor().capabilities.prefill_alignment);
+  tokens.resize(tokens.size() - tokens.size() % alignment);
+  const auto start = Clock::now();
+  const auto count = tokens.size();
+  auto request = state->scheduler->Submit(
+      std::move(tokens), 1, sampling::SamplingConfig{},
+      [impl = impl_.get()] { return impl->stopping.load(); }, false,
+      TextRequestMetadata{.client_id = "gufo-warm-system-prompt",
+                          .request_start = start});
+  impl_->warm_thread = std::thread([request = std::move(request), start,
+                                    count]() mutable {
+    request.Wait();
+    Logger::Info("cache",
+                 "event=system_prompt_warm tokens=" + std::to_string(count) +
+                     " ms=" +
+                     std::to_string(
+                         std::chrono::duration_cast<std::chrono::milliseconds>(
+                             Clock::now() - start)
+                             .count()));
+  });
+#else
+  (void)setting;
+  (void)cache_disk;
 #endif
 }
 
