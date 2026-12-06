@@ -333,6 +333,8 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
           (config.cache_disk_directory.empty() ? "off" : "enabled") +
           served_names,
       provider_uses_hip);
+  backend->warm_system_prompt(config.warm_system_prompt,
+                              config.cache_disk_directory);
   return std::nullopt;
 }
 

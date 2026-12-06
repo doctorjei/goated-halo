@@ -552,7 +552,8 @@ add_library(gufo_serving STATIC
   src/serving/text/text_model_runner.cpp
   src/serving/text/text_generation_scheduler.cpp
   src/serving/text/inference_backend.cpp
-  src/serving/text/speculative_settings.cpp)
+  src/serving/text/speculative_settings.cpp
+  src/serving/text/system_prompt_warmer.cpp)
 target_link_libraries(gufo_serving PUBLIC gufo_ext_runtime gufo_logging
   gufo_core gufo_cache gufo_sched gufo_mem)
 # The executable's own objects carried production NDEBUG, the test binaries that
@@ -1502,6 +1503,13 @@ endfunction()
   # remaining CTest slots. Costs order tests; they do not change timeouts.
   set_tests_properties(component_text_cache_test PROPERTIES
     LABELS "cpu;server;cache;state;lifecycle" COST 70)
+
+  add_executable(system_prompt_warmer_test
+    tests/serving/text/system_prompt_warmer_test.cpp)
+  target_link_libraries(system_prompt_warmer_test PRIVATE gufo_serving)
+  add_test(NAME system_prompt_warmer_test COMMAND system_prompt_warmer_test)
+  set_tests_properties(system_prompt_warmer_test PROPERTIES
+    LABELS "cpu;server;cache")
 
   add_executable(text_model_runner_test tests/serving/text/text_model_runner_test.cpp)
   target_link_libraries(text_model_runner_test PRIVATE gufo_cache_fake gufo_serving
