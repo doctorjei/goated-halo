@@ -1120,13 +1120,6 @@ __global__ void CopyKernel(const float* src, float* dst, std::size_t count) {
 // Half-precision operands are 16 x value; products carry 256.
 constexpr int kGdnChunk = 16;
 
-/// Round to bf16 (nearest even on the bit pattern), kept in f32.
-__device__ __forceinline__ float GdnBf16Round(float x) {
-  std::uint32_t u = __float_as_uint(x);
-  u += 0x7FFFu + ((u >> 16) & 1u);
-  return __uint_as_float(u & 0xFFFF0000u);
-}
-
 __device__ __forceinline__ v8f GdnWmmaBf16(v16h a, v16h b, v8f c) {
   using v16bf = __attribute__((ext_vector_type(16))) short;
   return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
@@ -1161,11 +1154,10 @@ __device__ __forceinline__ v16h GdnLoad16(const void* p) {
 __device__ __forceinline__ float GdnBf16Value(std::uint16_t bits) {
   return __uint_as_float(static_cast<std::uint32_t>(bits) << 16);
 }
+/// bf16 bits of x, rounded to nearest even.
 __device__ __forceinline__ std::uint16_t GdnBf16Bits(float x) {
-  return static_cast<std::uint16_t>(__float_as_uint(GdnBf16Round(x)) >> 16);
-}
-__device__ __forceinline__ std::uint16_t GdnHalfBits(float x) {
-  return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(x));
+  const std::uint32_t u = __float_as_uint(x);
+  return static_cast<std::uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 
 // Buffer view of a whole array (gfx11 descriptor, no range limit): a load's
@@ -1279,7 +1271,7 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__
   };
   const auto fetch_qk = [&](int cc, int lo, int hi, int pi, int pj) {
     const int tok = cc * C + pi;
-    const bool live_tok = tok >= lo && tok < hi;
+    const bool live = tok >= lo && tok < hi;
     // Row min(tok, n - 1): uniform chunk offset plus this lane's row in it.
     const std::uint32_t soff =
         static_cast<std::uint32_t>(cc * C * channels) * 4u;
@@ -1293,7 +1285,6 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__
                  qb = GdnBufF32x4(conv_rsrc, qoff + 16u, soff);
     const float4 ka = GdnBufF32x4(conv_rsrc, koff, soff),
                  kb = GdnBufF32x4(conv_rsrc, koff + 16u, soff);
-    const bool live = live_tok;
     const float qv[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
     const float kv[8] = {ka.x, ka.y, ka.z, ka.w, kb.x, kb.y, kb.z, kb.w};
 #pragma unroll
@@ -1307,6 +1298,13 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__
   constexpr int kGateWave = 7;
   float pg = 0.0f, pb = 0.0f;
   bool plive = false;
+  // `l` is the caller's lane (the loop keeps its own opaque copy).
+  const auto park_gates = [&](int l) {
+    if (wave == kGateWave && l < C) {
+      s_pg[l] = plive ? pg : 0.0f;
+      s_pb[l] = plive ? pb : 0.0f;
+    }
+  };
   const auto fetch_gates = [&](int cc, int lo, int hi) {
     if (wave == kGateWave && lane < C) {
       const int tok = cc * C + lane;
@@ -1404,10 +1402,7 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__
   fetch_qk(0, wlo, whi, tid >> 4, (tid & 15) * 8);
   park_qk(s_qb[0], tid >> 4, (tid & 15) * 8);
   fetch_gates(0, wlo, whi);
-  if (wave == kGateWave && lane < C) {
-    s_pg[lane] = plive ? pg : 0.0f;
-    s_pb[lane] = plive ? pb : 0.0f;
-  }
+  park_gates(lane);
   __syncthreads();
   for (int c = 0; wlo < n; ++c) {
     const int cc = wlo / C, t0 = cc * C;
@@ -1445,10 +1440,7 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__
     // ---- Phase 2 ----
     if (more) {
       fetch_qk(nlo / C, nlo, nhi, pi, pj);
-      if (wave == kGateWave && lane < C) {
-        s_pg[lane] = plive ? pg : 0.0f;
-        s_pb[lane] = plive ? pb : 0.0f;
-      }
+      park_gates(lane);
     }
     if (wave < 2) {
       // k k^T (wave 0) and q k^T (wave 1) from the unscaled bf16 rows.
@@ -1523,7 +1515,9 @@ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(192))) __global__
       // Queries for q S, in place: q(i) 16 r_q(i) / sqrt(d).
       for (int idx = u; idx < C * d; idx += 224) {
         const int i = idx >> 7, m = idx & (d - 1);
-        s_q[i][m] = GdnHalfBits(GdnBf16Value(s_q[i][m]) * (16.0f * s_rq[i]));
+        s_q[i][m] = __builtin_bit_cast(
+            std::uint16_t,
+            static_cast<_Float16>(GdnBf16Value(s_q[i][m]) * (16.0f * s_rq[i])));
       }
       if (c > 0 && wave >= 2)
         finish(pc, plo, phi, 2, 6, lane);
