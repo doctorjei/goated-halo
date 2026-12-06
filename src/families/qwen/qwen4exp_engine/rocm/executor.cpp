@@ -1159,44 +1159,42 @@ bool Executor::CarveRowScratch(
   return ok;
 }
 
-bool Executor::AcquireWidePasses() const {
-  if (!scratch_arena_)
-    return false;
-  if (scratch_arena_->transient_mapped())
-    return true;
-  // The wide set plus room for what the pass maps itself (its K/V and
-  // checkpoint pages) must fit the device heap after the state promised to
-  // sessions, and leave the host its free floor. Mapping may reclaim clean
-  // page cache: 55-91 ms for the 4.6 GiB set with no compaction stalls,
-  // while only prefills run. The RAM cache's pages are pinned and stay.
-  const std::size_t bytes = scratch_arena_->transient_bytes() + kWidePassSpare;
+// Whether `bytes` fit the device heap after the state promised to sessions
+// and leave the host its free floor.
+bool Executor::HasRoomFor(std::size_t bytes) const {
   std::size_t free_bytes = 0;
   std::size_t total_bytes = 0;
   if (gufo::mem::MemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
     (void)hipGetLastError();
     return false;
   }
-  if (free_bytes < bytes ||
-      gufo::mem::HostAvailableBytes() < gufo::mem::HostFreeFloorBytes() + bytes)
+  return free_bytes >= bytes && gufo::mem::HostAvailableBytes() >=
+                                    gufo::mem::HostFreeFloorBytes() + bytes;
+}
+
+bool Executor::AcquireWidePasses() const {
+  if (!scratch_arena_)
     return false;
-  if (!scratch_arena_->MapTransient(nullptr))
+  if (scratch_arena_->transient_mapped())
+    return true;
+  // The wide set plus room for what the pass maps itself (its K/V and
+  // checkpoint pages). Mapping may reclaim clean page cache: 55-91 ms for the
+  // 4.6 GiB set with no compaction stalls, while only prefills run. The RAM
+  // cache's pages are pinned and stay.
+  if (!HasRoomFor(scratch_arena_->transient_bytes() + kWidePassSpare) ||
+      !scratch_arena_->MapTransient(nullptr))
     return false;
   wide_keep_checked_ = {};
   return true;
 }
 
 std::size_t Executor::WideKeepMargin() {
-  // GUFO_WIDE_KEEP_GIB: the minimum buffer in GiB (default 8; 0 keeps the set
-  // down to the host floor). A value above the machine's memory never keeps
-  // it.
+  // GUFO_WIDE_KEEP_GIB (default 8); a value above installed memory never
+  // keeps the set.
   static const std::size_t margin = [] {
     const char* v = std::getenv("GUFO_WIDE_KEEP_GIB");
-    const double gib =
-        std::max(v != nullptr ? std::strtod(v, nullptr) : 8.0, 0.0);
-    const double bytes = gib * static_cast<double>(1ULL << 30);
-    return bytes >= static_cast<double>(std::numeric_limits<std::size_t>::max())
-               ? std::numeric_limits<std::size_t>::max()
-               : static_cast<std::size_t>(bytes);
+    const double gib = v != nullptr ? std::strtod(v, nullptr) : 8.0;
+    return static_cast<std::size_t>(std::clamp(gib, 0.0, 1e9) * 0x1p30);
   }();
   return margin;
 }
@@ -1205,8 +1203,8 @@ bool Executor::KeepWideOr(const std::function<bool()>& map,
                           std::string* error) const {
   if (map())
     return true;
-  // A kept wide set must never make Gufo's own mapping fail: return it and
-  // try once more (not while a wide pass uses it).
+  // A kept wide set must never make our own mapping fail: return it and try
+  // once more (not while a wide pass uses it).
   if (!scratch_arena_ || !scratch_arena_->transient_mapped() ||
       wide_pass_running_)
     return false;
@@ -1219,36 +1217,19 @@ bool Executor::KeepWideOr(const std::function<bool()>& map,
 }
 
 void Executor::ReleaseWidePasses() const {
-  // Nothing reads the wide set once the pass that used it returned: only
-  // the shared pinned n-gram buffer outlives it, for the next prefetch.
   // Unmapping waits for in-flight GPU work (10-15 ms measured).
   if (!scratch_arena_ || !scratch_arena_->transient_mapped() ||
       wide_pass_running_)
     return;
-  // Every prompt with a wide pass mapped the set again (it reclaims page
-  // cache) because the first decode step returned it. Keep it while a minimum
-  // buffer (WideKeepMargin) stays free in the device heap and available on
-  // the host above its floor. Decode steps and the idle tick call this, so
-  // the answer is re-read a few times a second and the set goes back once
-  // the room is gone; Gufo's own K/V mapping returns it first when it runs
-  // short (KeepWideOr).
-  {
-    const std::size_t margin = WideKeepMargin();
-    const auto now = std::chrono::steady_clock::now();
-    if (now - wide_keep_checked_ < std::chrono::milliseconds(250))
-      return;
-    wide_keep_checked_ = now;
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    if (gufo::mem::MemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
-      (void)hipGetLastError();
-      free_bytes = 0;
-    }
-    if (free_bytes >= margin && gufo::mem::HostAvailableBytes() >=
-                                    gufo::mem::HostFreeFloorBytes() + margin)
-      return;
-  }
-  scratch_arena_->ReleaseTransient();
+  // Remapping costs every wide prompt time, so the set stays mapped while
+  // WideKeepMargin() stays free. Decode steps and the idle tick call this; the
+  // answer is re-read at most every 250 ms.
+  const auto now = std::chrono::steady_clock::now();
+  if (now - wide_keep_checked_ < std::chrono::milliseconds(250))
+    return;
+  wide_keep_checked_ = now;
+  if (!HasRoomFor(WideKeepMargin()))
+    scratch_arena_->ReleaseTransient();
 }
 
 bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
