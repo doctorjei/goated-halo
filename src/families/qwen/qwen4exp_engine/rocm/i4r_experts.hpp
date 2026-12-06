@@ -77,7 +77,7 @@ struct I4rExpertArgs {
 /// Whether the kernels are built for this hidden size and expert width.
 [[nodiscard]] bool I4rExpertsSupported(std::uint32_t hidden, std::uint32_t ff);
 /// Widest batch whose shared expert the I4R launches compute themselves.
-inline constexpr std::uint32_t kMaxFusedTokens = 32;
+inline constexpr std::uint32_t kMaxFusedTokens = 8;
 /// Whether the I4R launches compute the shared expert themselves for this
 /// batch (decode and verify kernels, supported widths).
 [[nodiscard]] bool I4rFusesShared(const I4rExpertArgs& a);
