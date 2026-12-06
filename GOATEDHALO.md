@@ -64,6 +64,10 @@ kernels.
 - **I4R128 quantizer**: `tools/i4r128/` writes I4R128 models from BF16
   weights, including the rotation metadata and sign tensors
   ([README](tools/i4r128/README.md)).
+- **System prompt warm-up**: the server saves the newest system message of
+  1,024 tokens or more and prefills it at the next start, so the first
+  conversation after a restart finds it cached (`--warm-system-prompt`;
+  [cache docs](docs/cache.md#system-prompt-warm-up)).
 - Tool calls glued to a closing code fence parse correctly (merged upstream
   as [#1687](https://github.com/gufo-org/gufo/pull/1687)).
 
@@ -72,6 +76,7 @@ kernels.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `GUFO_PRECISION` | `fp16` | `exact`: Gufo's exact kernels for the indexer, the gated delta rule and the draft head's prompt pass. `fp16`: the faster kernels, which differ within tolerance. |
+| `--warm-system-prompt` | `auto` | `auto`: save the newest system message of 1,024+ tokens, one file per model, under `--cache-disk` or `~/.cache/gufo`, and prefill it at startup. `FILE`: warm from a fixed file, written only while it is missing. `off`: neither. |
 | `GUFO_WIDE_KEEP_GIB` | `8` | Minimum free memory (GiB, device and host, above Gufo's floor) for keeping the wide pass scratch mapped between prompts; `0` keeps it down to the floor, a value above installed memory never keeps it. Gufo's own memory mapping takes it back first when it runs short. |
 
 ## Upstream
