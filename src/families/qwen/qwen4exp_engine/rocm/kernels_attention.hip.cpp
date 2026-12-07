@@ -2502,8 +2502,10 @@ struct ShortlistLayout {
   std::uint32_t keep, s_stride, tiles, list_stride, c_stride;
   std::size_t means, sscores, tscores, tcomplete, smask, list, tile_len,
       row_len, cand, cmask, lows, rmask, counters, bytes;
+  // mask_words: the row stride of the selection masks (the debug full-selection
+  // mask of GUFO_INDEXER_RECALL uses it too).
   ShortlistLayout(std::uint32_t shortlist, std::uint32_t max_blocks,
-                  std::uint32_t rows) {
+                  std::uint32_t rows, std::uint32_t mask_words) {
     keep = shortlist / kSuper;
     s_stride = (max_blocks / kSuper + 31) / 32 * 32;
     tiles = (rows + kSelTok - 1) / kSelTok;
@@ -2528,7 +2530,7 @@ struct ShortlistLayout {
     cmask = take(n * (c_stride / 32) * 4);
     lows = take(std::size_t{s_stride} * kSelectDim * 2);
     const bool recall = IndexerRecall();
-    rmask = recall ? take(n * ((max_blocks + 31) / 32) * 4) : 0;
+    rmask = recall ? take(n * mask_words * 4) : 0;
     counters = recall ? take(4 * sizeof(unsigned long long)) : 0;
   }
 };
@@ -2546,7 +2548,9 @@ std::uint32_t IndexerShortlistBlocks() {
 std::size_t IndexerShortlistBytes(std::uint32_t max_blocks,
                                   std::uint32_t rows) {
   const std::uint32_t n = IndexerShortlistBlocks();
-  return n == 0 ? 0 : ShortlistLayout(n, max_blocks, rows).bytes;
+  return n == 0 ? 0
+                : ShortlistLayout(n, max_blocks, rows, (max_blocks + 31) / 32)
+                      .bytes;
 }
 
 void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
@@ -2567,7 +2571,7 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
   const std::uint32_t shortlist = IndexerShortlistBlocks();
   if (state != nullptr && shortlist != 0 && n_tokens > 8 && ratio == 4 &&
       live_blocks != 0 && grid_blocks > 2 * shortlist) {
-    const ShortlistLayout lay(shortlist, max_blocks, n_tokens);
+    const ShortlistLayout lay(shortlist, max_blocks, n_tokens, mask_words);
     const std::uint32_t keep = lay.keep, s_stride = lay.s_stride,
                         tiles = lay.tiles, list_stride = lay.list_stride,
                         c_stride = lay.c_stride;
