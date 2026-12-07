@@ -86,8 +86,9 @@ public:
         return nullptr;
       }
       const std::uint32_t dim = weights.config.ple_head_dim;
+      auto decode = models::qwen4exp::Fp8gRowDecoder(dim, scale);
       return NgramTable::OpenEncoded(file, t.file_offset, t.rows, dim, dim,
-                                     Fp8gRowDecoder(dim, scale), error);
+                                     std::move(decode), error);
     }
     return NgramTable::Open(file, t.file_offset, t.rows,
                             weights.config.ple_head_dim, t.type, error);
