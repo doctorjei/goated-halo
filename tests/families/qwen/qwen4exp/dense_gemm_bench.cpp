@@ -4,7 +4,10 @@
 // its convolution), the stacked attention projection (13312 x 2560 with norms
 // and RoPE), and the F16 router (513 x 2560) and recurrent gates (96 x 2560).
 //
-// dense_gemm_bench [tokens] [reps]
+// dense_gemm_bench [tokens] [reps] [qwen4]
+//
+// With "qwen4" the shapes are Qwen4-35B-A3B's: hidden 2048, 16 query and
+// gate heads, 32 DeltaNet value heads, FF 512, HC rank 256, 256 experts.
 //
 // Each line prints the median launch time, TFLOPS and an FNV-1a hash of the
 // output, so launch-order changes can be checked for identical results.
@@ -117,6 +120,14 @@ double MedianMs(const std::function<void()>& launch, int reps) {
 int main(int argc, char** argv) try {
   const std::uint32_t tokens = argc > 1 ? std::atoi(argv[1]) : 4096;
   const int reps = argc > 2 ? std::atoi(argv[2]) : 10;
+  const bool qwen4 = argc > 3 && std::string(argv[3]) == "qwen4";
+  // Flash-Next unless qwen4 (docs/internal/models/qwen4-35b-a3b).
+  const std::uint32_t kH = qwen4 ? 2048 : 2560;      // hidden
+  const std::uint32_t kHeads = qwen4 ? 16 : 24;      // query heads
+  const std::uint32_t kVHeads = qwen4 ? 32 : 48;     // DeltaNet value heads
+  const std::uint32_t kFf = qwen4 ? 512 : 640;       // shared-expert FF
+  const std::uint32_t kRank = qwen4 ? 256 : 320;     // HC rank
+  const std::uint32_t kExperts = qwen4 ? 256 : 512;  // routed experts
   const auto report = [&](const char* name, double ms, double flops,
                           std::uint64_t hash) {
     std::printf("%-5s tokens %u  %8.3f ms  %6.2f TFLOPS  hash %016llx\n", name,
@@ -126,8 +137,8 @@ int main(int argc, char** argv) try {
 
   // Output projection: [tokens][6144] -> [tokens][2560].
   {
-    constexpr std::size_t m = 2560;
-    constexpr std::size_t k = 6144;
+    const std::size_t m = kH;
+    const std::size_t k = std::size_t{kHeads} * 256;
     auto* w = Upload(Q8Weights(m, k, 11U));
     auto* x = Upload(Activations(tokens * k, 12U));
     auto* y = static_cast<float*>(Zeros(tokens * m * sizeof(float)));
@@ -140,7 +151,7 @@ int main(int argc, char** argv) try {
     report("out", ms, 2.0 * tokens * m * k,
            Hash(y, tokens * m * sizeof(float)));
     if (tokens >= 1024) {
-      constexpr auto stride = k + 32;
+      const auto stride = k + 32;
       auto* padded =
           static_cast<__half*>(Zeros(tokens * stride * sizeof(__half)));
       CheckHip(
@@ -167,8 +178,8 @@ int main(int argc, char** argv) try {
 
   // Shared-expert down projection: [tokens][640] -> [tokens][2560].
   {
-    constexpr std::size_t m = 2560;
-    constexpr std::size_t k = 640;
+    const std::size_t m = kH;
+    const std::size_t k = kFf;
     auto* w = Upload(Q8Weights(m, k, 41U));
     auto* x = Upload(Activations(tokens * k, 42U));
     auto* y = static_cast<float*>(Zeros(tokens * m * sizeof(float)));
@@ -186,8 +197,9 @@ int main(int argc, char** argv) try {
   }
 
   // F16 router and recurrent gates (unquantized weights).
-  for (const std::size_t m : {std::size_t{513}, std::size_t{96}}) {
-    constexpr std::size_t k = 2560;
+  for (const std::size_t m :
+       {std::size_t{kExperts} + 1, std::size_t{kVHeads} * 2}) {
+    const std::size_t k = kH;
     auto* w = Upload(Activations(m * k, 51U));
     auto* x = Upload(Activations(tokens * k, 52U));
     auto* y = static_cast<float*>(Zeros(tokens * m * sizeof(float)));
@@ -197,7 +209,7 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("UnquantizedF16Gemm");
         },
         reps);
-    report(m == 513 ? "route" : "gates", ms, 2.0 * tokens * m * k,
+    report(m == kExperts + 1U ? "route" : "gates", ms, 2.0 * tokens * m * k,
            Hash(y, tokens * m * sizeof(float)));
     CheckHip(hipFree(w), "hipFree");
     CheckHip(hipFree(x), "hipFree");
@@ -207,8 +219,8 @@ int main(int argc, char** argv) try {
   // HC up projection fused with the stream mixer: [tokens][320] gates over
   // four 2560-wide F16 streams into F16 and tiled Q8 mixer rows.
   {
-    constexpr std::uint32_t hidden = 2560;
-    constexpr std::uint32_t rank = 320;
+    const std::uint32_t hidden = kH;
+    const std::uint32_t rank = kRank;
     auto* w = Upload(Q8Weights(4 * hidden, rank, 51U));
     auto* low = Upload(Activations(std::size_t{tokens} * rank, 52U));
     auto* xn = Upload(Activations(std::size_t{tokens} * 4 * hidden, 53U));
@@ -235,9 +247,10 @@ int main(int argc, char** argv) try {
 
   // SSM projection fused with the four-tap convolution.
   {
-    constexpr std::uint32_t m = 16384;
-    constexpr std::uint32_t k = 2560;
-    constexpr std::uint32_t channels = 10240;
+    // [q | k | v | z]: 16 key heads x 2 + value heads x 2, 128 wide.
+    const std::uint32_t m = (32 + 2 * kVHeads) * 128;
+    const std::uint32_t k = kH;
+    const std::uint32_t channels = (32 + kVHeads) * 128;
     auto* w = Upload(Q8Weights(m, k, 21U));
     auto* x = Upload(Activations(std::size_t{tokens} * k, 22U));
     std::vector<float> conv(channels * 4);
@@ -268,10 +281,10 @@ int main(int argc, char** argv) try {
 
   // Stacked attention projection: 24 query, 24 gate, 2 key and 2 value heads.
   {
-    constexpr std::uint32_t heads = 24;
+    const std::uint32_t heads = kHeads;
     constexpr std::uint32_t kv_heads = 2;
-    constexpr std::uint32_t m = 2 * (heads + kv_heads) * 256;
-    constexpr std::uint32_t k = 2560;
+    const std::uint32_t m = 2 * (heads + kv_heads) * 256;
+    const std::uint32_t k = kH;
     auto* w = Upload(Q8Weights(m, k, 31U));
     auto* x = Upload(Activations(std::size_t{tokens} * k, 32U));
     std::vector<float> gamma(256, 1.0F);
@@ -290,7 +303,7 @@ int main(int argc, char** argv) try {
         [&] {
           if (!q::AttentionF16Gemm(w, x, q_gamma, k_gamma, query, gate, keys,
                                    values, tokens, position, 1.0e7F, 1.0e-6F,
-                                   nullptr))
+                                   heads, k, nullptr))
             throw std::runtime_error("AttentionF16Gemm");
         },
         reps);
@@ -315,7 +328,7 @@ int main(int argc, char** argv) try {
     auto blas = q::BlasLt::Create(nullptr, &error);
     if (!blas)
       throw std::runtime_error(error);
-    constexpr int k = 2560;
+    const int k = static_cast<int>(kH);
     const auto bf16 = [](std::size_t count, std::uint32_t seed, float scale) {
       std::vector<std::uint16_t> v(count);
       for (auto& e : v) {
