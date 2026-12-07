@@ -64,7 +64,7 @@ bool Q6g64Projections::Run(const StageContext& ctx, const LinearJob& job,
     return fail("Q6G64 projections are dense");
   const std::uint32_t piece =
       static_cast<std::uint32_t>(x16_elems_ / std::max<std::uint32_t>(cols, 1));
-  const bool wide = in.rows >= kWideRows &&
+  const bool wide = MatrixPass(ctx.phase, in.rows) &&
                     (piece > 0 || in.x_half != nullptr) && w16_ != nullptr &&
                     std::size_t{w.rows()} * cols <= w16_elems_;
   const auto* codes = static_cast<const std::uint8_t*>(w.data());

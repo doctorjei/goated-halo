@@ -26,17 +26,11 @@ bool HtDraftHeadQ8(const void* codes, const EncodedDense& state,
                    std::string* error);
 
 /// The HT4 projections of the stages (format_state: an EncodedDense of type
-/// kHT4). Up to
-/// kWideRows - 1 token rows run on the matrix-vector kernels, 8 rows a
-/// launch; wider passes decode each matrix to f16, rotations folded in, for
-/// the F16 GEMM.
+/// kHT4). Matrix passes (MatrixPass) decode each matrix to f16, rotations
+/// folded in, for the F16 GEMM; other passes, and the output head always,
+/// run on the matrix-vector kernels, 8 rows a launch.
 class HtProjections {
 public:
-  /// From this many rows a matrix is decoded for a GEMM: below it the
-  /// matrix-vector kernels win (a 32-token prompt ran at 110 tok/s decoded,
-  /// 125 tok/s on the kernels).
-  static constexpr std::uint32_t kWideRows = kHalfInputRows;
-
   /// Device scratch for the layers' and output head's HT4 projections;
   /// zero when there are none.
   [[nodiscard]] std::size_t ScratchBytes(const Limits& limits);

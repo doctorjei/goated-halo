@@ -1022,9 +1022,9 @@ ext::qwen::qwen4exp::LinearInput Executor::WithHalfRows(
     ext::qwen::qwen4exp::LinearInput in, std::uint32_t cols) const {
   // A wide pass whose F16 rows a producer already left in s_.x_half (the
   // mixer epilogue) hands them on instead of the stage narrowing again.
-  if (in.x_half == nullptr && in.ids == nullptr &&
-      in.rows >= ext::qwen::qwen4exp::kHalfInputRows && half_src_ == in.x &&
-      half_rows_ == in.rows && half_cols_ == cols && !half_bf16_)
+  if (in.x_half == nullptr && in.ids == nullptr && MatrixRows(in.rows) &&
+      half_src_ == in.x && half_rows_ == in.rows && half_cols_ == cols &&
+      !half_bf16_)
     in.x_half = s_.x_half;
   return in;
 }

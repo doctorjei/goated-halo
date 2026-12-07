@@ -205,7 +205,7 @@ bool HtProjections::Run(const StageContext& ctx,
       *ctx.error = "HT4 projections are dense and need their scratch";
     return false;
   }
-  bool wide = in.rows >= kWideRows && x16_elems_ >= jobs[0].w.cols();
+  bool wide = MatrixPass(ctx.phase, in.rows) && x16_elems_ >= jobs[0].w.cols();
   for (const LinearJob& j : jobs)
     wide = wide && std::size_t{j.w.rows()} * j.w.cols() <= w16_elems_;
   if (!wide && in.x == nullptr) {
