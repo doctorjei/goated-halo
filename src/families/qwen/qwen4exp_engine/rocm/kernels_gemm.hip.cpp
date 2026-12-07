@@ -2678,8 +2678,19 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
     return false;
   // Wide batches reuse each staged fragment across twice the rows and
   // tokens (router 0.61 to 0.52 ms, GDN alpha/beta 0.14 to 0.09 ms at 4,096
-  // tokens). Every output keeps its two K16 chains in K order.
-  if (batch >= 1024) {
+  // tokens). Every output keeps its two K16 chains in K order, so the tile
+  // choice changes no value. From 256 tokens: at 594 tokens the 64 x 64 tiles
+  // cost about 1.5 times the wide tiles per token.
+  if (batch >= 256 && m <= 640) {
+    // Narrow shapes (router, recurrent gates): 64-token tiles double the
+    // workgroups; 640 rows 0.404 to 0.301 ms at 2,304 tokens.
+    hipLaunchKernelGGL(
+        (DenseF16GEMMKernel<128, 64, 2, 4, 2, 1, false, false, false, true>),
+        dim3((batch + 63) / 64, (m + 127) / 128), dim3(kThreads), 0, stream, w,
+        x, out, batch, m, k);
+    return true;
+  }
+  if (batch >= 256) {
     hipLaunchKernelGGL(
         (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true>),
         dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), 0, stream,
