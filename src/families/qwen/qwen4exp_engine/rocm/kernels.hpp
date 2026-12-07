@@ -29,7 +29,8 @@ namespace gufo::models::qwen4exp::rocm {
 /// on the matrix cores (SelectBlocks), the chunked gated delta rule for prompt
 /// passes (GatedDeltaNet), whose bytes also depend on how a prompt is split
 /// into passes, the draft head's wide prompt pass, and the f16 outputs of the
-/// I4R128 prompt down projection (I4rDown). Read once.
+/// I4R128 prompt down projection (I4rDown), which also rotate each slot's
+/// output so the combine runs the MoE epilogue. Read once.
 inline bool ExactNumerics() {
   static const bool exact = [] {
     const char* v = std::getenv("GUFO_PRECISION");

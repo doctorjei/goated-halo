@@ -47,6 +47,14 @@ struct I4rExpertArgs {
   int2* group_items;            ///< [I4rPromptItems(slots, n_experts)]
   std::int32_t* group_n_items;  ///< [1]
   __half* xr;                   ///< [n_tokens][hidden]
+  /// Prompt passes with f16 slot outputs (I4rRotatedSlots): down writes each
+  /// slot's output already rotated (sv_down * H), leaves the weighted sum and
+  /// the shared expert to the caller and skips its own combine.
+  bool rotated_slots{false};
+  /// F16 copy of x ([n_tokens][hidden]) for prompt passes; when set the input
+  /// rotation reads it instead of x (whose F32 rows the mixer may skip when
+  /// the epilogue is deferred).
+  const __half* x_half{nullptr};
 };
 
 /// Batches wider than verify take the prompt-pass kernels.
@@ -54,6 +62,10 @@ struct I4rExpertArgs {
                                             std::uint32_t used) {
   return n_tokens > 32 || n_tokens * used > 256;
 }
+/// Whether I4rDown can leave rotated f16 slot outputs (rotated_slots) for a
+/// batch: prompt passes on the f16 route, i.e. not GUFO_PRECISION=exact.
+[[nodiscard]] bool I4rRotatedSlots(std::uint32_t n_tokens, std::uint32_t used,
+                                   std::uint32_t hidden);
 /// Most prompt-pass work items a batch of `slots` can list.
 [[nodiscard]] constexpr std::uint32_t I4rPromptItems(std::uint32_t slots,
                                                      std::uint32_t n_experts) {

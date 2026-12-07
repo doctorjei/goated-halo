@@ -509,8 +509,9 @@ __global__ void RotateInputKernel(I4rExpertArgs a, int total) {
   float v[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j)
-    v[j] =
-        a.x[base + lane + 32 * j] * At(a.su_experts, b * 128 + lane + 32 * j);
+    v[j] = (a.x_half != nullptr ? __half2float(a.x_half[base + lane + 32 * j])
+                                : a.x[base + lane + 32 * j]) *
+           At(a.su_experts, b * 128 + lane + 32 * j);
   Fwht128Wave(v);
 #pragma unroll
   for (int j = 0; j < 4; ++j)
@@ -676,8 +677,10 @@ __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
   }
 }
 
-// Writes each slot's output: f32 stores, or with kHalf coalesced f16 rows.
-template<int NB, int kTok, bool kHalf, bool kFull>
+// Writes each slot's output: f32 stores, or with kHalf coalesced f16 rows;
+// kRot (with kHalf) rotates each 128-row block first (sv_down * H), so the
+// slot rows are final and the weighted sum can run elsewhere.
+template<int NB, int kTok, bool kHalf, bool kRot, bool kFull>
 __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
                                                typename Tile<kTok>::Lds& s,
                                                const Item& it, int tile) {
@@ -774,6 +777,27 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
 #pragma unroll 1
       for (int t = wave; t < min(16, it.n_tok - 16 * grp);
            t += kThreads / kWave) {
+        if constexpr (kRot) {
+          _Float16* q =
+              reinterpret_cast<_Float16*>(a.down_part) +
+              std::size_t(a.group_slots[it.first + 16 * grp + t]) * a.hidden +
+              tile * kTileRows;
+#pragma unroll
+          for (int h = 0; h < kTileRows / 128; ++h) {
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+              v[j] = xs[t][h * 128 + lane + 32 * j];
+            Fwht128Wave(v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const int i = h * 128 + lane + 32 * j;
+              q[i] = static_cast<_Float16>(v[j] *
+                                           At(a.sv_down, tile * kTileRows + i));
+            }
+          }
+          continue;
+        }
         half2_t* p =
             out +
             (std::size_t(a.group_slots[it.first + 16 * grp + t]) * a.hidden +
@@ -791,7 +815,7 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
 }
 
 // grid.x = (hidden / 256) * items.
-template<int NB, int kTok, bool kHalf>
+template<int NB, int kTok, bool kHalf, bool kRot>
 __global__ __launch_bounds__(kThreads) void DownPromptKernel(I4rExpertArgs a) {
   __shared__ __attribute__((aligned(16))) typename Tile<kTok>::Lds s;
   const int tiles = a.hidden / kTileRows, tile = blockIdx.x % tiles;
@@ -801,8 +825,8 @@ __global__ __launch_bounds__(kThreads) void DownPromptKernel(I4rExpertArgs a) {
   // Full 128-token items skip the per-group checks.
   if constexpr (kTok == 128)
     if (it.n_tok == kTok)
-      return DownPromptBody<NB, kTok, kHalf, true>(a, s, it, tile);
-  DownPromptBody<NB, kTok, kHalf, false>(a, s, it, tile);
+      return DownPromptBody<NB, kTok, kHalf, kRot, true>(a, s, it, tile);
+  DownPromptBody<NB, kTok, kHalf, kRot, false>(a, s, it, tile);
 }
 
 // One wave per (token, 128-row tile), as the decode combine. T is the slot
@@ -872,6 +896,12 @@ int PromptTile(const I4rExpertArgs& a) {
   return a.n_tokens >= kWideTileTokens ? 128 : 64;
 }
 
+bool I4rRotatedSlots(std::uint32_t n_tokens, std::uint32_t used,
+                     std::uint32_t hidden) {
+  return !ExactNumerics() && I4rPromptBatch(n_tokens, used) &&
+         hidden % kTileRows == 0;
+}
+
 bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream) {
   if (const int tile = PromptTile(a); tile != 0) {
     const int slots = a.n_tokens * a.used, blocks = a.n_tokens * a.hidden / 128;
@@ -904,24 +934,41 @@ bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
         I4rPromptItems(a.n_tokens * a.used, a.n_experts);
     // f16 slot outputs by default; GUFO_PRECISION=exact keeps them f32.
     const bool half = !ExactNumerics();
+    const bool rot = half && a.rotated_slots;
     const auto down = [&]() -> bool {
+      if (rot) {
+        if (tile == 128) {
+          GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
+                          (a.hidden / kTileRows) * items, a, stream, 128, true,
+                          true);
+        }
+        GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
+                        (a.hidden / kTileRows) * items, a, stream, 64, true,
+                        true);
+      }
       if (half) {
         if (tile == 128) {
           GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
-                          (a.hidden / kTileRows) * items, a, stream, 128, true);
+                          (a.hidden / kTileRows) * items, a, stream, 128, true,
+                          false);
         }
         GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
-                        (a.hidden / kTileRows) * items, a, stream, 64, true);
+                        (a.hidden / kTileRows) * items, a, stream, 64, true,
+                        false);
       }
       if (tile == 128) {
         GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
-                        (a.hidden / kTileRows) * items, a, stream, 128, false);
+                        (a.hidden / kTileRows) * items, a, stream, 128, false,
+                        false);
       }
       GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
-                      (a.hidden / kTileRows) * items, a, stream, 64, false);
+                      (a.hidden / kTileRows) * items, a, stream, 64, false,
+                      false);
     };
     if (!down())
       return false;
+    if (rot)
+      return true;  // the caller sums the rotated slot rows
     const int total = a.n_tokens * (a.hidden / 128);
     if (half)
       CombineKernel<_Float16><<<(total + 7) / 8, 256, 0, stream>>>(a, total);

@@ -61,9 +61,13 @@ public:
     return false;
   }
 
+  // I4R128 layers leave the epilogue to the combine when their prompt down
+  // writes rotated f16 slot rows (rocm::I4rRotatedSlots).
   bool MoeDefersEpilogue(const StageContext& ctx) override {
-    return State(ctx.layer.tensor(TensorId::kFfnGateExps)) == nullptr &&
-           ctx.defaults.MoeDefersEpilogue(ctx);
+    const Tensor gate = ctx.layer.tensor(TensorId::kFfnGateExps);
+    if (State(gate) == nullptr)
+      return ctx.defaults.MoeDefersEpilogue(ctx);
+    return rocm::I4rRotatedSlots(ctx.n_tokens, State(gate)->used, gate.cols());
   }
 
   bool MoeFfn(const StageContext& ctx, const MoeRouting& routing,
@@ -78,6 +82,10 @@ public:
     const auto half = [](const void* p) {
       return static_cast<const __half*>(p);
     };
+    // Prompt passes on the f16 route write rotated slot rows and leave the
+    // epilogue to the combine; the mixer may then leave only F16 rows of x.
+    const bool rotated =
+        rocm::I4rRotatedSlots(ctx.n_tokens, routing.used, gate.cols());
     const rocm::I4rExpertArgs a{
         .gate = static_cast<const std::uint8_t*>(gate.data()),
         .up = static_cast<const std::uint8_t*>(up.data()),
@@ -109,10 +117,19 @@ public:
         .group_slots = Words<std::int32_t>(2),
         .group_items = Words<int2>(3),
         .group_n_items = Words<std::int32_t>(4),
-        .xr = Words<__half>(5)};
+        .xr = Words<__half>(5),
+        .rotated_slots = rotated,
+        .x_half = rotated ? static_cast<const __half*>(
+                                ctx.defaults.HalfRows(ctx, x, gate.cols()))
+                          : nullptr};
     if (rocm::I4rGateUp(a, ctx.stream) && ctx.defaults.JoinSide(ctx) &&
-        rocm::I4rDown(a, ctx.stream))
+        rocm::I4rDown(a, ctx.stream)) {
+      // Rotated f16 slot rows take the default epilogue, which the following
+      // combine runs in its own pass.
+      if (a.rotated_slots)
+        ctx.defaults.MoeEpilogue(ctx, routing, out, true);
       return true;
+    }
     if (ctx.error != nullptr && ctx.error->empty())
       *ctx.error = "I4R128 expert launch failed";
     return false;

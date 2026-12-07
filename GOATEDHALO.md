@@ -41,6 +41,7 @@ Q8_0 MTP head unless noted; times are first token unless noted.
 | I4R128 experts: deferred recurrent rollback | decode −2.8 to −3.9 % with MTP, −1.5 % without | yes |
 | I4R128 experts: verify-batch members staged together | decode −0.7 % with MTP | yes |
 | I4R128 experts: prompt down outputs written as coalesced f16 rows | −3.0 to −3.4 % ms per token on deep cached turns, 65K–128K (Qwen4 35B-A3B I4R128) | no (`GUFO_PRECISION=exact`) |
+| I4R128 experts: MoE epilogue left to the next combine (rotated f16 slot rows) | −0.6 to −1.6 % ms per token on prompt passes (Qwen4 35B-A3B I4R128, 58–74K) | no (`GUFO_PRECISION=exact`) |
 
 Together on deep cached turns, the indexer, chunked delta rule and scratch
 changes give −3.7 % at 65K growing to −10 % at 225K against Gufo's exact
@@ -76,7 +77,7 @@ kernels.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `GUFO_PRECISION` | `fp16` | `exact`: Gufo's exact kernels for the indexer, the gated delta rule, the draft head's prompt pass and the I4R128 prompt down outputs. `fp16`: the faster kernels, which differ within tolerance. |
+| `GUFO_PRECISION` | `fp16` | `exact`: Gufo's exact kernels for the indexer, the gated delta rule, the draft head's prompt pass and the I4R128 prompt down outputs and epilogue. `fp16`: the faster kernels, which differ within tolerance. |
 | `--warm-system-prompt` | `auto` | `auto`: save the newest system message of 1,024+ tokens, one file per model, under `--cache-disk` or `~/.cache/gufo`, and prefill it at startup. `FILE`: warm from a fixed file, written only while it is missing. `off`: neither. |
 | `GUFO_WIDE_KEEP_GIB` | `8` | Minimum free memory (GiB, device and host, above Gufo's floor) for keeping the wide pass scratch mapped between prompts; `0` keeps it down to the floor, a value above installed memory never keeps it. Gufo's own memory mapping takes it back first when it runs short. |
 
