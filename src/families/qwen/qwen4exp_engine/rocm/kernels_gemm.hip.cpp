@@ -72,9 +72,9 @@ struct RasterTile {
   unsigned group_width;  // token tiles in this group
 };
 
-template<int BN>
+template<int BN, unsigned kGroupTokens = kRasterTokens>
 __device__ __forceinline__ RasterTile GroupedRasterTile() {
-  constexpr unsigned kGroupTiles = kRasterTokens / BN;
+  constexpr unsigned kGroupTiles = kGroupTokens / BN;
   const unsigned per_group = kGroupTiles * gridDim.y;
   const unsigned linear = (blockIdx.y * gridDim.x) + blockIdx.x;
   const unsigned group = linear / per_group;
@@ -1898,7 +1898,8 @@ struct AttentionProjectionOutput {
 template<int BM, int BN, int BK, int WM, int WN, int kRowGroup = 1,
          bool kHcMix = false, bool kSsmConv = false, bool kAttention = false,
          bool kHalfWeights = false, bool kBf16 = false, bool kStrided = false,
-         bool kYarn = false, bool kF16Weights = false>
+         bool kYarn = false, bool kF16Weights = false,
+         unsigned kGroupTokens = kRasterTokens>
 __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ y, std::size_t batch, std::size_t m, std::size_t k,
@@ -1960,7 +1961,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   const int wave_tok = wave_id % WN;
   // Group row tiles for the narrow HC up projection. The tile grid's row
   // count is divisible by kRowGroup; every dot product keeps its K order.
-  const RasterTile tile = GroupedRasterTile<BN>();
+  const RasterTile tile = GroupedRasterTile<BN, kGroupTokens>();
   const unsigned row_group = tile.row_tile / kRowGroup;
   const unsigned within =
       (tile.row_tile % kRowGroup) * tile.group_width + tile.group_tile;
@@ -2684,17 +2685,36 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
   if (batch >= 256 && m <= 640) {
     // Narrow shapes (router, recurrent gates): 64-token tiles double the
     // workgroups; 640 rows 0.404 to 0.301 ms at 2,304 tokens.
+    const dim3 grid((batch + 63) / 64, (m + 127) / 128);
+    if (m <= 512 && k >= 8192) {
+      // Decoded HC down projections ([320, 10240]): 512-token groups keep a
+      // group's activations cached across the row tiles (4,096-token groups
+      // span 80 MB).
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 64, 2, 4, 2, 1, false, false, false, true,
+                              false, false, false, false, 512>),
+          grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+      return true;
+    }
     hipLaunchKernelGGL(
         (DenseF16GEMMKernel<128, 64, 2, 4, 2, 1, false, false, false, true>),
-        dim3((batch + 63) / 64, (m + 127) / 128), dim3(kThreads), 0, stream, w,
-        x, out, batch, m, k);
+        grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
     return true;
   }
   if (batch >= 256) {
+    const dim3 grid((batch + 127) / 128, (m + 127) / 128);
+    if (k <= 640) {
+      // Decoded HC up projections ([10240, 320]): 80 row tiles share each
+      // group's activations; 256-token groups keep them cached.
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true,
+                              false, false, false, false, 256>),
+          grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+      return true;
+    }
     hipLaunchKernelGGL(
         (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true>),
-        dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), 0, stream,
-        w, x, out, batch, m, k);
+        grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
     return true;
   }
   hipLaunchKernelGGL(
