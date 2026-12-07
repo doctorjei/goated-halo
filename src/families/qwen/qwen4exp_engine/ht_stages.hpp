@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <span>
+#include <string>
 
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
@@ -10,9 +11,19 @@
 
 namespace gufo::ext::qwen::qwen4exp {
 
+using ::gufo::models::qwen4exp::EncodedDense;
+
 /// Uploads an HT4 tensor kept in place (format_state: its EncodedDense): the
 /// codes as they are, the rotation vectors widened to f32.
 Tensor UploadHtDense(const TensorRef& tensor, UploadContext& upload);
+
+/// A Q8_0 copy of an HT4 output head (`codes`, `state`) in device memory
+/// (`*device`, freed by the caller): the MTP draft tables copy head rows,
+/// which an HT4 matrix stores only as rotated 128-row bands. Rows are
+/// encoded as CopyAsQ8_0 encodes other formats.
+bool HtDraftHeadQ8(const void* codes, const EncodedDense& state,
+                   std::uint32_t rows, std::uint32_t cols, void** device,
+                   std::string* error);
 
 /// The HT4 projections of the stages (format_state: an EncodedDense of type
 /// kHT4). Up to

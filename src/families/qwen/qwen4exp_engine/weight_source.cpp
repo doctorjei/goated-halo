@@ -1,5 +1,7 @@
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 
+#include <hip/hip_runtime.h>
+
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -19,6 +21,8 @@
 
 namespace gufo::ext::qwen::qwen4exp {
 namespace {
+
+using ::gufo::models::qwen4exp::EncodedDense;
 
 /// The default source: a GGUF trunk (all its shards) and the optional MTP
 /// sidecar, bound from their headers and uploaded from their mappings.
@@ -116,6 +120,27 @@ public:
         return UploadI4rExperts(tensor, upload);
     }
   }
+  // An HT4 output head (format_state EncodedDense) keeps a Q8_0 copy for the
+  // MTP draft tables.
+  bool DraftHead(const Tensor& output, Tensor* head,
+                 std::string* error) override {
+    *head = {};
+    const auto* state = static_cast<const EncodedDense*>(output.format_state());
+    const auto* info = reader_->FindTensor("output.weight");
+    if (state == nullptr || state->type != core::GgmlType::kHT4 ||
+        info == nullptr)
+      return true;
+    if (!HtDraftHeadQ8(info->data, *state, output.rows(), output.cols(),
+                       &draft_q8_, error))
+      return false;
+    *head =
+        Tensor(draft_q8_, core::GgmlType::kQ8_0, output.cols(), output.rows());
+    return true;
+  }
+  ~GgufWeightSource() override {
+    if (draft_q8_ != nullptr)
+      (void)hipFree(draft_q8_);
+  }
   [[nodiscard]] std::string ModelName() const override {
     return std::string(
         reader_->GetMetadataString("general.name").value_or(fallback_name_));
@@ -126,6 +151,7 @@ private:
   std::unique_ptr<core::GgufReader> reader_;
   std::unique_ptr<core::GgufReader> mtp_reader_;
   std::deque<I4rExperts> i4r_;
+  void* draft_q8_{nullptr};  ///< DraftHead's Q8_0 copy, device memory
 };
 
 }  // namespace

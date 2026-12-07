@@ -6,10 +6,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/ht_dense.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/runtime/quant/ht4_store.hpp"
 
 namespace gufo::ext::qwen::qwen4exp {
 
@@ -82,6 +85,56 @@ Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
   s.sv_device = static_cast<const float*>(sv);
   return Tensor(data, t.type, static_cast<std::uint32_t>(t.cols),
                 static_cast<std::uint32_t>(t.rows), 1, &s);
+}
+
+bool HtDraftHeadQ8(const void* codes, const EncodedDense& state,
+                   std::uint32_t rows, std::uint32_t cols, void** device,
+                   std::string* error) {
+  constexpr std::size_t kBlockBytes = 34;
+  constexpr std::size_t kChunkRows = 1024;  // whole 128-row bands
+  const std::size_t blocks = cols / 32;
+  const std::size_t bytes = std::size_t{rows} * blocks * kBlockBytes;
+  std::vector<std::uint8_t> host(bytes);
+  std::vector<float> values(kChunkRows * cols);
+  const auto* su = static_cast<const std::uint16_t*>(state.su.data);
+  const auto* sv = static_cast<const std::uint16_t*>(state.sv.data);
+  for (std::size_t r0 = 0; r0 < rows; r0 += kChunkRows) {
+    const std::size_t n = std::min<std::size_t>(kChunkRows, rows - r0);
+    if (!::gufo::quant::DecodeHt4(
+            static_cast<const std::uint8_t*>(codes) + r0 * cols / 2, cols, n,
+            su, sv + r0, values.data(), error))
+      return false;
+    for (std::size_t r = 0; r < n; ++r) {
+      for (std::size_t b = 0; b < blocks; ++b) {
+        const float* x = values.data() + r * cols + b * 32;
+        float amax = 0.0F;
+        for (std::size_t j = 0; j < 32; ++j)
+          amax = std::max(amax, std::fabs(x[j]));
+        const float scale = amax / 127.0F;
+        const float inverse = scale != 0.0F ? 1.0F / scale : 0.0F;
+        std::uint8_t* o = host.data() + ((r0 + r) * blocks + b) * kBlockBytes;
+        const auto half = static_cast<_Float16>(scale);
+        std::memcpy(o, &half, 2);
+        auto* qs = reinterpret_cast<std::int8_t*>(o + 2);
+        for (std::size_t j = 0; j < 32; ++j)
+          qs[j] = static_cast<std::int8_t>(std::lround(x[j] * inverse));
+      }
+    }
+  }
+  constexpr std::size_t kMargin = 256;  // tail reads past the last row
+  if (hipMalloc(device, bytes + kMargin) != hipSuccess) {
+    *device = nullptr;
+    *error = "device allocation failed for the Q8_0 draft head";
+    return false;
+  }
+  if (hipMemcpy(*device, host.data(), bytes, hipMemcpyHostToDevice) !=
+          hipSuccess ||
+      hipMemset(static_cast<std::uint8_t*>(*device) + bytes, 0, kMargin) !=
+          hipSuccess) {
+    *error = "Q8_0 draft head upload failed";
+    return false;
+  }
+  return true;
 }
 
 std::size_t HtProjections::ScratchBytes(const Limits& limits) {
