@@ -167,8 +167,7 @@ NgramRowDecoder Fp8gRowDecoder(std::uint32_t row_dim, float scale) {
                                         static_cast<int>(e) - 10);
     (*values)[c] = ((c & 0x80) != 0 ? -v : v) * scale;
   }
-  return [values, row_dim](const std::uint8_t* src, std::uint32_t,
-                           float* dst) {
+  return [values, row_dim](const std::uint8_t* src, std::uint32_t, float* dst) {
     for (std::uint32_t i = 0; i < row_dim; ++i) {
       dst[i] = (*values)[src[i]];
     }

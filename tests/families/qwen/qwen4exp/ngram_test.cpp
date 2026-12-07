@@ -501,8 +501,8 @@ void TestFp8gRows() {
         "FP8G fixed points");
   const auto file = gufo::platform::OpenReadFile(path);
   std::string error;
-  auto table = q::NgramTable::OpenEncoded(file, offset, rows, dim, dim,
-                                          decode, &error);
+  auto table =
+      q::NgramTable::OpenEncoded(file, offset, rows, dim, dim, decode, &error);
   gufo::platform::CloseFile(file);
   Check(table != nullptr, error.c_str());
   if (table) {
