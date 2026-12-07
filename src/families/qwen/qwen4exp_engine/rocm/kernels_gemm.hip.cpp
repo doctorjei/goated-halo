@@ -56,15 +56,13 @@ __device__ __forceinline__ float HcScaledSilu(float value) {
 }
 
 /// Tile order of the wide prefill GEMMs (grid.x token tiles, grid.y row
-/// tiles): token tiles go in groups of kRasterTokens rows, and each group
-/// sweeps every row tile in launch order before the next group starts. A
-/// group's activations stay in the caches while the weights stream past, as
-/// in a 4,096-row pass; one sweep over 16K rows re-read them from memory
-/// for every row tile. Grids up to one group keep their order. Only the
-/// block-to-tile assignment changes, so every output tile is computed by the
-/// same code from the same operands.
-constexpr unsigned kRasterTokens = 4096;
-
+/// tiles): token tiles go in groups, and each group sweeps every row tile in
+/// launch order before the next group starts, so a group's activations stay
+/// in the caches while the weights stream past. A smaller group keeps them
+/// cached more surely but streams the weights once more per group, so the
+/// group size follows the weight bytes (RasterGroupTokens). Grids up to one
+/// group keep their order. Only the block-to-tile assignment changes, so
+/// every output tile is computed by the same code from the same operands.
 struct RasterTile {
   unsigned token_tile;  // absolute token tile
   unsigned group_tile;  // token tile within its group
@@ -72,14 +70,27 @@ struct RasterTile {
   unsigned group_width;  // token tiles in this group
 };
 
-template<int BN, unsigned kGroupTokens = kRasterTokens>
-__device__ __forceinline__ RasterTile GroupedRasterTile() {
-  constexpr unsigned kGroupTiles = kGroupTokens / BN;
-  const unsigned per_group = kGroupTiles * gridDim.y;
+/// Token rows per raster group for an m x k weight matrix stored in
+/// `block_bytes` per 32 values (34 for Q8_0, 64 for F16/BF16). Measured on
+/// gfx1151 (dense GEMM bench, 4,096 and 14,208 tokens): matrices up to
+/// 8 MiB (router, recurrent gates, indexer, shared-expert and HC
+/// projections) are fastest with 256-token groups, larger ones (attention,
+/// GDN input and output projections) with 1,024; a single 4,096-token group
+/// was up to a third slower on the small matrices.
+__device__ __forceinline__ unsigned RasterGroupTokens(std::size_t m,
+                                                      std::size_t k,
+                                                      unsigned block_bytes) {
+  return m * (k / 32) * block_bytes <= (std::size_t{8} << 20) ? 256U : 1024U;
+}
+
+template<int BN>
+__device__ __forceinline__ RasterTile GroupedRasterTile(unsigned group_tokens) {
+  const unsigned group_tiles = max(1U, group_tokens / BN);
+  const unsigned per_group = group_tiles * gridDim.y;
   const unsigned linear = (blockIdx.y * gridDim.x) + blockIdx.x;
   const unsigned group = linear / per_group;
-  const unsigned first = group * kGroupTiles;
-  const unsigned width = min(kGroupTiles, gridDim.x - first);
+  const unsigned first = group * group_tiles;
+  const unsigned width = min(group_tiles, gridDim.x - first);
   const unsigned rem = linear - (group * per_group);
   return {first + (rem % width), rem % width, rem / width, width};
 }
@@ -135,7 +146,7 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
 
   // kRowsFastest launches keep their (row blocks, token blocks) grid; the
   // others take the grouped raster order.
-  const RasterTile tile = GroupedRasterTile<BN>();
+  const RasterTile tile = GroupedRasterTile<BN>(RasterGroupTokens(m, k, 34));
   const std::size_t r_block =
       static_cast<std::size_t>(kRowsFastest ? blockIdx.x : tile.row_tile) * BM;
   const std::size_t t_block =
@@ -1898,8 +1909,7 @@ struct AttentionProjectionOutput {
 template<int BM, int BN, int BK, int WM, int WN, int kRowGroup = 1,
          bool kHcMix = false, bool kSsmConv = false, bool kAttention = false,
          bool kHalfWeights = false, bool kBf16 = false, bool kStrided = false,
-         bool kYarn = false, bool kF16Weights = false,
-         unsigned kGroupTokens = kRasterTokens>
+         bool kYarn = false, bool kF16Weights = false>
 __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ y, std::size_t batch, std::size_t m, std::size_t k,
@@ -1961,7 +1971,13 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   const int wave_tok = wave_id % WN;
   // Group row tiles for the narrow HC up projection. The tile grid's row
   // count is divisible by kRowGroup; every dot product keeps its K order.
-  const RasterTile tile = GroupedRasterTile<BN, kGroupTokens>();
+  // A row group spanning every row tile (the SSM output walk) already
+  // sweeps a token tile's rows back to back; it keeps the single 4,096-token
+  // group (smaller ones made that walk 8 % slower at 4,096 tokens).
+  const RasterTile tile = GroupedRasterTile<BN>(
+      std::size_t{kRowGroup} * BM >= m
+          ? 4096U
+          : RasterGroupTokens(m, k, kRawWeights ? 64 : 34));
   const unsigned row_group = tile.row_tile / kRowGroup;
   const unsigned within =
       (tile.row_tile % kRowGroup) * tile.group_width + tile.group_tile;
@@ -2685,45 +2701,17 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
   if (batch >= 256 && m <= 640) {
     // Narrow shapes (router, recurrent gates): 64-token tiles double the
     // workgroups; 640 rows 0.404 to 0.301 ms at 2,304 tokens.
-    const dim3 grid((batch + 63) / 64, (m + 127) / 128);
-    if (m <= 512 && k >= 8192) {
-      // Decoded HC down projections ([320, 10240]): 512-token groups keep a
-      // group's activations cached across the row tiles (4,096-token groups
-      // span 80 MB).
-      hipLaunchKernelGGL(
-          (DenseF16GEMMKernel<128, 64, 2, 4, 2, 1, false, false, false, true,
-                              false, false, false, false, 512>),
-          grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
-      return true;
-    }
     hipLaunchKernelGGL(
         (DenseF16GEMMKernel<128, 64, 2, 4, 2, 1, false, false, false, true>),
-        grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+        dim3((batch + 63) / 64, (m + 127) / 128), dim3(kThreads), 0, stream, w,
+        x, out, batch, m, k);
     return true;
   }
   if (batch >= 256) {
-    const dim3 grid((batch + 127) / 128, (m + 127) / 128);
-    const auto grouped = [&]<unsigned kGroupTokens>() {
-      hipLaunchKernelGGL(
-          (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true,
-                              false, false, false, false, kGroupTokens>),
-          grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
-      return true;
-    };
-    // Narrower token groups keep a group's activations cached across the
-    // row tiles: decoded HC up projections ([10240, 320], 80 row tiles)
-    // 256 tokens; the split input projections of the decoded weights
-    // (Flash-Next GDN qkv [10240, 2560] and attention q [12288, 2560]: 1,024;
-    // GDN z [6144, 2560]: 512). Only the launch order changes.
-    if (k <= 640)
-      return grouped.template operator()<256>();
-    if (k == 2560 && (m == 10240 || m == 12288))
-      return grouped.template operator()<1024>();
-    if (k == 2560 && m == 6144)
-      return grouped.template operator()<512>();
     hipLaunchKernelGGL(
         (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true>),
-        grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+        dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), 0, stream,
+        w, x, out, batch, m, k);
     return true;
   }
   hipLaunchKernelGGL(
