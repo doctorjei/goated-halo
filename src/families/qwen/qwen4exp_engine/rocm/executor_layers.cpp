@@ -518,8 +518,10 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // same norm quantized into the tiled Q8 layout for its W8A8 down
   // projection: half the bytes for the combine and the epilogue, and no
   // separate activation pass for the projection.
-  xn_half_ = (wide_mixer_ || (wide_mixer_encoded_ && prefill_phase)) &&
-             MatrixRows(n_tokens) && gamma != nullptr;
+  xn_half_ =
+      (wide_mixer_ || (wide_mixer_encoded_ &&
+                       n_tokens >= ext::qwen::qwen4exp::kHalfInputRows)) &&
+      MatrixRows(n_tokens) && gamma != nullptr;
   xn_q8_ready_ = {};  // s_.xn is rewritten (or left stale) below
   // The next mixer's inject pass reads only the F16 norm written here.
   const float* fused_inject = xn_half_ && n_tokens >= 96 ? inject_w : nullptr;
@@ -536,7 +538,8 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     // Encoded mixers on the wide F16 route (see xn_half_ above) fuse here
     // too, or a deferred residual update would take a pass of its own.
     const bool wide_route =
-        wide_mixer_ || (wide_mixer_encoded_ && prefill_phase);
+        wide_mixer_ || (wide_mixer_encoded_ &&
+                        n_tokens >= ext::qwen::qwen4exp::kHalfInputRows);
     if (wide_route && MatrixRows(n_tokens) &&
         HcCombineMoeF16(
             res, down, s_.weights, s_.shexp_out, s_.router + c.num_experts,
@@ -1135,7 +1138,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   // An encoded output projection (a stage's format) on a wide pass takes the
   // epilogue's F16 rows too (LinearInput::x_half).
   const bool half_staged = project_output &&
-                           l.ssm_out.format_state != nullptr && prefill_phase &&
+                           l.ssm_out.format_state != nullptr &&
+                           n_tokens >= ext::qwen::qwen4exp::kHalfInputRows &&
                            n_tokens <= options_.max_batch;
   const bool half_output =
       (tiled || half_staged) && c.MatchGeometry().has_value() &&

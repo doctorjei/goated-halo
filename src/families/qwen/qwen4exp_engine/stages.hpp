@@ -74,20 +74,14 @@ struct LinearInput {
   /// F16 rows of the input a producer already wrote (the GDN epilogue, the
   /// mixer's combine and epilogue), `half_stride` values apart (0:
   /// w.cols()); x may then be null. Only for a tensor with format_state, in a
-  /// prompt pass (MatrixPass).
+  /// pass of at least kHalfInputRows rows.
   const void* x_half{nullptr};
   std::uint32_t half_stride{0};
 };
 
-/// Whether a pass's encoded projections (format_state) take the matrix
-/// routes: every prompt pass, whatever its width. Decode passes (single
-/// tokens, verify batches and copied lookup runs alike) take the
-/// matrix-vector routes, whose values do not depend on the batch width, so a
-/// verified token matches a single-token decode and a prompt's values do not
-/// depend on how it is split into passes.
-[[nodiscard]] constexpr bool MatrixPass(Phase phase) noexcept {
-  return phase == Phase::kPrompt;
-}
+/// The narrowest pass whose encoded projections may get F16 input rows
+/// (LinearInput::x_half).
+inline constexpr std::uint32_t kHalfInputRows = 33;
 
 /// One projection of a group sharing a LinearInput.
 struct LinearJob {
