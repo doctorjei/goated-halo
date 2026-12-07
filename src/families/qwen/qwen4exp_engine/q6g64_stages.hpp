@@ -20,7 +20,7 @@ Tensor UploadQ6g64Dense(const TensorRef& tensor, UploadContext& upload);
 /// f16 for the F16 GEMM.
 class Q6g64Projections {
 public:
-  static constexpr std::uint32_t kWideRows = 33;
+  static constexpr std::uint32_t kWideRows = kHalfInputRows;
 
   /// Device scratch for decoding the widest Q6G64 matrix of the layers
   /// (`mixer_elems` values) and narrowing `max_batch` input rows; zero

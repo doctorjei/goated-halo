@@ -863,6 +863,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
+  e->wide_mixer_encoded_ =
+      c.hc_count == 4 && c.hidden_size % 32 == 0 && !model.layers().empty() &&
+      model.layers()[0].hc_ffn.down.format_state != nullptr;
   if (model.has_mtp() || e->dflash2()) {
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
     // The draft token and its confidence (float bits), one host transfer.
@@ -1015,19 +1018,31 @@ ext::qwen::qwen4exp::StageContext Executor::StageCtx(
       error_msg};
 }
 
+ext::qwen::qwen4exp::LinearInput Executor::WithHalfRows(
+    ext::qwen::qwen4exp::LinearInput in, std::uint32_t cols) const {
+  // A wide pass whose F16 rows a producer already left in s_.x_half (the
+  // mixer epilogue) hands them on instead of the stage narrowing again.
+  if (in.x_half == nullptr && in.ids == nullptr &&
+      in.rows >= ext::qwen::qwen4exp::kHalfInputRows && half_src_ == in.x &&
+      half_rows_ == in.rows && half_cols_ == cols && !half_bf16_)
+    in.x_half = s_.x_half;
+  return in;
+}
+
 bool Executor::StageLinear(const DeviceTensor& w,
                            const ext::qwen::qwen4exp::LinearInput& in,
                            float* out, std::uint32_t n_tokens,
                            std::string* error_msg) const {
   return stages_->Linear(StageCtx(nullptr, n_tokens, error_msg), ToTensor(w),
-                         in, out);
+                         WithHalfRows(in, w.cols), out);
 }
 
 bool Executor::StageGroup(std::span<const ext::qwen::qwen4exp::LinearJob> jobs,
                           const ext::qwen::qwen4exp::LinearInput& in,
                           std::uint32_t n_tokens,
                           std::string* error_msg) const {
-  return stages_->LinearGroup(StageCtx(nullptr, n_tokens, error_msg), jobs, in);
+  return stages_->LinearGroup(StageCtx(nullptr, n_tokens, error_msg), jobs,
+                              WithHalfRows(in, jobs[0].w.cols()));
 }
 
 bool Executor::PromptLayer(std::uint32_t il, std::uint32_t n_tokens,

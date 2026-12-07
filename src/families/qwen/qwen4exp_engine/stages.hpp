@@ -71,9 +71,10 @@ struct LinearInput {
   std::uint32_t rows{0};
   std::uint32_t slots{1};
   const std::int32_t* ids{nullptr};  ///< [rows * slots]; null for dense weights
-  /// F16 rows a producer wrote instead of x (x is then null), `half_stride`
-  /// values apart (0: w.cols()). Only for a tensor with format_state, in a
-  /// pass of at least kHalfInputRows rows (the GDN output projection).
+  /// F16 rows of the input a producer already wrote (the GDN epilogue, the
+  /// mixer's combine and epilogue), `half_stride` values apart (0:
+  /// w.cols()); x may then be null. Only for a tensor with format_state, in a
+  /// pass of at least kHalfInputRows rows.
   const void* x_half{nullptr};
   std::uint32_t half_stride{0};
 };

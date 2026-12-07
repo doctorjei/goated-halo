@@ -64,10 +64,13 @@ bool Q6g64Projections::Run(const StageContext& ctx, const LinearJob& job,
     return fail("Q6G64 projections are dense");
   const std::uint32_t piece =
       static_cast<std::uint32_t>(x16_elems_ / std::max<std::uint32_t>(cols, 1));
-  const bool wide = in.rows >= kWideRows && piece > 0 && w16_ != nullptr &&
+  const bool wide = in.rows >= kWideRows &&
+                    (piece > 0 || in.x_half != nullptr) && w16_ != nullptr &&
                     std::size_t{w.rows()} * cols <= w16_elems_;
   const auto* codes = static_cast<const std::uint8_t*>(w.data());
   if (!wide) {
+    if (in.x == nullptr)
+      return fail("Q6G64 projection without F32 rows on the kernel");
     for (std::uint32_t r = 0; r < in.rows; r += rocm::kQ6g64MaxTokens) {
       const rocm::Q6g64Args a{
           codes,
@@ -86,6 +89,15 @@ bool Q6g64Projections::Run(const StageContext& ctx, const LinearJob& job,
   if (!rocm::Q6g64DecodeF16(codes, static_cast<int>(w.rows()),
                             static_cast<int>(cols), w16_, ctx.stream))
     return fail("Q6G64 decode for a wide pass failed");
+  // A producer's F16 rows (the combine's norm) are read as they are.
+  if (in.x_half != nullptr) {
+    if (in.half_stride != 0 && in.half_stride != cols)
+      return fail("Q6G64 F16 rows must be unpadded");
+    if (!rocm::UnquantizedF16Gemm(w16_, static_cast<const __half*>(in.x_half),
+                                  job.out, in.rows, w.rows(), cols, ctx.stream))
+      return fail("Q6G64 wide GEMM refused");
+    return true;
+  }
   auto* x16 = static_cast<__half*>(x16_);
   for (std::uint32_t r0 = 0; r0 < in.rows; r0 += piece) {
     const std::uint32_t rows = std::min(piece, in.rows - r0);

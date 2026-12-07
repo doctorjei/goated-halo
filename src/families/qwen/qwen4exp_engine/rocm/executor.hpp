@@ -1048,6 +1048,9 @@ private:
   [[nodiscard]] ext::qwen::qwen4exp::StageContext StageCtx(
       const DeviceLayer* l, std::uint32_t n_tokens,
       std::string* error_msg) const noexcept;
+  /// `in` with the F16 rows the executor already holds of it, if any.
+  [[nodiscard]] ext::qwen::qwen4exp::LinearInput WithHalfRows(
+      ext::qwen::qwen4exp::LinearInput in, std::uint32_t cols) const;
   /// Linear / LinearGroup stage calls for tensors with a format_state.
   bool StageLinear(const DeviceTensor& w,
                    const ext::qwen::qwen4exp::LinearInput& in, float* out,
@@ -1369,6 +1372,9 @@ private:
   MtpCandidateLogits* mtp_candidates_host_{nullptr};
   /// The model geometry allows the wide mixer route (see Combine).
   bool wide_mixer_{false};
+  /// Encoded mixers (a stage's format) take the wide F16 norm route in passes
+  /// of kHalfInputRows rows and more: the stage reads the F16 norm.
+  bool wide_mixer_encoded_{false};
   /// Set by Moe when its epilogue is left for the combine that follows.
   mutable bool moe_pending_{false};
   /// Set around a decode pass's Moe whose combine joins the next fused

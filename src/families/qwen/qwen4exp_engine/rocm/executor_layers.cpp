@@ -518,7 +518,10 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // same norm quantized into the tiled Q8 layout for its W8A8 down
   // projection: half the bytes for the combine and the epilogue, and no
   // separate activation pass for the projection.
-  xn_half_ = wide_mixer_ && MatrixRows(n_tokens) && gamma != nullptr;
+  xn_half_ =
+      (wide_mixer_ || (wide_mixer_encoded_ &&
+                       n_tokens >= ext::qwen::qwen4exp::kHalfInputRows)) &&
+      MatrixRows(n_tokens) && gamma != nullptr;
   xn_q8_ready_ = {};  // s_.xn is rewritten (or left stale) below
   // The next mixer's inject pass reads only the F16 norm written here.
   const float* fused_inject = xn_half_ && n_tokens >= 96 ? inject_w : nullptr;
@@ -562,11 +565,12 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     // 4,096 tokens) instead of this combine writing the residual and the
     // next reading it back (168 MB each).
     const bool defer_now = defer && c.hc_count == 4;
-    res_deferred_ =
-        HcCombineF16(res, s_.block_out, s_.inject, inject_parts_, gamma,
-                     s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
-                     c.rms_eps, stream_, defer_now ? s_.hc_defer_w : nullptr,
-                     s_.inject, defer_now ? fused_inject : nullptr);
+    // Encoded mixers read the F16 norm only: no tiled Q8 copy.
+    res_deferred_ = HcCombineF16(
+        res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn_half,
+        wide_mixer_encoded_ ? nullptr : s_.xn_q8t, n_tokens, c.hidden_size,
+        c.hc_count, c.rms_eps, stream_, defer_now ? s_.hc_defer_w : nullptr,
+        s_.inject, defer_now ? fused_inject : nullptr);
     if (res_deferred_)
       inject_fused_ = fused_inject;
     return;
@@ -689,7 +693,17 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       return false;
     }
   } else {
-    if (xn_half_) {
+    if (xn_half_ && m.down.format_state != nullptr) [[unlikely]] {
+      ext::qwen::qwen4exp::LinearInput in{nullptr, n_tokens, 1, nullptr};
+      in.x_half = s_.xn_half;
+      if (!StageLinear(m.down, in, s_.lo, n_tokens, error_msg))
+        return false;
+    } else if (xn_half_) {
+      // The combine wrote no tiled Q8 norm for encoded mixers.
+      if (wide_mixer_encoded_) {
+        AssignError(error_msg, "mixer formats differ on the wide route");
+        return false;
+      }
       if (!W8A8Gemm(m.down.data, s_.xn_q8t, s_.lo, n_tokens, m.down.rows,
                     m.down.cols, stream_)) {
         AssignError(error_msg, "W8A8 mixer down projection failed");
@@ -756,15 +770,15 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       HcMixEpilogueVec4F16(s_.xn_half, s_.hc_gate,
                            fused_inject ? m.inject.f32() : nullptr, mixed,
                            extras ? static_cast<__half*>(s_.x_half) : nullptr,
-                           extras ? s_.x_q8t : nullptr, inject, n_tokens,
-                           c.hidden_size, stream_);
+                           extras && !wide_mixer_encoded_ ? s_.x_q8t : nullptr,
+                           inject, n_tokens, c.hidden_size, stream_);
     }
     if (extras) {
       half_src_ = mixed;
       half_rows_ = n_tokens;
       half_cols_ = c.hidden_size;
       half_bf16_ = false;
-      if (!half_only || !fused_projection) {
+      if ((!half_only || !fused_projection) && !wide_mixer_encoded_) {
         q8t_src_ = mixed;
         q8t_rows_ = n_tokens;
         q8t_cols_ = c.hidden_size;
