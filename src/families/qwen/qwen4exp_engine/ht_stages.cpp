@@ -12,6 +12,9 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 
 namespace gufo::ext::qwen::qwen4exp {
+
+using ::gufo::models::qwen4exp::HtRotation;
+
 namespace {
 
 namespace rocm = ::gufo::models::qwen4exp::rocm;
