@@ -98,9 +98,10 @@ Mat MakeMat(int rows, int cols, std::mt19937& rng, bool corrupt = false) {
     std::printf("CPU decode failed: %s\n", err.c_str());
     std::exit(2);
   }
-  if (corrupt) {
-    for (std::size_t i = 0; i < m.bytes.size(); i += 7)
-      m.bytes[i] ^= 0x5A;
+  if (corrupt) {  // codes only: corrupted records could read as NaN
+    for (int r = 0; r < rows; ++r)
+      for (int i = 0; i < 3 * cols / 4; i += 7)
+        m.bytes[r * row_bytes + i] ^= 0x5A;
   }
   m.d = Up(m.bytes);
   return m;
@@ -142,6 +143,8 @@ double Error(const Mat& m, const std::vector<float>& x,
             static_cast<double>(m.w[static_cast<std::size_t>(r) * m.cols + c]) *
             x[static_cast<std::size_t>(t) * m.cols + c];
       peak = std::max(peak, std::fabs(ref));
+      if (!std::isfinite(y[static_cast<std::size_t>(t) * m.rows + r]))
+        return INFINITY;  // std::max would skip a NaN difference
       err = std::max(
           err, std::fabs(ref - y[static_cast<std::size_t>(t) * m.rows + r]));
     }
