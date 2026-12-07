@@ -1373,7 +1373,7 @@ private:
   /// The model geometry allows the wide mixer route (see Combine).
   bool wide_mixer_{false};
   /// Encoded mixers (a stage's format) take the wide F16 norm route in passes
-  /// (MatrixRows), as Q8_0 mixers do: the stage reads the F16 norm.
+  /// in prompt passes (MatrixPass): the stage reads the F16 norm.
   bool wide_mixer_encoded_{false};
   /// Set by Moe when its epilogue is left for the combine that follows.
   mutable bool moe_pending_{false};

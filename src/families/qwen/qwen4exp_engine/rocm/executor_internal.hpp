@@ -100,8 +100,6 @@ inline WeightType SmallType(GgmlType type) {
 // The tier's tiled kernels compute whole column tiles; below this width the
 // matrix-vector kernels read each weight once per row and win outright.
 inline constexpr std::uint32_t kVecBatch = 8;
-static_assert(kVecBatch == ext::qwen::qwen4exp::kNarrowRows,
-              "stages route encoded projections like MatrixRows");
 /// Rows of one draft head projection: a batch drafts at most eight sessions.
 inline constexpr std::uint32_t kDraftHeadRows = 8;
 // Keep prompt arithmetic independent of chunk width. A scoped, per-thread

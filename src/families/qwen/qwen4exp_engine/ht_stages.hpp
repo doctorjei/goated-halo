@@ -26,8 +26,8 @@ bool HtDraftHeadQ8(const void* codes, const EncodedDense& state,
                    std::string* error);
 
 /// The HT4 projections of the stages (format_state: an EncodedDense of type
-/// kHT4). Matrix passes (MatrixPass) decode each matrix to f16, rotations
-/// folded in, for the F16 GEMM; other passes, and the output head always,
+/// kHT4). Prompt passes (MatrixPass) decode each matrix to f16, rotations
+/// folded in, for the F16 GEMM; decode passes, and the output head always,
 /// run on the matrix-vector kernels, 8 rows a launch.
 class HtProjections {
 public:

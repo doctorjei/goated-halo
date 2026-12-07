@@ -15,8 +15,8 @@ namespace gufo::ext::qwen::qwen4exp {
 Tensor UploadQ6g64Dense(const TensorRef& tensor, UploadContext& upload);
 
 /// The Q6G64 projections of the stages (the hyper-connection mixers' down
-/// and up projections). Matrix passes (MatrixPass) decode the matrix to f16
-/// for the F16 GEMM; other passes run on the matrix-vector kernel, 8 rows a
+/// and up projections). Prompt passes (MatrixPass) decode the matrix to f16
+/// for the F16 GEMM; decode passes run on the matrix-vector kernel, 8 rows a
 /// launch.
 class Q6g64Projections {
 public:
