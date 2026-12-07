@@ -114,8 +114,8 @@ struct Binder {
       const auto* sv16 = static_cast<const std::uint16_t*>(sv->data);
       decoded = f16 ? quant::DecodeHt4ToF16(info.data, cols, rows, su16, sv16,
                                             out.data(), &why)
-                    : quant::DecodeHt4(info.data, cols, rows, su16, sv16,
-                                       out32, &why);
+                    : quant::DecodeHt4(info.data, cols, rows, su16, sv16, out32,
+                                       &why);
     } else {
       decoded =
           f16 ? quant::DecodeQ6g64ToF16(info.data, cols, rows, out.data(), &why)
