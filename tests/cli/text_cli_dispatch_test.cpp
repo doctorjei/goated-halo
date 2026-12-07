@@ -34,6 +34,7 @@ gufo::ext::ParsedOptions dispatched_options;
 std::size_t dispatched_draft_tokens = 0;
 std::size_t dispatched_min_draft_tokens = 0;
 std::string dispatched_draft_policy;
+std::string dispatched_mtp_model;
 bool invalid_defaults = false;
 // What the runner-only providers' factories last received and answered.
 int runner_created = 0;
@@ -76,6 +77,7 @@ int Dispatch(std::string_view command, const gufo::core::GgufReader& reader,
   dispatched_draft_tokens = driver_options.draft_tokens;
   dispatched_min_draft_tokens = driver_options.min_draft_tokens;
   dispatched_draft_policy = driver_options.draft_policy;
+  dispatched_mtp_model = driver_options.mtp_model_path;
   const std::string_view architecture =
       reader.GetMetadataString("general.architecture").value_or("");
   if (architecture != "test-text" && architecture != "other-text" &&
@@ -681,6 +683,58 @@ bool CheckSpeculativeConfig() {
 
 }  // namespace
 
+// A driver given `--speculative mtp` without `--mtp-model` drafts from the
+// checkpoint itself when its GGUF carries its own MTP block, as `gufo serve`
+// does; an explicit `--mtp-model` still wins, and a GGUF that declares the
+// block without its tensors still needs one.
+bool CheckBuiltInMtpHead(std::string_view command) {
+  const auto path =
+      std::filesystem::temp_directory_path() /
+      ("gufo-text-dispatch-" + std::to_string(gufo::platform::ProcessId()) +
+       "-mtp-head.gguf");
+  const auto write = [&](bool head) {
+    gufo::test_fixture::GgufBuilder builder;
+    builder.AddMetadataString("general.architecture", "test-text");
+    builder.AddMetadataUint32("test-text.block_count", 2);
+    builder.AddMetadataUint32("test-text.nextn_predict_layers", 1);
+    if (head) {
+      builder.AddTensor("blk.1.nextn.eh_proj.weight", {32, 16},
+                        gufo::core::GgmlType::kF32, 0);
+    }
+    const auto bytes = builder.Build(4096);
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    return static_cast<bool>(file);
+  };
+  const auto model = path.string();
+  dispatched_mtp_model.clear();
+  bool ok = write(true) &&
+            Run(command, model, {"--speculative", "mtp"}) == 42 &&
+            dispatched_mtp_model == model;
+  if (!ok)
+    Fail(command, "a GGUF with its MTP block must draft from itself");
+  dispatched_mtp_model.clear();
+  const bool explicit_ok =
+      ok &&
+      Run(command, model, {"--speculative", "mtp", "--mtp-model", "draft"}) ==
+          42 &&
+      dispatched_mtp_model == "draft";
+  if (ok && !explicit_ok)
+    Fail(command, "an explicit --mtp-model must win over the built-in block");
+  dispatched_mtp_model.clear();
+  const bool off_ok = explicit_ok && Run(command, model, {}) == 42 &&
+                      dispatched_mtp_model.empty();
+  if (explicit_ok && !off_ok)
+    Fail(command, "no speculation must leave --mtp-model empty");
+  const bool missing_ok = off_ok && write(false) &&
+                          Run(command, model, {"--speculative", "mtp"}) == 2 &&
+                          dispatched.empty();
+  if (off_ok && !missing_ok)
+    Fail(command, "a GGUF without the MTP tensors still needs --mtp-model");
+  std::filesystem::remove(path);
+  return missing_ok;
+}
+
 // Only a provider that accepts unsized tensors receives such a file, through
 // the usual reader, probe and sampling defaults; for the others the command
 // fails as before, without dispatching.
@@ -1070,6 +1124,7 @@ int main(int argc, char** argv) {
       CheckProviderOptions(command, model, other_path.string()) &&
       CheckSpeculativeDefaults(command, model, other_path.string()) &&
       CheckHelp(command) && CheckSpeculativeConfig() &&
+      CheckBuiltInMtpHead(command) &&
       CheckRunnerSpeculative(command, runner_path.string()) &&
       CheckMissingDraftModel(command, model,
                              {{runner_path.string(), false},

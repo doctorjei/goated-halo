@@ -4,6 +4,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+
 namespace gufo::server {
 namespace {
 
@@ -92,6 +94,27 @@ ext::TextSpeculativeConfig SpeculativeConfigFor(
                                 "' is not supported");
   }
   return config;
+}
+
+std::string DefaultMtpModelPath(std::string_view backend,
+                                const core::GgufReader& reader,
+                                const std::string& model_path,
+                                const std::string& mtp_model_path) {
+  if (backend != "mtp" || !mtp_model_path.empty())
+    return mtp_model_path;
+  const auto architecture = reader.GetMetadataString("general.architecture");
+  if (!architecture || architecture->empty())
+    return mtp_model_path;
+  const std::string prefix = std::string(*architecture) + ".";
+  const auto blocks = reader.GetMetadataUint32(prefix + "block_count");
+  const auto nextn =
+      reader.GetMetadataUint32(prefix + "nextn_predict_layers").value_or(0);
+  if (!blocks || nextn == 0 || nextn >= *blocks)
+    return mtp_model_path;
+  // The MTP blocks are the last `nextn` blocks of the checkpoint.
+  const std::string first_head =
+      "blk." + std::to_string(*blocks - nextn) + ".nextn.eh_proj.weight";
+  return reader.FindTensor(first_head) != nullptr ? model_path : mtp_model_path;
 }
 
 void RequireDraftModel(std::string_view backend,
