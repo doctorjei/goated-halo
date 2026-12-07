@@ -69,15 +69,21 @@ struct Binder {
                          std::initializer_list<GgmlType> types) {
     TensorRef t;
     const std::string store(core::ToString(info.type));
+    // F16 where the role takes it, else F32 (the HC inject weights).
     bool f16 = false;
-    for (auto type : types)
+    bool f32 = false;
+    for (auto type : types) {
       f16 = f16 || type == GgmlType::kF16;
-    if (!f16 || experts != 1 || host == nullptr) {
+      f32 = f32 || type == GgmlType::kF32;
+    }
+    if ((!f16 && !f32) || experts != 1 || host == nullptr) {
       Fail("tensor " + name + " is " + store +
            ", which this role does not take");
       return t;
     }
-    std::vector<std::uint16_t> out(cols * rows);
+    // Two 16-bit words per F32 value; the allocation is aligned for float.
+    std::vector<std::uint16_t> out(cols * rows * (f16 ? 1 : 2));
+    auto* out32 = reinterpret_cast<float*>(out.data());
     std::string why;
     bool decoded = false;
     if (info.type == GgmlType::kHT4) {
@@ -104,12 +110,16 @@ struct Binder {
              std::to_string(rows) + "]");
         return t;
       }
-      decoded = quant::DecodeHt4ToF16(
-          info.data, cols, rows, static_cast<const std::uint16_t*>(su->data),
-          static_cast<const std::uint16_t*>(sv->data), out.data(), &why);
+      const auto* su16 = static_cast<const std::uint16_t*>(su->data);
+      const auto* sv16 = static_cast<const std::uint16_t*>(sv->data);
+      decoded = f16 ? quant::DecodeHt4ToF16(info.data, cols, rows, su16, sv16,
+                                            out.data(), &why)
+                    : quant::DecodeHt4(info.data, cols, rows, su16, sv16,
+                                       out32, &why);
     } else {
       decoded =
-          quant::DecodeQ6g64ToF16(info.data, cols, rows, out.data(), &why);
+          f16 ? quant::DecodeQ6g64ToF16(info.data, cols, rows, out.data(), &why)
+              : quant::DecodeQ6g64(info.data, cols, rows, out32, &why);
     }
     if (!decoded) {
       Fail("tensor " + name + " (" + store + "): " + why);
@@ -117,7 +127,7 @@ struct Binder {
     }
     host->push_back(std::move(out));
     t.data = host->back().data();
-    t.type = GgmlType::kF16;
+    t.type = f16 ? GgmlType::kF16 : GgmlType::kF32;
     t.cols = cols;
     t.rows = rows;
     t.experts = 1;
