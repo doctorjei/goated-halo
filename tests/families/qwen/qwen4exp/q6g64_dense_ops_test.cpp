@@ -223,7 +223,8 @@ int main() {
     double err = 0.0;
     for (std::size_t i = 0; i < h.size(); ++i) {
       peak = std::max(peak, std::fabs(static_cast<double>(m.w[i])));
-      err = std::max(err, std::fabs(m.w[i] - FromHalf(h[i])));
+      err = std::max(err,
+                     std::fabs(static_cast<double>(m.w[i]) - FromHalf(h[i])));
     }
     std::snprintf(what, sizeof(what), "f16 decode rows=%d cols=%d", m.rows,
                   m.cols);
