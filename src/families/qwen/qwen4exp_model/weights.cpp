@@ -4,6 +4,9 @@
 #include <string>
 #include <utility>
 
+#include "src/runtime/quant/ht4_store.hpp"
+#include "src/runtime/quant/q6g64_store.hpp"
+
 namespace gufo::models::qwen4exp {
 namespace {
 
@@ -46,12 +49,78 @@ struct Binder {
   const core::GgufReader& reader;
   std::string* error;
   bool ok{true};
+  /// Where HT4 and Q6G64 tensors are decoded to f16 (null: refused).
+  std::deque<std::vector<std::uint16_t>>* host{nullptr};
 
   void Fail(const std::string& message) {
     if (ok && error != nullptr) {
       *error = message;
     }
     ok = false;
+  }
+
+  /// An HT4 or Q6G64 tensor decoded to f16 rows on the host, for roles that
+  /// take f16 rows.
+  TensorRef DecodeAtLoad(const core::GgufTensorInfo& info,
+                         const std::string& name, std::uint64_t cols,
+                         std::uint64_t rows, std::uint64_t experts,
+                         std::initializer_list<GgmlType> types) {
+    TensorRef t;
+    const std::string store(core::ToString(info.type));
+    bool f16 = false;
+    for (auto type : types)
+      f16 = f16 || type == GgmlType::kF16;
+    if (!f16 || experts != 1 || host == nullptr) {
+      Fail("tensor " + name + " is " + store +
+           ", which this role does not take");
+      return t;
+    }
+    std::vector<std::uint16_t> out(cols * rows);
+    std::string why;
+    bool decoded = false;
+    if (info.type == GgmlType::kHT4) {
+      if (reader.GetMetadataString(kDenseRotationMarkerKey) !=
+          kRotationMarkerValue) {
+        Fail("HT4 tensors need " + std::string(kDenseRotationMarkerKey) +
+             " = " + std::string(kRotationMarkerValue));
+        return t;
+      }
+      constexpr std::string_view kSuffix = ".weight";
+      const std::string base =
+          name.ends_with(kSuffix) ? name.substr(0, name.size() - kSuffix.size())
+                                  : name;
+      const auto* su = reader.FindTensor(base + "_rot.su");
+      const auto* sv = reader.FindTensor(base + "_rot.sv");
+      const auto vector_ok = [](const core::GgufTensorInfo* v,
+                                std::uint64_t n) {
+        return v != nullptr && v->type == GgmlType::kF16 &&
+               v->dimensions.size() == 1 && v->dimensions[0] == n;
+      };
+      if (!vector_ok(su, cols) || !vector_ok(sv, rows)) {
+        Fail("HT4 tensor " + name + " needs f16 " + base + "_rot.su [" +
+             std::to_string(cols) + "] and " + base + "_rot.sv [" +
+             std::to_string(rows) + "]");
+        return t;
+      }
+      decoded = quant::DecodeHt4ToF16(
+          info.data, cols, rows, static_cast<const std::uint16_t*>(su->data),
+          static_cast<const std::uint16_t*>(sv->data), out.data(), &why);
+    } else {
+      decoded = quant::DecodeQ6g64ToF16(info.data, cols, rows, out.data(), &why);
+    }
+    if (!decoded) {
+      Fail("tensor " + name + " (" + store + "): " + why);
+      return t;
+    }
+    host->push_back(std::move(out));
+    t.data = host->back().data();
+    t.type = GgmlType::kF16;
+    t.cols = cols;
+    t.rows = rows;
+    t.experts = 1;
+    t.name = info.name;
+    t.shard = kHostShard;
+    return t;
   }
 
   /// Binds the sign vectors of layer `il` when its experts are I4R128.
@@ -105,6 +174,8 @@ struct Binder {
     for (auto type : types) {
       type_ok = type_ok || info->type == type;
     }
+    if (info->type == GgmlType::kHT4 || info->type == GgmlType::kQ6G64)
+      return DecodeAtLoad(*info, name, cols, rows, experts, types);
     const Format format = FormatOf(info->type);
     if (!type_ok || format.block == 0 || cols % format.block != 0) {
       Fail("tensor " + name + " has unsupported format " +
@@ -331,6 +402,9 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   }
   Binder b{reader, error_msg};
   ModelWeights w;
+  w.host_payloads =
+      std::make_shared<std::deque<std::vector<std::uint16_t>>>();
+  b.host = w.host_payloads.get();
   w.config = *config;
   const Config& c = w.config;
   const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
