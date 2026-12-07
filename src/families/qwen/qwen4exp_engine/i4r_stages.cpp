@@ -2,15 +2,18 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/ht_stages.hpp"
+#include "src/families/qwen/qwen4exp_engine/q6g64_stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp"
 
 namespace gufo::ext::qwen::qwen4exp {
 namespace {
 
 namespace rocm = ::gufo::models::qwen4exp::rocm;
+using ::gufo::models::qwen4exp::EncodedDense;
 
 const I4rExperts* State(const Tensor& t) {
   return static_cast<const I4rExperts*>(t.format_state());
@@ -22,11 +25,25 @@ public:
     return kDefaultRecurrentState;
   }
 
-  // The I4R128 region, then the HT4 projections' (16-byte aligned).
+  // The I4R128 region, then the HT4 and Q6G64 projections' (each 256-byte
+  // aligned).
   std::size_t ScratchBytes(const Limits& limits) const override {
-    const std::size_t i4r = (I4rScratchBytes(limits) + 15) / 16 * 16;
-    ht_offset_ = i4r;
-    return i4r + ht_.ScratchBytes(limits);
+    const auto align = [](std::size_t n) { return (n + 255) / 256 * 256; };
+    ht_offset_ = align(I4rScratchBytes(limits));
+    q6_offset_ = ht_offset_ + align(ht_.ScratchBytes(limits));
+    std::size_t elems = 0;
+    std::size_t cols = 0;
+    for (const Layer& l : limits.layers) {
+      for (const TensorId id : {TensorId::kHcAttnDown, TensorId::kHcAttnUp,
+                                TensorId::kHcFfnDown, TensorId::kHcFfnUp}) {
+        const Tensor t = l.tensor(id);
+        if (t.empty() || Format(t) != core::GgmlType::kQ6G64)
+          continue;
+        elems = std::max<std::size_t>(elems, std::size_t{t.rows()} * t.cols());
+        cols = std::max<std::size_t>(cols, t.cols());
+      }
+    }
+    return q6_offset_ + q6_.ScratchBytes(elems, cols, limits.max_batch);
   }
 
   std::size_t I4rScratchBytes(const Limits& limits) const {
@@ -60,8 +77,11 @@ public:
 
   bool Attach(const Attachment& attachment, std::string* error) override {
     counters_ = static_cast<unsigned*>(attachment.scratch);
-    if (counters_ != nullptr)
-      ht_.Attach(static_cast<std::uint8_t*>(attachment.scratch) + ht_offset_);
+    if (counters_ != nullptr) {
+      auto* base = static_cast<std::uint8_t*>(attachment.scratch);
+      ht_.Attach(base + ht_offset_);
+      q6_.Attach(base + q6_offset_);
+    }
     if (counters_ == nullptr ||
         (hipMemsetAsync(counters_, 0, attachment.scratch_bytes,
                         attachment.stream) == hipSuccess &&
@@ -71,23 +91,25 @@ public:
     return false;
   }
 
-  // Dense projections with a format_state are HT4 (ht_stages.hpp).
+  // Dense projections with a format_state: HT4 (ht_stages.hpp) or Q6G64
+  // (q6g64_stages.hpp).
   bool Linear(const StageContext& ctx, const Tensor& w, const LinearInput& in,
               float* out) override {
     const LinearJob job{w, out};
-    return ht_.Run(ctx, {&job, 1}, in);
+    return Format(w) == core::GgmlType::kQ6G64 ? q6_.Run(ctx, job, in)
+                                               : ht_.Run(ctx, {&job, 1}, in);
   }
 
   bool LinearGroup(const StageContext& ctx, std::span<const LinearJob> jobs,
                    const LinearInput& in) override {
     bool all = true;
     for (const LinearJob& job : jobs)
-      all = all && job.w.format_state() != nullptr;
+      all = all && Format(job.w) == core::GgmlType::kHT4;
     if (all)
       return ht_.Run(ctx, jobs, in);
     for (const LinearJob& job : jobs) {
       if (!(job.w.format_state() != nullptr
-                ? ht_.Run(ctx, {&job, 1}, in)
+                ? Linear(ctx, job.w, in, job.out)
                 : ctx.defaults.Linear(ctx, job.w, in, job.out)))
         return false;
     }
@@ -174,9 +196,17 @@ private:
     return reinterpret_cast<T*>(counters_ + offsets_[i]);
   }
 
+  // The storage type of a dense projection's format_state (kI32: none).
+  static core::GgmlType Format(const Tensor& t) {
+    const auto* d = static_cast<const EncodedDense*>(t.format_state());
+    return d != nullptr ? d->type : core::GgmlType::kI32;
+  }
+
   // mutable: Stages::ScratchBytes is const, and it fixes the layout.
   mutable HtProjections ht_;
+  mutable Q6g64Projections q6_;
   mutable std::size_t ht_offset_{0};
+  mutable std::size_t q6_offset_{0};
   mutable std::size_t up_counters_{0};
   mutable std::vector<std::size_t> offsets_;
   unsigned* counters_{nullptr};

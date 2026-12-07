@@ -42,6 +42,8 @@ struct Format {
       return {128, 66};
     case GgmlType::kHT4:
       return {128, 64};
+    case GgmlType::kQ6G64:  // rows padded to 16 bytes: see RowBytes
+      return {64, 52};
     case GgmlType::kFP8G:
       return {1, 1};
     default:
@@ -213,10 +215,10 @@ struct Binder {
     for (auto type : types) {
       type_ok = type_ok || info->type == type;
     }
-    // HT4 stays in place where the role runs it (a stage-run projection);
-    // elsewhere it, and Q6G64, are decoded here.
-    if ((info->type == GgmlType::kHT4 && !type_ok) ||
-        info->type == GgmlType::kQ6G64)
+    // HT4 and Q6G64 stay in place where the role runs them (a stage-run
+    // projection); elsewhere they are decoded here.
+    if ((info->type == GgmlType::kHT4 || info->type == GgmlType::kQ6G64) &&
+        !type_ok)
       return DecodeAtLoad(*info, name, cols, rows, experts, types);
     const Format format = FormatOf(info->type);
     if (!type_ok || format.block == 0 || cols % format.block != 0) {
@@ -251,6 +253,9 @@ struct Binder {
     }
     if (t.type == GgmlType::kHT4)
       t.format_state = BindHt4State(name, cols, rows);
+    if (t.type == GgmlType::kQ6G64 && encoded != nullptr)
+      t.format_state =
+          &encoded->emplace_back(EncodedDense{.type = GgmlType::kQ6G64});
     return t;
   }
 
@@ -276,6 +281,10 @@ struct Binder {
     // upload, as is a BF16 down projection (UD-Q8_K_XL's MTP block).
     const auto mixer_types = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
                               GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
+    // The down and up projections the stages run also take Q6G64 in place.
+    const auto mixer_staged = {
+        GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K, GgmlType::kBF16,
+        GgmlType::kF16,  GgmlType::kF32,  GgmlType::kQ6G64};
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
     // Newer converters write [down | inject] as one weight, since both read
     // the same normalized streams.
@@ -288,14 +297,14 @@ struct Binder {
       m.inject = Slice(fused, c.hc_low_rank, c.hc_count);
     } else {
       m.down =
-          Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, mixer_types);
+          Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, mixer_staged);
       if (with_inject) {
         m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
                        {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kQ5_K,
                         GgmlType::kBF16});
       }
     }
-    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, mixer_types);
+    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, mixer_staged);
     return m;
   }
 
@@ -437,6 +446,8 @@ bool BindExpertRotation(const core::GgufReader& reader, std::uint32_t il,
 }
 
 std::size_t TensorRef::RowBytes() const noexcept {
+  if (type == GgmlType::kQ6G64)
+    return core::RowSizedEncodedBytes(type, cols, cols);
   const Format f = FormatOf(type);
   if (f.block == 0 || cols % f.block != 0) {
     return 0;

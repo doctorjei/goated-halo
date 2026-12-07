@@ -59,6 +59,14 @@ auto& Field(L& l, TensorId id) noexcept {
       return l.nextn_fc_embedding;
     case TensorId::kNextnFcHidden:
       break;
+    case TensorId::kHcAttnDown:
+      return l.hc_attn.down;
+    case TensorId::kHcAttnUp:
+      return l.hc_attn.up;
+    case TensorId::kHcFfnDown:
+      return l.hc_ffn.down;
+    case TensorId::kHcFfnUp:
+      return l.hc_ffn.up;
   }
   return l.nextn_fc_hidden;
 }

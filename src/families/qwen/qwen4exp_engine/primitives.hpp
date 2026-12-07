@@ -88,6 +88,11 @@ enum class TensorId : std::uint8_t {
   kShexpDown,
   kNextnFcEmbedding,
   kNextnFcHidden,
+  /// The hyper-connection mixers' down and up projections.
+  kHcAttnDown,
+  kHcAttnUp,
+  kHcFfnDown,
+  kHcFfnUp,
 };
 
 struct LayerAccess;  // the executor's side of Layer and LayerEdit

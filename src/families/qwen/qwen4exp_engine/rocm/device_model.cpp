@@ -738,6 +738,8 @@ struct Uploader {
     // (llama.cpp's Q8_0 conversion keeps the mixers at BF16) are re-encoded to
     // it; otherwise they would run as separate kernels.
     const auto dense = [&](const TensorRef& t) {
+      if (t.format_state != nullptr)  // a stage format (Q6G64)
+        return Projection(t);
       return t.type == core::GgmlType::kQ5_K ||
                      t.type == core::GgmlType::kQ6_K ||
                      t.type == core::GgmlType::kBF16

@@ -9,6 +9,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/ht_stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/i4r_stages.hpp"
+#include "src/families/qwen/qwen4exp_engine/q6g64_stages.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
@@ -106,9 +107,14 @@ public:
   Tensor Upload(const TensorRef& tensor, const UploadHint& hint,
                 UploadContext& upload) override {
     (void)hint;
-    return tensor.type == core::GgmlType::kHT4
-               ? UploadHtDense(tensor, upload)
-               : UploadI4rExperts(tensor, upload);
+    switch (tensor.type) {
+      case core::GgmlType::kHT4:
+        return UploadHtDense(tensor, upload);
+      case core::GgmlType::kQ6G64:
+        return UploadQ6g64Dense(tensor, upload);
+      default:
+        return UploadI4rExperts(tensor, upload);
+    }
   }
   [[nodiscard]] std::string ModelName() const override {
     return std::string(

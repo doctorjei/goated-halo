@@ -27,6 +27,7 @@ set(QWEN4EXP_ENGINE_HIP_SOURCES
   rocm/kernels_gemm.hip.cpp
   rocm/kernels_small_gemm.hip.cpp
   rocm/kernels_moe.hip.cpp
+  rocm/q6g64_dense.hip.cpp
   rocm/w8a8_wave64.hip)
 add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   continuation_adapter.cpp
@@ -35,6 +36,7 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   engine.cpp
   ht_stages.cpp
   i4r_stages.cpp
+  q6g64_stages.cpp
   rocm/batch.cpp
   rocm/blaslt.cpp
   rocm/device_model.cpp
