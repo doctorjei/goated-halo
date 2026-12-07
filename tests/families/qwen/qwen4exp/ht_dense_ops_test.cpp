@@ -238,9 +238,13 @@ int main() {
     Free(m);
   }
 
-  // Verify batches give bit for bit the single-token results.
-  {
-    Mat m = MakeMat(1024, 2560, rng);
+  // Verify batches give bit for bit the single-token results, for every
+  // projection shape of the v2 weights (split and unsplit inputs).
+  const int verify_shapes[][2] = {{1024, 2560}, {128, 2560},   {256, 2560},
+                                  {6144, 2560}, {10240, 2560}, {12288, 2560},
+                                  {2560, 6144}, {2560, 1024},  {512, 384}};
+  for (const auto& sh : verify_shapes) {
+    Mat m = MakeMat(sh[0], sh[1], rng);
     const auto x = RandomRows(8, m.cols, rng);
     float* dx = Up(x);
     const auto batch = Run({&m}, dx, 8, s)[0];
@@ -250,8 +254,10 @@ int main() {
       for (std::size_t i = 0; i < part.size(); ++i)
         differ += part[i] != batch[i];
     }
-    Check(differ == 0, "batches of 1..7 rows equal the batch of 8 bit for bit",
-          differ);
+    std::snprintf(what, sizeof(what),
+                  "rows=%d cols=%d: batches of 1..7 equal the batch of 8",
+                  sh[0], sh[1]);
+    Check(differ == 0, what, differ);
     (void)hipFree(dx);
     Free(m);
   }
