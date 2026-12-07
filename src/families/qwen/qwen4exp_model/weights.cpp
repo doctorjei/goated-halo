@@ -68,7 +68,7 @@ struct Binder {
   /// An HT4 or Q6G64 tensor decoded to f16 rows on the host, for roles that
   /// take f16 rows.
   /// The rotation of HT4 tensor `name` (cols x rows), or null on failure.
-  const EncodedDense* BindEncodedDense(const std::string& name,
+  const EncodedDense* BindHt4State(const std::string& name,
                                        std::uint64_t cols, std::uint64_t rows) {
     if (reader.GetMetadataString(kDenseRotationMarkerKey) !=
         kRotationMarkerValue) {
@@ -250,7 +250,7 @@ struct Binder {
       return TensorRef{};
     }
     if (t.type == GgmlType::kHT4)
-      t.format_state = BindEncodedDense(name, cols, rows);
+      t.format_state = BindHt4State(name, cols, rows);
     return t;
   }
 
