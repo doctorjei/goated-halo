@@ -2703,15 +2703,24 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
   }
   if (batch >= 256) {
     const dim3 grid((batch + 127) / 128, (m + 127) / 128);
-    if (k <= 640) {
-      // Decoded HC up projections ([10240, 320]): 80 row tiles share each
-      // group's activations; 256-token groups keep them cached.
+    const auto grouped = [&]<unsigned kGroupTokens>() {
       hipLaunchKernelGGL(
           (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true,
-                              false, false, false, false, 256>),
+                              false, false, false, false, kGroupTokens>),
           grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
       return true;
-    }
+    };
+    // Narrower token groups keep a group's activations cached across the
+    // row tiles: decoded HC up projections ([10240, 320], 80 row tiles)
+    // 256 tokens; the split input projections of the decoded weights
+    // (Flash-Next GDN qkv [10240, 2560] and attention q [12288, 2560]: 1,024;
+    // GDN z [6144, 2560]: 512). Only the launch order changes.
+    if (k <= 640)
+      return grouped.template operator()<256>();
+    if (k == 2560 && (m == 10240 || m == 12288))
+      return grouped.template operator()<1024>();
+    if (k == 2560 && m == 6144)
+      return grouped.template operator()<512>();
     hipLaunchKernelGGL(
         (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true>),
         grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
