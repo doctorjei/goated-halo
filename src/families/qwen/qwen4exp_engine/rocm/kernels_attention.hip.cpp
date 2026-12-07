@@ -2339,36 +2339,78 @@ __global__ __launch_bounds__(256) void SuperBoundScoreKernel(
   }
 }
 
-// GUFO_INDEXER_RECALL=1: per row, how many of the full selection's blocks
-// (want) the shortlist's selection (got) kept. counters: [0] full-selection
-// blocks, [1] kept, [2] rows missing any, [3] worst row's missed share (ppm).
+// GUFO_INDEXER_RECALL=1: per row, the full selection's blocks (want) against
+// the shortlist's selection (got), by count and by indexer score; "own" asks
+// whether the row's own top super-blocks (rsmask, or the partial last one)
+// would have held each block, as a per-row shortlist would.
+// u: [0] want [1] kept [2] rows missing [3] worst missed ppm [4] own kept
+//    [5] rows own missing [6] worst missed score ppm; d: [0] want score
+//    [1] kept score [2] own kept score.
 __global__ void RecallKernel(const std::uint32_t* got,
                              const std::uint32_t* want, std::uint32_t words,
-                             unsigned long long* counters) {
-  __shared__ unsigned int s_want, s_kept;
+                             const float* scores, std::uint32_t max_blocks,
+                             const std::uint32_t* rsmask, std::uint32_t swords,
+                             const std::uint32_t* start_pos,
+                             std::uint32_t first_token, std::uint32_t ratio,
+                             unsigned long long* u, double* d) {
+  __shared__ unsigned int s_want, s_kept, s_own;
+  __shared__ float s_ws, s_ks, s_os;
   if (threadIdx.x == 0) {
-    s_want = 0;
-    s_kept = 0;
+    s_want = s_kept = s_own = 0;
+    s_ws = s_ks = s_os = 0.0F;
   }
   __syncthreads();
-  const std::size_t row = static_cast<std::size_t>(blockIdx.x) * words;
-  unsigned int w_n = 0, k_n = 0;
+  const std::uint32_t t = blockIdx.x;
+  const std::size_t row = static_cast<std::size_t>(t) * words;
+  const std::uint32_t full_super =
+      (*start_pos + first_token + t + 1) / (ratio * kSuper);
+  const std::uint32_t* own = rsmask + static_cast<std::size_t>(t) * swords;
+  const float* sc = scores + static_cast<std::size_t>(t) * max_blocks;
+  unsigned int w_n = 0, k_n = 0, o_n = 0;
+  float ws = 0.0F, ks = 0.0F, os = 0.0F;
   for (std::uint32_t i = threadIdx.x; i < words; i += blockDim.x) {
-    w_n += __popc(want[row + i]);
-    k_n += __popc(want[row + i] & got[row + i]);
+    const std::uint32_t g = got[row + i];
+    for (std::uint32_t bits = want[row + i]; bits != 0; bits &= bits - 1) {
+      const std::uint32_t bit = __ffs(bits) - 1;
+      const std::uint32_t b = i * 32 + bit;
+      const float v = b < max_blocks ? sc[b] : 0.0F;
+      ++w_n;
+      ws += v;
+      if ((g >> bit) & 1u) {
+        ++k_n;
+        ks += v;
+      }
+      const std::uint32_t sb = b / kSuper;
+      if (sb >= full_super || ((own[sb / 32] >> (sb % 32)) & 1u)) {
+        ++o_n;
+        os += v;
+      }
+    }
   }
   atomicAdd(&s_want, w_n);
   atomicAdd(&s_kept, k_n);
+  atomicAdd(&s_own, o_n);
+  atomicAdd(&s_ws, ws);
+  atomicAdd(&s_ks, ks);
+  atomicAdd(&s_os, os);
   __syncthreads();
   if (threadIdx.x == 0 && s_want != 0) {
-    atomicAdd(&counters[0], static_cast<unsigned long long>(s_want));
-    atomicAdd(&counters[1], static_cast<unsigned long long>(s_kept));
+    atomicAdd(&u[0], static_cast<unsigned long long>(s_want));
+    atomicAdd(&u[1], static_cast<unsigned long long>(s_kept));
+    atomicAdd(&u[4], static_cast<unsigned long long>(s_own));
+    atomicAdd(&d[0], static_cast<double>(s_ws));
+    atomicAdd(&d[1], static_cast<double>(s_ks));
+    atomicAdd(&d[2], static_cast<double>(s_os));
     if (s_kept < s_want) {
-      atomicAdd(&counters[2], 1ULL);
-      atomicMax(&counters[3],
-                static_cast<unsigned long long>(s_want - s_kept) * 1000000ULL /
-                    s_want);
+      atomicAdd(&u[2], 1ULL);
+      atomicMax(&u[3], static_cast<unsigned long long>(s_want - s_kept) *
+                           1000000ULL / s_want);
     }
+    if (s_own < s_want)
+      atomicAdd(&u[5], 1ULL);
+    if (s_ws > 0.0F && s_ks < s_ws)
+      atomicMax(&u[6], static_cast<unsigned long long>(
+                           (1.0 - static_cast<double>(s_ks) / s_ws) * 1e6));
   }
 }
 
@@ -2501,7 +2543,7 @@ static bool IndexerRecall() {
 struct ShortlistLayout {
   std::uint32_t keep, s_stride, tiles, list_stride, c_stride;
   std::size_t means, sscores, tscores, tcomplete, smask, list, tile_len,
-      row_len, cand, cmask, lows, rmask, counters, bytes;
+      row_len, cand, cmask, lows, rmask, rsmask, counters, bytes;
   // mask_words: the row stride of the selection masks (the debug full-selection
   // mask of GUFO_INDEXER_RECALL uses it too).
   ShortlistLayout(std::uint32_t shortlist, std::uint32_t max_blocks,
@@ -2531,7 +2573,8 @@ struct ShortlistLayout {
     lows = take(std::size_t{s_stride} * kSelectDim * 2);
     const bool recall = IndexerRecall();
     rmask = recall ? take(n * mask_words * 4) : 0;
-    counters = recall ? take(4 * sizeof(unsigned long long)) : 0;
+    rsmask = recall ? take(n * (s_stride / 32) * 4) : 0;
+    counters = recall ? take(16 * 8) : 0;
   }
 };
 
@@ -2647,10 +2690,15 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
       if (IndexerRecall()) {
         // Debug: the full selection beside the shortlist's, then compare.
         auto* rmask = reinterpret_cast<std::uint32_t*>(base + lay.rmask);
-        auto* counters =
-            reinterpret_cast<unsigned long long*>(base + lay.counters);
-        (void)hipMemsetAsync(counters, 0, 4 * sizeof(unsigned long long),
-                             stream);
+        auto* rsmask = reinterpret_cast<std::uint32_t*>(base + lay.rsmask);
+        auto* u = reinterpret_cast<unsigned long long*>(base + lay.counters);
+        auto* d = reinterpret_cast<double*>(u + 8);
+        (void)hipMemsetAsync(u, 0, 16 * 8, stream);
+        // Each row's own top super-blocks (sscores still holds its scores).
+        hipLaunchKernelGGL(SelectMarkKernel<kThreads>, dim3(n_tokens),
+                           dim3(kThreads), 0, stream, rsmask, sscores,
+                           start_pos, first_token, ratio * kSuper, keep,
+                           s_stride / 32, s_stride, nullptr);
         const dim3 wgrid((n_tokens + kSelTok - 1) / kSelTok,
                          (grid_blocks + (kSelKeys * kSelChunks) - 1) /
                              (kSelKeys * kSelChunks));
@@ -2663,21 +2711,27 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                            first_token, ratio, budget, mask_words, max_blocks,
                            nullptr);
         hipLaunchKernelGGL(RecallKernel, dim3(n_tokens), dim3(256), 0, stream,
-                           mask, rmask, mask_words, counters);
-        unsigned long long host[4] = {};
-        (void)hipMemcpyAsync(host, counters, sizeof(host),
-                             hipMemcpyDeviceToHost, stream);
+                           mask, rmask, mask_words, scores, max_blocks, rsmask,
+                           s_stride / 32, start_pos, first_token, ratio, u, d);
+        unsigned long long hu[8] = {};
+        double hd[8] = {};
+        (void)hipMemcpyAsync(hu, u, sizeof(hu), hipMemcpyDeviceToHost, stream);
+        (void)hipMemcpyAsync(hd, d, sizeof(hd), hipMemcpyDeviceToHost, stream);
         (void)hipStreamSynchronize(stream);
-        std::fprintf(stderr,
-                     "[indexer-recall] rank=%s blocks=%u rows=%u full=%llu "
-                     "kept=%llu recall=%.6f rows_missing=%llu "
-                     "worst_row_missed=%.4f\n",
-                     ShortlistBound() ? "bound" : "mean", grid_blocks,
-                     n_tokens, host[0], host[1],
-                     host[0] != 0 ? static_cast<double>(host[1]) /
-                                        static_cast<double>(host[0])
-                                  : 1.0,
-                     host[2], static_cast<double>(host[3]) / 1e6);
+        const auto ratio_of = [](double a, double b) {
+          return b != 0.0 ? a / b : 1.0;
+        };
+        std::fprintf(
+            stderr,
+            "[indexer-recall] rank=%s super=%u blocks=%u rows=%u full=%llu "
+            "kept=%llu recall=%.6f wrecall=%.6f own_recall=%.6f "
+            "own_wrecall=%.6f rows_missing=%llu own_rows_missing=%llu "
+            "worst_row_missed=%.4f worst_row_wmissed=%.4f\n",
+            ShortlistBound() ? "bound" : "mean", kSuper, grid_blocks, n_tokens,
+            hu[0], hu[1], ratio_of(hu[1], hu[0]), ratio_of(hd[1], hd[0]),
+            ratio_of(hu[4], hu[0]), ratio_of(hd[2], hd[0]), hu[2], hu[5],
+            static_cast<double>(hu[3]) / 1e6,
+            static_cast<double>(hu[6]) / 1e6);
       }
       return;
     }
