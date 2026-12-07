@@ -106,7 +106,8 @@ struct Binder {
           info.data, cols, rows, static_cast<const std::uint16_t*>(su->data),
           static_cast<const std::uint16_t*>(sv->data), out.data(), &why);
     } else {
-      decoded = quant::DecodeQ6g64ToF16(info.data, cols, rows, out.data(), &why);
+      decoded =
+          quant::DecodeQ6g64ToF16(info.data, cols, rows, out.data(), &why);
     }
     if (!decoded) {
       Fail("tensor " + name + " (" + store + "): " + why);
@@ -402,8 +403,7 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   }
   Binder b{reader, error_msg};
   ModelWeights w;
-  w.host_payloads =
-      std::make_shared<std::deque<std::vector<std::uint16_t>>>();
+  w.host_payloads = std::make_shared<std::deque<std::vector<std::uint16_t>>>();
   b.host = w.host_payloads.get();
   w.config = *config;
   const Config& c = w.config;
