@@ -167,14 +167,18 @@ std::shared_ptr<Model> Model::Load(
   if (!m->source_->BindTrunk(m->weights_.get(), error_msg)) {
     return nullptr;
   }
-  // The default stages unless a layer has I4R128 experts: the executor keeps
-  // its deferred rollback only for those.
+  // The default stages unless a layer has I4R128 experts or HT4 projections
+  // are kept in place: the executor keeps its deferred rollback only for
+  // those.
   if (!m->stages_) {
     const auto& layers = m->weights_->layers;
-    m->stages_ = std::any_of(layers.begin(), layers.end(),
-                             [](const auto& l) { return l.rotation.rotated; })
-                     ? ext::qwen::qwen4exp::CreateI4rStages()
-                     : std::make_unique<ext::qwen::qwen4exp::Stages>();
+    const auto& ht = m->weights_->ht_rotations;
+    const bool encoded =
+        std::any_of(layers.begin(), layers.end(),
+                    [](const auto& l) { return l.rotation.rotated; }) ||
+        (ht != nullptr && !ht->empty());
+    m->stages_ = encoded ? ext::qwen::qwen4exp::CreateI4rStages()
+                         : std::make_unique<ext::qwen::qwen4exp::Stages>();
   }
   if (!options.traits->AcceptsConfig(m->weights_->config, error_msg) ||
       !options.traits->AcceptsWeights(*m->weights_, nullptr, error_msg)) {

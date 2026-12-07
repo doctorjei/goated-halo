@@ -7,6 +7,7 @@
 #include <optional>
 #include <utility>
 
+#include "src/families/qwen/qwen4exp_engine/ht_stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/i4r_stages.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
@@ -105,7 +106,9 @@ public:
   Tensor Upload(const TensorRef& tensor, const UploadHint& hint,
                 UploadContext& upload) override {
     (void)hint;
-    return UploadI4rExperts(tensor, upload);
+    return tensor.type == core::GgmlType::kHT4
+               ? UploadHtDense(tensor, upload)
+               : UploadI4rExperts(tensor, upload);
   }
   [[nodiscard]] std::string ModelName() const override {
     return std::string(

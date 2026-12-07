@@ -4,6 +4,7 @@
 
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_engine/ht_stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp"
 
 namespace gufo::ext::qwen::qwen4exp {
@@ -21,7 +22,14 @@ public:
     return kDefaultRecurrentState;
   }
 
+  // The I4R128 region, then the HT4 projections' (16-byte aligned).
   std::size_t ScratchBytes(const Limits& limits) const override {
+    const std::size_t i4r = (I4rScratchBytes(limits) + 15) / 16 * 16;
+    ht_offset_ = i4r;
+    return i4r + ht_.ScratchBytes(limits);
+  }
+
+  std::size_t I4rScratchBytes(const Limits& limits) const {
     for (const Layer& layer : limits.layers) {
       const Tensor gate = layer.tensor(TensorId::kFfnGateExps);
       if (State(gate) == nullptr)
@@ -52,6 +60,8 @@ public:
 
   bool Attach(const Attachment& attachment, std::string* error) override {
     counters_ = static_cast<unsigned*>(attachment.scratch);
+    if (counters_ != nullptr)
+      ht_.Attach(static_cast<std::uint8_t*>(attachment.scratch) + ht_offset_);
     if (counters_ == nullptr ||
         (hipMemsetAsync(counters_, 0, attachment.scratch_bytes,
                         attachment.stream) == hipSuccess &&
@@ -59,6 +69,29 @@ public:
       return true;
     *error = "I4R128 arrival counters could not be cleared";
     return false;
+  }
+
+  // Dense projections with a format_state are HT4 (ht_stages.hpp).
+  bool Linear(const StageContext& ctx, const Tensor& w, const LinearInput& in,
+              float* out) override {
+    const LinearJob job{w, out};
+    return ht_.Run(ctx, {&job, 1}, in);
+  }
+
+  bool LinearGroup(const StageContext& ctx, std::span<const LinearJob> jobs,
+                   const LinearInput& in) override {
+    bool all = true;
+    for (const LinearJob& job : jobs)
+      all = all && job.w.format_state() != nullptr;
+    if (all)
+      return ht_.Run(ctx, jobs, in);
+    for (const LinearJob& job : jobs) {
+      if (!(job.w.format_state() != nullptr
+                ? ht_.Run(ctx, {&job, 1}, in)
+                : ctx.defaults.Linear(ctx, job.w, in, job.out)))
+        return false;
+    }
+    return true;
   }
 
   // I4R128 layers leave the epilogue to the combine when their prompt down
@@ -141,6 +174,9 @@ private:
     return reinterpret_cast<T*>(counters_ + offsets_[i]);
   }
 
+  // mutable: Stages::ScratchBytes is const, and it fixes the layout.
+  mutable HtProjections ht_;
+  mutable std::size_t ht_offset_{0};
   mutable std::size_t up_counters_{0};
   mutable std::vector<std::size_t> offsets_;
   unsigned* counters_{nullptr};

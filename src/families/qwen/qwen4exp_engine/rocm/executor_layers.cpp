@@ -46,6 +46,16 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
     }
     return true;
   }
+  // Encoded projections (a stage's format) share one stage call.
+  if (gate.format_state != nullptr || up.format_state != nullptr) [[unlikely]] {
+    const ext::qwen::qwen4exp::LinearJob jobs[] = {
+        {ToTensor(gate), out}, {ToTensor(up), s_.shexp_gate}};
+    if (!StageGroup(jobs, {x, n_tokens, 1, nullptr}, n_tokens, error_msg))
+      return false;
+    Swiglu(out, s_.shexp_gate, static_cast<std::size_t>(n_tokens) * up.rows,
+           stream_);
+    return true;
+  }
   // Swiglu is in place over its first operand. A decode row of F16
   // projections takes both in one launch.
   const bool paired =

@@ -40,6 +40,8 @@ struct Format {
       return {256, 210};
     case GgmlType::kI4R128:
       return {128, 66};
+    case GgmlType::kHT4:
+      return {128, 64};
     case GgmlType::kFP8G:
       return {1, 1};
     default:
@@ -51,6 +53,8 @@ struct Binder {
   const core::GgufReader& reader;
   std::string* error;
   bool ok{true};
+  /// Where in-place HT4 tensors keep their rotation (null: refused).
+  std::deque<HtRotation>* ht{nullptr};
   /// Where HT4 and Q6G64 tensors are decoded to f16 (null: refused).
   std::deque<std::vector<std::uint16_t>>* host{nullptr};
 
@@ -63,6 +67,27 @@ struct Binder {
 
   /// An HT4 or Q6G64 tensor decoded to f16 rows on the host, for roles that
   /// take f16 rows.
+  /// The rotation of HT4 tensor `name` (cols x rows), or null on failure.
+  const HtRotation* BindHtRotation(const std::string& name, std::uint64_t cols,
+                                   std::uint64_t rows) {
+    if (reader.GetMetadataString(kDenseRotationMarkerKey) !=
+        kRotationMarkerValue) {
+      Fail("HT4 tensors need " + std::string(kDenseRotationMarkerKey) + " = " +
+           std::string(kRotationMarkerValue));
+      return nullptr;
+    }
+    constexpr std::string_view kSuffix = ".weight";
+    const std::string base = name.ends_with(kSuffix)
+                                 ? name.substr(0, name.size() - kSuffix.size())
+                                 : name;
+    const auto f16 = {GgmlType::kF16};
+    HtRotation r{.su = Get(base + "_rot.su", cols, 1, 1, f16),
+                 .sv = Get(base + "_rot.sv", rows, 1, 1, f16)};
+    if (!ok || ht == nullptr)
+      return nullptr;
+    return &ht->emplace_back(r);
+  }
+
   TensorRef DecodeAtLoad(const core::GgufTensorInfo& info,
                          const std::string& name, std::uint64_t cols,
                          std::uint64_t rows, std::uint64_t experts,
@@ -187,7 +212,10 @@ struct Binder {
     for (auto type : types) {
       type_ok = type_ok || info->type == type;
     }
-    if (info->type == GgmlType::kHT4 || info->type == GgmlType::kQ6G64)
+    // HT4 stays in place where the role runs it (a stage-run projection);
+    // elsewhere it, and Q6G64, are decoded here.
+    if ((info->type == GgmlType::kHT4 && !type_ok) ||
+        info->type == GgmlType::kQ6G64)
       return DecodeAtLoad(*info, name, cols, rows, experts, types);
     const Format format = FormatOf(info->type);
     if (!type_ok || format.block == 0 || cols % format.block != 0) {
@@ -220,6 +248,8 @@ struct Binder {
       Fail("tensor " + name + " is truncated");
       return TensorRef{};
     }
+    if (t.type == GgmlType::kHT4)
+      t.format_state = BindHtRotation(name, cols, rows);
     return t;
   }
 
@@ -277,6 +307,10 @@ struct Binder {
     const std::uint64_t hc_dim = c.HcDim();
     const auto dense = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
                         GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
+    // Projections the stages run also take HT4 in place.
+    const auto staged = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
+                         GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32,
+                         GgmlType::kHT4};
     // BF16 routed experts (UD-Q8_K_XL ships them in its MTP block) are
     // re-encoded as Q8_0 at upload, in any layer.
     const auto experts = {GgmlType::kQ4_K,  GgmlType::kQ5_K, GgmlType::kQ6_K,
@@ -290,16 +324,16 @@ struct Binder {
       // Newer converters write [qkv | gate] and [beta | alpha] as one weight
       // each, since both halves read the same hidden state.
       if (reader.FindTensor(p + "attn_qkv_gate.weight") != nullptr) {
-        const TensorRef fused =
-            Get(p + "attn_qkv_gate.weight", hidden,
-                std::uint64_t{c.SsmConvChannels()} + c.SsmValueDim(), 1, dense);
+        const TensorRef fused = Get(
+            p + "attn_qkv_gate.weight", hidden,
+            std::uint64_t{c.SsmConvChannels()} + c.SsmValueDim(), 1, staged);
         l.ssm_qkv = Slice(fused, 0, c.SsmConvChannels());
         l.ssm_gate = Slice(fused, c.SsmConvChannels(), c.SsmValueDim());
       } else {
         l.ssm_qkv =
-            Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
+            Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, staged);
         l.ssm_gate =
-            Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+            Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, staged);
       }
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
@@ -322,22 +356,24 @@ struct Binder {
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_norm =
           Get(p + "ssm_norm.weight", c.ssm_head_dim, 1, 1, {GgmlType::kF32});
-      l.ssm_out = Get(p + "ssm_out.weight", c.SsmValueDim(), hidden, 1, dense);
+      l.ssm_out = Get(p + "ssm_out.weight", c.SsmValueDim(), hidden, 1, staged);
     } else {
       l.attn_q =
-          Get(p + "attn_q.weight", hidden, 2 * c.AttentionQDim(), 1, dense);
-      l.attn_k = Get(p + "attn_k.weight", hidden, c.AttentionKvDim(), 1, dense);
-      l.attn_v = Get(p + "attn_v.weight", hidden, c.AttentionKvDim(), 1, dense);
+          Get(p + "attn_q.weight", hidden, 2 * c.AttentionQDim(), 1, staged);
+      l.attn_k =
+          Get(p + "attn_k.weight", hidden, c.AttentionKvDim(), 1, staged);
+      l.attn_v =
+          Get(p + "attn_v.weight", hidden, c.AttentionKvDim(), 1, staged);
       l.attn_out =
-          Get(p + "attn_output.weight", c.AttentionQDim(), hidden, 1, dense);
+          Get(p + "attn_output.weight", c.AttentionQDim(), hidden, 1, staged);
       l.attn_q_norm =
           Get(p + "attn_q_norm.weight", c.head_dim, 1, 1, {GgmlType::kF32});
       l.attn_k_norm =
           Get(p + "attn_k_norm.weight", c.head_dim, 1, 1, {GgmlType::kF32});
       l.indexer_q = Get(p + "indexer.q_proj.weight", hidden,
-                        c.indexer_heads * c.indexer_head_dim, 1, dense);
+                        c.indexer_heads * c.indexer_head_dim, 1, staged);
       l.indexer_k = Get(p + "indexer.k_proj.weight", hidden, c.indexer_head_dim,
-                        1, dense);
+                        1, staged);
       l.indexer_q_norm = Get(p + "indexer.q_norm.weight", c.indexer_head_dim, 1,
                              1, {GgmlType::kF32});
       l.indexer_k_norm = Get(p + "indexer.k_norm.weight", c.indexer_head_dim, 1,
@@ -370,11 +406,11 @@ struct Binder {
     l.shexp_gate_inp =
         Get(p + "ffn_gate_inp_shexp.weight", hidden, 1, 1, {GgmlType::kF32});
     l.shexp_gate =
-        Get(p + "ffn_gate_shexp.weight", hidden, c.shared_expert_ff, 1, dense);
+        Get(p + "ffn_gate_shexp.weight", hidden, c.shared_expert_ff, 1, staged);
     l.shexp_up =
-        Get(p + "ffn_up_shexp.weight", hidden, c.shared_expert_ff, 1, dense);
+        Get(p + "ffn_up_shexp.weight", hidden, c.shared_expert_ff, 1, staged);
     l.shexp_down =
-        Get(p + "ffn_down_shexp.weight", c.shared_expert_ff, hidden, 1, dense);
+        Get(p + "ffn_down_shexp.weight", c.shared_expert_ff, hidden, 1, staged);
 
     if (nextn) {
       l.nextn_enorm =
@@ -417,6 +453,8 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   ModelWeights w;
   w.host_payloads = std::make_shared<std::deque<std::vector<std::uint16_t>>>();
   b.host = w.host_payloads.get();
+  w.ht_rotations = std::make_shared<std::deque<HtRotation>>();
+  b.ht = w.ht_rotations.get();
   w.config = *config;
   const Config& c = w.config;
   const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
@@ -434,8 +472,10 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   w.token_embd = b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1,
                        {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ6_K,
                         GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
-  w.output =
-      b.Get("output.weight", c.hidden_size, c.vocab_size, 1, dense, false);
+  w.output = b.Get("output.weight", c.hidden_size, c.vocab_size, 1,
+                   {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
+                    GgmlType::kF16, GgmlType::kF32, GgmlType::kHT4},
+                   false);
   if (w.output.empty()) {
     w.output = w.token_embd;
   }

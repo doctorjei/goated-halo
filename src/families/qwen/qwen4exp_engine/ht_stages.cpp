@@ -1,0 +1,241 @@
+#include "src/families/qwen/qwen4exp_engine/ht_stages.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include "src/families/qwen/qwen4exp_engine/rocm/ht_dense.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+
+namespace gufo::ext::qwen::qwen4exp {
+namespace {
+
+namespace rocm = ::gufo::models::qwen4exp::rocm;
+
+const HtRotation& State(const Tensor& t) {
+  return *static_cast<const HtRotation*>(t.format_state());
+}
+
+float HalfToFloat(std::uint16_t h) {
+  const float sign = (h & 0x8000U) != 0 ? -1.0F : 1.0F;
+  const int e = (h >> 10) & 0x1F;
+  const int m = h & 0x3FF;
+  if (e == 0)
+    return sign * std::ldexp(static_cast<float>(m), -24);
+  if (e == 31)
+    return m == 0 ? sign * INFINITY : NAN;
+  return sign * std::ldexp(static_cast<float>(1024 + m), e - 25);
+}
+
+// The f16 vector of `t` as f32, copied to `device`.
+bool UploadVector(const TensorRef& t, void* device) {
+  std::vector<float> v(t.cols);
+  const auto* h = static_cast<const std::uint8_t*>(t.data);
+  for (std::size_t i = 0; i < v.size(); ++i) {
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, h + 2 * i, 2);
+    v[i] = HalfToFloat(bits);
+  }
+  return hipMemcpy(device, v.data(), v.size() * sizeof(float),
+                   hipMemcpyHostToDevice) == hipSuccess;
+}
+
+constexpr TensorId kDense[] = {
+    TensorId::kSsmQkv,    TensorId::kSsmGate,  TensorId::kSsmOut,
+    TensorId::kAttnQ,     TensorId::kAttnK,    TensorId::kAttnV,
+    TensorId::kAttnOut,   TensorId::kIndexerQ, TensorId::kIndexerK,
+    TensorId::kShexpGate, TensorId::kShexpUp,  TensorId::kShexpDown};
+
+std::size_t Align(std::size_t bytes) {
+  return (bytes + 255) / 256 * 256;
+}
+
+}  // namespace
+
+Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
+  auto& s = *static_cast<HtRotation*>(const_cast<void*>(t.format_state));
+  void* data = nullptr;
+  void* su = nullptr;
+  void* sv = nullptr;
+  if (!upload.Allocate(&data, t.rows * t.cols / 2) ||
+      !upload.Allocate(&su, t.cols * sizeof(float)) ||
+      !upload.Allocate(&sv, t.rows * sizeof(float))) {
+    upload.Fail("HT4 allocation failed");
+    return {};
+  }
+  if (upload.Measuring())
+    return {};
+  if (!upload.CopyFromRegion(t.shard, t.file_offset, t.rows * t.cols / 2,
+                             data) ||
+      !upload.Finish() || !UploadVector(s.su, su) || !UploadVector(s.sv, sv)) {
+    upload.Fail("HT4 upload failed for " + std::string(t.name));
+    return {};
+  }
+  s.su_device = static_cast<const float*>(su);
+  s.sv_device = static_cast<const float*>(sv);
+  return Tensor(data, t.type, static_cast<std::uint32_t>(t.cols),
+                static_cast<std::uint32_t>(t.rows), 1, &s);
+}
+
+std::size_t HtProjections::ScratchBytes(const Limits& limits) {
+  std::size_t partials = 0;
+  std::size_t counters = 0;
+  std::size_t max_cols = 0;
+  w16_elems_ = 0;
+  const auto add = [&](const Tensor& t, std::size_t& p, std::size_t& c) {
+    if (t.empty() || t.format_state() == nullptr)
+      return false;
+    const int rows = static_cast<int>(t.rows());
+    p += rocm::HtDensePartialFloats(rows, static_cast<int>(t.cols()));
+    c += rocm::HtDenseCounters(rows);
+    max_cols = std::max<std::size_t>(max_cols, t.cols());
+    return true;
+  };
+  // A group never spans layers, so each layer's sum bounds its groups.
+  const auto layer = [&](const Layer& l) {
+    std::size_t p = 0;
+    std::size_t c = 0;
+    for (const TensorId id : kDense) {
+      const Tensor t = l.tensor(id);
+      if (add(t, p, c))
+        w16_elems_ =
+            std::max<std::size_t>(w16_elems_, std::size_t{t.rows()} * t.cols());
+    }
+    partials = std::max(partials, p);
+    counters = std::max(counters, c);
+  };
+  for (const Layer& l : limits.layers)
+    layer(l);
+  if (limits.mtp.valid())
+    layer(limits.mtp);
+  // The output head only runs on the kernels (its decoded rows would be
+  // the largest buffer here).
+  std::size_t p = 0;
+  std::size_t c = 0;
+  add(limits.output, p, c);
+  partials = std::max(partials, p);
+  counters = std::max(counters, c);
+  if (counters == 0)
+    return 0;
+  partial_floats_ = partials;
+  counters_ = counters;
+  x16_elems_ = std::size_t{limits.max_batch} * max_cols;
+  return Align(counters_ * sizeof(unsigned)) +
+         Align(partial_floats_ * sizeof(float)) + Align(w16_elems_ * 2) +
+         Align(x16_elems_ * 2);
+}
+
+void HtProjections::Attach(void* scratch) noexcept {
+  auto* p = static_cast<std::uint8_t*>(scratch);
+  counter_words_ = reinterpret_cast<unsigned*>(p);
+  p += Align(counters_ * sizeof(unsigned));
+  partials_ = reinterpret_cast<float*>(p);
+  p += Align(partial_floats_ * sizeof(float));
+  w16_ = p;
+  p += Align(w16_elems_ * 2);
+  x16_ = p;
+}
+
+bool HtProjections::Run(const StageContext& ctx,
+                        std::span<const LinearJob> jobs,
+                        const LinearInput& in) const {
+  if (in.ids != nullptr || in.slots != 1 || counter_words_ == nullptr) {
+    if (ctx.error != nullptr)
+      *ctx.error = "HT4 projections are dense and need their scratch";
+    return false;
+  }
+  bool wide = in.rows >= kWideRows && x16_elems_ >= jobs[0].w.cols();
+  for (const LinearJob& j : jobs)
+    wide = wide && std::size_t{j.w.rows()} * j.w.cols() <= w16_elems_;
+  return wide ? Wide(ctx, jobs, in) : Narrow(ctx, jobs, in);
+}
+
+bool HtProjections::Narrow(const StageContext& ctx,
+                           std::span<const LinearJob> jobs,
+                           const LinearInput& in) const {
+  const std::uint32_t cols = jobs[0].w.cols();
+  for (std::size_t j0 = 0; j0 < jobs.size(); j0 += rocm::kHtMaxGroup) {
+    const std::size_t count =
+        std::min<std::size_t>(rocm::kHtMaxGroup, jobs.size() - j0);
+    for (std::uint32_t r = 0; r < in.rows; r += rocm::kHtMaxTokens) {
+      const std::uint32_t n = std::min(rocm::kHtMaxTokens, in.rows - r);
+      rocm::HtGroupArgs g{};
+      for (std::size_t i = 0; i < count; ++i) {
+        const LinearJob& j = jobs[j0 + i];
+        if (j.w.cols() != cols) {
+          if (ctx.error != nullptr)
+            *ctx.error = "HT4 group with mixed input widths";
+          return false;
+        }
+        g.m[g.count++] =
+            rocm::HtMatrix{static_cast<const std::uint8_t*>(j.w.data()),
+                           State(j.w).su_device,
+                           State(j.w).sv_device,
+                           j.out + std::size_t{r} * j.w.rows(),
+                           static_cast<int>(j.w.rows()),
+                           static_cast<int>(j.w.rows())};
+      }
+      g.x = in.x + std::size_t{r} * cols;
+      g.cols = static_cast<int>(cols);
+      g.n_tokens = static_cast<int>(n);
+      g.x_stride = static_cast<int>(cols);
+      g.partials = partials_;
+      g.counters = counter_words_;
+      g.partial_capacity = partial_floats_;
+      g.counter_capacity = counters_;
+      if (!rocm::HtDenseGroup(g, ctx.stream)) {
+        if (ctx.error != nullptr)
+          *ctx.error = "HT4 matrix-vector launch failed";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool HtProjections::Wide(const StageContext& ctx,
+                         std::span<const LinearJob> jobs,
+                         const LinearInput& in) const {
+  const std::uint32_t cols = jobs[0].w.cols();
+  const std::uint32_t piece =
+      static_cast<std::uint32_t>(x16_elems_ / std::max<std::uint32_t>(cols, 1));
+  auto* x16 = static_cast<__half*>(x16_);
+  const auto narrow = [&](std::uint32_t r0, std::uint32_t rows) {
+    rocm::NarrowActivations(in.x + std::size_t{r0} * cols, x16, false,
+                            std::size_t{rows} * cols, ctx.stream);
+  };
+  // One narrowed input for every job when the pass fits the buffer.
+  const bool once = in.rows <= piece;
+  if (once)
+    narrow(0, in.rows);
+  for (const LinearJob& j : jobs) {
+    if (j.w.cols() != cols ||
+        !rocm::HtDecodeRotatedF16(
+            static_cast<const std::uint8_t*>(j.w.data()), State(j.w).su_device,
+            State(j.w).sv_device, static_cast<int>(j.w.rows()),
+            static_cast<int>(cols), w16_, static_cast<int>(cols), ctx.stream)) {
+      if (ctx.error != nullptr)
+        *ctx.error = "HT4 decode for a wide pass failed";
+      return false;
+    }
+    for (std::uint32_t r0 = 0; r0 < in.rows; r0 += piece) {
+      const std::uint32_t rows = std::min(piece, in.rows - r0);
+      if (!once)
+        narrow(r0, rows);
+      if (!rocm::UnquantizedF16Gemm(w16_, x16,
+                                    j.out + std::size_t{r0} * j.w.rows(), rows,
+                                    j.w.rows(), cols, ctx.stream)) {
+        if (ctx.error != nullptr)
+          *ctx.error = "HT4 wide GEMM refused";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace gufo::ext::qwen::qwen4exp

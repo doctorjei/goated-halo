@@ -167,6 +167,16 @@ struct LayerWeights {
   HcMixer nextn_head;  ///< Output mixer of the draft block.
 };
 
+/// The rotation of an HT4 matrix kept in place: W = diag(sv) Hn M Hn
+/// diag(su). Its tensor's format_state; the device copies (f32) are set when
+/// the tensor is uploaded.
+struct HtRotation {
+  TensorRef su;  ///< f16 [cols]
+  TensorRef sv;  ///< f16 [rows]
+  const float* su_device{nullptr};
+  const float* sv_device{nullptr};
+};
+
 struct ModelWeights {
   Config config;
   TensorRef token_embd;  ///< [hidden -> vocab]
@@ -177,9 +187,12 @@ struct ModelWeights {
   /// f16 rows of the HT4 and Q6G64 tensors, decoded on the host while binding
   /// (their TensorRef::shard is kHostShard) so the f16 kernels run them.
   std::shared_ptr<std::deque<std::vector<std::uint16_t>>> host_payloads;
+  /// The format_state of HT4 tensors kept in place (stage-run projections).
+  std::shared_ptr<std::deque<HtRotation>> ht_rotations;
 
   /// Binds and validates the trunk artifact. Tensor payloads stay mapped and
-  /// untouched, except HT4 and Q6G64 ones, decoded to f16 (host_payloads).
+  /// untouched, except Q6G64 ones and HT4 ones outside the stage-run
+  /// projections, decoded to f16 or f32 (host_payloads).
   [[nodiscard]] static std::optional<ModelWeights> Bind(
       const core::GgufReader& reader, std::string* error_msg = nullptr);
 };
