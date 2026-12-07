@@ -735,6 +735,49 @@ bool CheckBuiltInMtpHead(std::string_view command) {
   return missing_ok;
 }
 
+// `gufo serve` takes the same default from a model path: a GGUF with the MTP
+// block drafts from itself, an explicit --mtp-model wins, and a GGUF without
+// the block, a directory or a missing file keep the given path.
+bool CheckServeMtpDefault() {
+  const auto root =
+      std::filesystem::temp_directory_path() /
+      ("gufo-text-dispatch-" + std::to_string(gufo::platform::ProcessId()) +
+       "-serve-mtp");
+  std::filesystem::create_directories(root);
+  const auto write = [](const std::filesystem::path& path, bool head) {
+    gufo::test_fixture::GgufBuilder builder;
+    builder.AddMetadataString("general.architecture", "test-text");
+    builder.AddMetadataUint32("test-text.block_count", 2);
+    builder.AddMetadataUint32("test-text.nextn_predict_layers", 1);
+    if (head) {
+      builder.AddTensor("blk.1.nextn.eh_proj.weight", {32, 16},
+                        gufo::core::GgmlType::kF32, 0);
+    }
+    const auto bytes = builder.Build(4096);
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    return static_cast<bool>(file);
+  };
+  const auto with_head = (root / "head.gguf").string();
+  const auto without_head = (root / "plain.gguf").string();
+  using gufo::server::DefaultMtpModelPathForFile;
+  const bool ok =
+      write(with_head, true) && write(without_head, false) &&
+      DefaultMtpModelPathForFile("mtp", with_head, "") == with_head &&
+      DefaultMtpModelPathForFile("mtp", with_head, "draft") == "draft" &&
+      DefaultMtpModelPathForFile("", with_head, "").empty() &&
+      DefaultMtpModelPathForFile("dflash2", with_head, "").empty() &&
+      DefaultMtpModelPathForFile("mtp", without_head, "").empty() &&
+      DefaultMtpModelPathForFile("mtp", root.string(), "").empty() &&
+      DefaultMtpModelPathForFile("mtp", (root / "missing.gguf").string(), "")
+          .empty();
+  std::filesystem::remove_all(root);
+  if (!ok)
+    std::cerr << "FAIL: serve must default --mtp-model to a GGUF's built-in "
+                 "MTP block only\n";
+  return ok;
+}
+
 // Only a provider that accepts unsized tensors receives such a file, through
 // the usual reader, probe and sampling defaults; for the others the command
 // fails as before, without dispatching.
@@ -1124,7 +1167,7 @@ int main(int argc, char** argv) {
       CheckProviderOptions(command, model, other_path.string()) &&
       CheckSpeculativeDefaults(command, model, other_path.string()) &&
       CheckHelp(command) && CheckSpeculativeConfig() &&
-      CheckBuiltInMtpHead(command) &&
+      CheckBuiltInMtpHead(command) && CheckServeMtpDefault() &&
       CheckRunnerSpeculative(command, runner_path.string()) &&
       CheckMissingDraftModel(command, model,
                              {{runner_path.string(), false},

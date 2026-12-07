@@ -1,6 +1,7 @@
 #include "src/serving/text/speculative_settings.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <stdexcept>
 #include <vector>
 
@@ -115,6 +116,20 @@ std::string DefaultMtpModelPath(std::string_view backend,
   const std::string first_head =
       "blk." + std::to_string(*blocks - nextn) + ".nextn.eh_proj.weight";
   return reader.FindTensor(first_head) != nullptr ? model_path : mtp_model_path;
+}
+
+std::string DefaultMtpModelPathForFile(std::string_view backend,
+                                       const std::string& model_path,
+                                       const std::string& mtp_model_path) {
+  if (backend != "mtp" || !mtp_model_path.empty())
+    return mtp_model_path;
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(model_path, ec))
+    return mtp_model_path;
+  const auto reader = core::GgufReader::OpenFile(model_path);
+  if (!reader)
+    return mtp_model_path;
+  return DefaultMtpModelPath(backend, *reader, model_path, mtp_model_path);
 }
 
 void RequireDraftModel(std::string_view backend,

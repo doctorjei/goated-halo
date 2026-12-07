@@ -60,6 +60,12 @@ std::string DefaultMtpModelPath(std::string_view backend,
                                 const std::string& model_path,
                                 const std::string& mtp_model_path);
 
+// The same default for a model given by path, as `gufo serve` has no reader
+// open yet: a path that is not a readable GGUF file keeps `mtp_model_path`.
+std::string DefaultMtpModelPathForFile(std::string_view backend,
+                                       const std::string& model_path,
+                                       const std::string& mtp_model_path);
+
 /// Throws std::invalid_argument when `backend` has no draft model. A provider's
 /// own drivers read the draft model from the command line, so they require it.
 void RequireDraftModel(std::string_view backend,
