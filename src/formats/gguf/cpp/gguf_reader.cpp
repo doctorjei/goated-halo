@@ -408,6 +408,8 @@ bool GgufReader::ParseHeaders(std::string* error_msg, GgufOpenOptions options) {
                                std::uint64_t elements,
                                std::uint64_t first_dimension) noexcept {
     const auto ggml_type = static_cast<GgmlType>(type);
+    if (IsRowSized(ggml_type))
+      return RowSizedEncodedBytes(ggml_type, elements, first_dimension);
     const auto block = core::QuantizedBlockElements(ggml_type);
     return block != 0 && first_dimension % block != 0
                ? std::size_t{0}
@@ -721,6 +723,22 @@ std::size_t QuantizedRowBytes(GgmlType type, std::size_t elements) noexcept {
     return 0;
   }
   return blocks * block_bytes;
+}
+
+std::size_t RowSizedEncodedBytes(GgmlType type, std::size_t elements,
+                                 std::uint64_t cols) noexcept {
+  if (cols == 0 || elements % cols != 0)
+    return 0;
+  const std::size_t k = cols;
+  const std::size_t n = elements / cols;
+  if (n > std::numeric_limits<std::size_t>::max() / 4 / k)
+    return 0;
+  switch (type) {
+    case GgmlType::kHT4:
+      return k % 128 == 0 && n % 128 == 0 ? n * k / 2 : 0;
+    default:
+      return 0;
+  }
 }
 
 std::size_t EncodedSizeBytes(GgmlType type, std::size_t elements) noexcept {
