@@ -65,11 +65,9 @@ struct Binder {
     ok = false;
   }
 
-  /// An HT4 or Q6G64 tensor decoded to f16 rows on the host, for roles that
-  /// take f16 rows.
   /// The rotation of HT4 tensor `name` (cols x rows), or null on failure.
-  const EncodedDense* BindHt4State(const std::string& name,
-                                       std::uint64_t cols, std::uint64_t rows) {
+  const EncodedDense* BindHt4State(const std::string& name, std::uint64_t cols,
+                                   std::uint64_t rows) {
     if (reader.GetMetadataString(kDenseRotationMarkerKey) !=
         kRotationMarkerValue) {
       Fail("HT4 tensors need " + std::string(kDenseRotationMarkerKey) + " = " +
@@ -89,6 +87,8 @@ struct Binder {
     return &encoded->emplace_back(r);
   }
 
+  /// An HT4 or Q6G64 tensor decoded on the host, for roles that do not run
+  /// it in place: f16 rows, or f32 where the role takes no f16.
   TensorRef DecodeAtLoad(const core::GgufTensorInfo& info,
                          const std::string& name, std::uint64_t cols,
                          std::uint64_t rows, std::uint64_t experts,
