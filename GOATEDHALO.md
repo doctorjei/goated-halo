@@ -37,7 +37,7 @@ Q8_0 MTP head unless noted; times are first token unless noted.
 | N-gram table read through the OS page cache | −1.0 % at 7K, −1.8 % at 27K | yes |
 | Checkpoint at the end of a long system message | later conversations sharing it: first token 6.5× sooner | yes |
 | I4R128 experts: 128-token prompt tiles | −2.2 % at 27K | yes |
-| I4R128 experts: f16 hand-off between gate/up and down | −1.1 % more on long passes | within one f16 rounding |
+| I4R128 experts: f16 hand-off between gate/up and down | −1.1 % more on long passes | yes |
 | I4R128 experts: deferred recurrent rollback | decode −2.8 to −3.9 % with MTP, −1.5 % without | yes |
 | I4R128 experts: verify-batch members staged together | decode −0.7 % with MTP | yes |
 
