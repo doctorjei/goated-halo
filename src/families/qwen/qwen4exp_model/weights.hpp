@@ -167,10 +167,11 @@ struct LayerWeights {
   HcMixer nextn_head;  ///< Output mixer of the draft block.
 };
 
-/// The rotation of an HT4 matrix kept in place: W = diag(sv) Hn M Hn
-/// diag(su). Its tensor's format_state; the device copies (f32) are set when
-/// the tensor is uploaded.
-struct HtRotation {
+/// The format_state of a dense projection kept encoded for the stages: its
+/// storage type and, for HT4 (W = diag(sv) Hn M Hn diag(su)), its rotation,
+/// whose device copies (f32) are set when the tensor is uploaded.
+struct EncodedDense {
+  core::GgmlType type{core::GgmlType::kHT4};
   TensorRef su;  ///< f16 [cols]
   TensorRef sv;  ///< f16 [rows]
   const float* su_device{nullptr};
@@ -187,8 +188,9 @@ struct ModelWeights {
   /// f16 rows of the HT4 and Q6G64 tensors, decoded on the host while binding
   /// (their TensorRef::shard is kHostShard) so the f16 kernels run them.
   std::shared_ptr<std::deque<std::vector<std::uint16_t>>> host_payloads;
-  /// The format_state of HT4 tensors kept in place (stage-run projections).
-  std::shared_ptr<std::deque<HtRotation>> ht_rotations;
+  /// The format_state of encoded tensors kept in place (stage-run
+  /// projections).
+  std::shared_ptr<std::deque<EncodedDense>> encoded_dense;
 
   /// Binds and validates the trunk artifact. Tensor payloads stay mapped and
   /// untouched, except Q6G64 ones and HT4 ones outside the stage-run

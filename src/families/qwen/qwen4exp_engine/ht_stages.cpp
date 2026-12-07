@@ -13,14 +13,14 @@
 
 namespace gufo::ext::qwen::qwen4exp {
 
-using ::gufo::models::qwen4exp::HtRotation;
+using ::gufo::models::qwen4exp::EncodedDense;
 
 namespace {
 
 namespace rocm = ::gufo::models::qwen4exp::rocm;
 
-const HtRotation& State(const Tensor& t) {
-  return *static_cast<const HtRotation*>(t.format_state());
+const EncodedDense& State(const Tensor& t) {
+  return *static_cast<const EncodedDense*>(t.format_state());
 }
 
 float HalfToFloat(std::uint16_t h) {
@@ -60,7 +60,7 @@ std::size_t Align(std::size_t bytes) {
 }  // namespace
 
 Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
-  auto& s = *static_cast<HtRotation*>(const_cast<void*>(t.format_state));
+  auto& s = *static_cast<EncodedDense*>(const_cast<void*>(t.format_state));
   void* data = nullptr;
   void* su = nullptr;
   void* sv = nullptr;

@@ -53,8 +53,8 @@ struct Binder {
   const core::GgufReader& reader;
   std::string* error;
   bool ok{true};
-  /// Where in-place HT4 tensors keep their rotation (null: refused).
-  std::deque<HtRotation>* ht{nullptr};
+  /// Where encoded tensors kept in place keep their state (null: refused).
+  std::deque<EncodedDense>* encoded{nullptr};
   /// Where HT4 and Q6G64 tensors are decoded to f16 (null: refused).
   std::deque<std::vector<std::uint16_t>>* host{nullptr};
 
@@ -68,8 +68,8 @@ struct Binder {
   /// An HT4 or Q6G64 tensor decoded to f16 rows on the host, for roles that
   /// take f16 rows.
   /// The rotation of HT4 tensor `name` (cols x rows), or null on failure.
-  const HtRotation* BindHtRotation(const std::string& name, std::uint64_t cols,
-                                   std::uint64_t rows) {
+  const EncodedDense* BindEncodedDense(const std::string& name,
+                                       std::uint64_t cols, std::uint64_t rows) {
     if (reader.GetMetadataString(kDenseRotationMarkerKey) !=
         kRotationMarkerValue) {
       Fail("HT4 tensors need " + std::string(kDenseRotationMarkerKey) + " = " +
@@ -81,11 +81,12 @@ struct Binder {
                                  ? name.substr(0, name.size() - kSuffix.size())
                                  : name;
     const auto f16 = {GgmlType::kF16};
-    HtRotation r{.su = Get(base + "_rot.su", cols, 1, 1, f16),
-                 .sv = Get(base + "_rot.sv", rows, 1, 1, f16)};
-    if (!ok || ht == nullptr)
+    EncodedDense r{.type = GgmlType::kHT4,
+                   .su = Get(base + "_rot.su", cols, 1, 1, f16),
+                   .sv = Get(base + "_rot.sv", rows, 1, 1, f16)};
+    if (!ok || encoded == nullptr)
       return nullptr;
-    return &ht->emplace_back(r);
+    return &encoded->emplace_back(r);
   }
 
   TensorRef DecodeAtLoad(const core::GgufTensorInfo& info,
@@ -249,7 +250,7 @@ struct Binder {
       return TensorRef{};
     }
     if (t.type == GgmlType::kHT4)
-      t.format_state = BindHtRotation(name, cols, rows);
+      t.format_state = BindEncodedDense(name, cols, rows);
     return t;
   }
 
@@ -453,8 +454,8 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   ModelWeights w;
   w.host_payloads = std::make_shared<std::deque<std::vector<std::uint16_t>>>();
   b.host = w.host_payloads.get();
-  w.ht_rotations = std::make_shared<std::deque<HtRotation>>();
-  b.ht = w.ht_rotations.get();
+  w.encoded_dense = std::make_shared<std::deque<EncodedDense>>();
+  b.encoded = w.encoded_dense.get();
   w.config = *config;
   const Config& c = w.config;
   const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,

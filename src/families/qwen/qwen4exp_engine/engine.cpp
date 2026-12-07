@@ -167,16 +167,16 @@ std::shared_ptr<Model> Model::Load(
   if (!m->source_->BindTrunk(m->weights_.get(), error_msg)) {
     return nullptr;
   }
-  // The default stages unless a layer has I4R128 experts or HT4 projections
-  // are kept in place: the executor keeps its deferred rollback only for
-  // those.
+  // The default stages unless a layer has I4R128 experts or encoded dense
+  // projections are kept in place: the executor keeps its deferred rollback
+  // only for those.
   if (!m->stages_) {
     const auto& layers = m->weights_->layers;
-    const auto& ht = m->weights_->ht_rotations;
+    const auto& dense = m->weights_->encoded_dense;
     const bool encoded =
         std::any_of(layers.begin(), layers.end(),
                     [](const auto& l) { return l.rotation.rotated; }) ||
-        (ht != nullptr && !ht->empty());
+        (dense != nullptr && !dense->empty());
     m->stages_ = encoded ? ext::qwen::qwen4exp::CreateI4rStages()
                          : std::make_unique<ext::qwen::qwen4exp::Stages>();
   }
