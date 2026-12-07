@@ -193,6 +193,8 @@ double Error(const Mat& m, const std::vector<float>& x,
             static_cast<double>(m.w[static_cast<std::size_t>(r) * m.cols + c]) *
             x[static_cast<std::size_t>(t) * m.cols + c];
       peak = std::max(peak, std::fabs(ref));
+      if (!std::isfinite(y[static_cast<std::size_t>(t) * m.rows + r]))
+        return INFINITY;  // std::max would skip a NaN difference
       err = std::max(
           err, std::fabs(ref - y[static_cast<std::size_t>(t) * m.rows + r]));
     }
