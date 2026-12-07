@@ -318,7 +318,7 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       float theta, float eps, std::uint32_t heads,
                       std::uint32_t hidden, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
-                      const YarnRope& yarn = {});
+                      const YarnRope& yarn = {}, std::size_t input_stride = 0);
 bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
                       const __half* input, const float* q_gamma,
                       const float* k_gamma, float* query, float* gate,
@@ -383,7 +383,8 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      std::uint32_t channels, std::uint32_t kernel,
                      hipStream_t stream, PassCheckpoints checkpoints = {},
                      hipStream_t z_stream = nullptr,
-                     hipEvent_t z_start = nullptr);
+                     hipEvent_t z_start = nullptr,
+                     std::size_t input_stride = 0);
 bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
                      const __half* x, const float* conv_w, const float* history,
                      float* qkvz, float* convolved, std::uint32_t n_tokens,

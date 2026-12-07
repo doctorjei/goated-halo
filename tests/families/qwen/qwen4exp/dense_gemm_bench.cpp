@@ -135,6 +135,17 @@ int main(int argc, char** argv) try {
                 static_cast<unsigned long long>(hash));
   };
 
+  // A copy of x [tokens][k] with rows padded to k + 32 (no power-of-two
+  // stride); the caller frees it.
+  const auto padded_copy = [&](const __half* x, std::size_t k) {
+    auto* p = static_cast<__half*>(
+        Zeros(std::size_t{tokens} * (k + 32) * sizeof(__half)));
+    CheckHip(hipMemcpy2D(p, (k + 32) * sizeof(__half), x, k * sizeof(__half),
+                         k * sizeof(__half), tokens, hipMemcpyDeviceToDevice),
+             "padded activation");
+    return p;
+  };
+
   // Output projection: [tokens][6144] -> [tokens][2560].
   {
     const std::size_t m = kH;
@@ -271,8 +282,26 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("DenseF16SsmGemm");
         },
         reps);
-    report("ssm", ms, 2.0 * tokens * m * k,
-           Hash(convolved, std::size_t{tokens} * channels * sizeof(float)));
+    const auto ssm_hash =
+        Hash(convolved, std::size_t{tokens} * channels * sizeof(float));
+    report("ssm", ms, 2.0 * tokens * m * k, ssm_hash);
+    {
+      auto* padded = padded_copy(x, k);
+      const double padded_ms = MedianMs(
+          [&] {
+            if (!q::DenseF16SsmGemm(w, padded, conv_w, history, qkvz,
+                                    convolved, tokens, m, k, channels, 4,
+                                    nullptr, {}, nullptr, nullptr, k + 32))
+              throw std::runtime_error("strided DenseF16SsmGemm");
+          },
+          reps);
+      const auto actual =
+          Hash(convolved, std::size_t{tokens} * channels * sizeof(float));
+      if (actual != ssm_hash)
+        throw std::runtime_error("strided SSM projection changed output");
+      report("ssm-padded", padded_ms, 2.0 * tokens * m * k, actual);
+      CheckHip(hipFree(padded), "hipFree");
+    }
     for (void* p : {static_cast<void*>(w), static_cast<void*>(x),
                     static_cast<void*>(conv_w), static_cast<void*>(history),
                     static_cast<void*>(qkvz), static_cast<void*>(convolved)})
@@ -310,6 +339,25 @@ int main(int argc, char** argv) try {
     const std::uint64_t hash = Hash(query, q_bytes) ^ Hash(gate, q_bytes) ^
                                Hash(keys, kv_bytes) ^ Hash(values, kv_bytes);
     report("attn", ms, 2.0 * tokens * m * k, hash);
+    {
+      auto* padded = padded_copy(x, k);
+      const double padded_ms = MedianMs(
+          [&] {
+            if (!q::AttentionF16Gemm(w, padded, q_gamma, k_gamma, query, gate,
+                                     keys, values, tokens, position, 1.0e7F,
+                                     1.0e-6F, heads, k, nullptr, nullptr, {},
+                                     k + 32))
+              throw std::runtime_error("strided AttentionF16Gemm");
+          },
+          reps);
+      const std::uint64_t actual = Hash(query, q_bytes) ^ Hash(gate, q_bytes) ^
+                                   Hash(keys, kv_bytes) ^
+                                   Hash(values, kv_bytes);
+      if (actual != hash)
+        throw std::runtime_error("strided attention projection changed output");
+      report("attn-padded", padded_ms, 2.0 * tokens * m * k, actual);
+      CheckHip(hipFree(padded), "hipFree");
+    }
     for (void* p : {static_cast<void*>(w), static_cast<void*>(x),
                     static_cast<void*>(q_gamma), static_cast<void*>(k_gamma),
                     static_cast<void*>(position), static_cast<void*>(query),

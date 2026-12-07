@@ -2573,7 +2573,7 @@ bool AttentionF16GemmImpl(const void* weights, const __half* input,
                           std::uint32_t heads, std::uint32_t hidden,
                           hipStream_t stream,
                           const qwen::vision::DeviceRope* rope,
-                          const YarnRope& yarn) {
+                          const YarnRope& yarn, std::size_t input_stride = 0) {
   if (!AnyKnownGeometry([&](const Geometry& g) { return heads == g.heads; }) ||
       hidden % 32 != 0 || n_tokens == 0 || weights == nullptr ||
       input == nullptr || q_gamma == nullptr || k_gamma == nullptr ||
@@ -2599,6 +2599,14 @@ bool AttentionF16GemmImpl(const void* weights, const __half* input,
         nullptr, nullptr, nullptr, output);
     return true;
   }
+  if (input_stride != 0 && input_stride != hidden) {
+    LaunchDense<DenseKernel<kF16W, 256, 128, kF16W ? 2 : 1, 8, 1, 4, false,
+                            false, true, false, false, true>>(
+        dim3((n_tokens + 127) / 128, row_tiles), dim3(kThreads), stream,
+        weights, input, nullptr, n_tokens, rows, hidden, nullptr, nullptr,
+        nullptr, nullptr, nullptr, output, PassCheckpoints{}, input_stride);
+    return true;
+  }
   LaunchDense<
       DenseKernel<kF16W, 256, 128, kF16W ? 2 : 1, 8, 1, 4, false, false, true>>(
       dim3((n_tokens + 127) / 128, row_tiles), dim3(kThreads), stream, weights,
@@ -2614,10 +2622,10 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       float theta, float eps, std::uint32_t heads,
                       std::uint32_t hidden, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope,
-                      const YarnRope& yarn) {
+                      const YarnRope& yarn, std::size_t input_stride) {
   return AttentionF16GemmImpl<false>(
       weights, input, q_gamma, k_gamma, query, gate, keys, values, n_tokens,
-      position, theta, eps, heads, hidden, stream, rope, yarn);
+      position, theta, eps, heads, hidden, stream, rope, yarn, input_stride);
 }
 
 bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
@@ -2843,7 +2851,7 @@ bool DenseF16SsmGemmImpl(const void* w, const __half* x, const float* conv_w,
                          std::uint32_t k, std::uint32_t channels,
                          std::uint32_t kernel, hipStream_t stream,
                          PassCheckpoints checkpoints, hipStream_t z_stream,
-                         hipEvent_t z_start) {
+                         hipEvent_t z_start, std::size_t input_stride = 0) {
   // Flash-Next [16384 = 10240 qkv + 6144 z, 2560], Qwen4-35B-A3B
   // [12288 = 8192 + 4096, 2048].
   const bool geometry = AnyKnownGeometry([&](const Geometry& g) {
@@ -2856,10 +2864,22 @@ bool DenseF16SsmGemmImpl(const void* w, const __half* x, const float* conv_w,
   // Row-tile pairs per token tile in launch order (-0.9 %).
   const unsigned token_tiles = (n_tokens + 127) / 128;
   const unsigned qkv_tiles = z_stream != nullptr ? channels / 256 : m / 256;
-  LaunchDense<DenseKernel<kF16W, 256, 128, 2, 8, 1, 2, false, true>>(
-      dim3(token_tiles, qkv_tiles), dim3(kThreads), stream, w, x, qkvz,
-      n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
-      AttentionProjectionOutput{}, checkpoints, 0, 0, channels);
+  // Padded activation rows (input_stride > k) avoid power-of-two strides.
+  const bool strided = input_stride != 0 && input_stride != k;
+  const auto launch = [&](dim3 grid, hipStream_t s, std::uint32_t first) {
+    if (strided)
+      LaunchDense<DenseKernel<kF16W, 256, 128, 2, 8, 1, 2, false, true, false,
+                              false, false, true>>(
+          grid, dim3(kThreads), s, w, x, qkvz, n_tokens, m, k, nullptr,
+          nullptr, nullptr, conv_w, convolved, AttentionProjectionOutput{},
+          checkpoints, input_stride, first, channels);
+    else
+      LaunchDense<DenseKernel<kF16W, 256, 128, 2, 8, 1, 2, false, true>>(
+          grid, dim3(kThreads), s, w, x, qkvz, n_tokens, m, k, nullptr,
+          nullptr, nullptr, conv_w, convolved, AttentionProjectionOutput{},
+          checkpoints, 0, first, channels);
+  };
+  launch(dim3(token_tiles, qkv_tiles), stream, 0);
   if (z_stream != nullptr) {
     // Start after the QKV tiles: both GEMMs are compute bound, the
     // recurrence that follows them is not. If the fork cannot be ordered,
@@ -2867,10 +2887,7 @@ bool DenseF16SsmGemmImpl(const void* w, const __half* x, const float* conv_w,
     if (hipEventRecord(z_start, stream) != hipSuccess ||
         hipStreamWaitEvent(z_stream, z_start, 0) != hipSuccess)
       z_stream = stream;
-    LaunchDense<DenseKernel<kF16W, 256, 128, 2, 8, 1, 2, false, true>>(
-        dim3(token_tiles, m / 256 - qkv_tiles), dim3(kThreads), z_stream, w, x,
-        qkvz, n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
-        AttentionProjectionOutput{}, checkpoints, 0, qkv_tiles, channels);
+    launch(dim3(token_tiles, m / 256 - qkv_tiles), z_stream, qkv_tiles);
   }
   hipLaunchKernelGGL(
       SsmConvBoundaryKernel,
@@ -2886,10 +2903,12 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                      std::uint32_t channels, std::uint32_t kernel,
                      hipStream_t stream, PassCheckpoints checkpoints,
-                     hipStream_t z_stream, hipEvent_t z_start) {
+                     hipStream_t z_stream, hipEvent_t z_start,
+                     std::size_t input_stride) {
   return DenseF16SsmGemmImpl<false>(w, x, conv_w, history, qkvz, convolved,
                                     n_tokens, m, k, channels, kernel, stream,
-                                    checkpoints, z_stream, z_start);
+                                    checkpoints, z_stream, z_start,
+                                    input_stride);
 }
 
 bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
