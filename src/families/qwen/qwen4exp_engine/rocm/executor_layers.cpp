@@ -535,7 +535,12 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     moe_pending_ = false;
     const auto* down = reinterpret_cast<const __half*>(s_.down_e);
     const float* fused_w = deferred ? fused_inject : nullptr;
-    if (wide_mixer_ && MatrixRows(n_tokens) &&
+    // Encoded mixers on the wide F16 route (see xn_half_ above) fuse here
+    // too, or a deferred residual update would take a pass of its own.
+    const bool wide_route =
+        wide_mixer_ || (wide_mixer_encoded_ &&
+                        n_tokens >= ext::qwen::qwen4exp::kHalfInputRows);
+    if (wide_route && MatrixRows(n_tokens) &&
         HcCombineMoeF16(
             res, down, s_.weights, s_.shexp_out, s_.router + c.num_experts,
             c.num_experts + 1, c.num_experts_used, s_.inject, inject_parts_,
