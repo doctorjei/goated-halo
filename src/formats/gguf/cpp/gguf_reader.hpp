@@ -51,6 +51,10 @@ enum class GgmlType : std::uint16_t {
   /// hgn-spec v1.1.0 lays it out (src/runtime/quant/ht4_store.hpp). Sized by
   /// RowSizedEncodedBytes.
   kHT4 = 65,
+  /// 6-bit codes with an f16 scale and bias per 64 values, rows padded to 16
+  /// bytes, as the public hgn-spec v1.1.0 lays it out
+  /// (src/runtime/quant/q6g64_store.hpp). Sized by RowSizedEncodedBytes.
+  kQ6G64 = 67,
 };
 
 [[nodiscard]] constexpr std::string_view ToString(GgmlType type) noexcept {
@@ -109,6 +113,8 @@ enum class GgmlType : std::uint16_t {
       return "I4R128";
     case GgmlType::kHT4:
       return "HT4";
+    case GgmlType::kQ6G64:
+      return "Q6G64";
   }
   return "UNKNOWN";
 }
@@ -161,12 +167,13 @@ enum class GgmlType : std::uint16_t {
 /// Whether a type's encoded size depends on the row length, not only on the
 /// element count (RowSizedEncodedBytes).
 [[nodiscard]] constexpr bool IsRowSized(GgmlType type) noexcept {
-  return type == GgmlType::kHT4;
+  return type == GgmlType::kHT4 || type == GgmlType::kQ6G64;
 }
 
 /// Encoded bytes of a tensor whose size depends on its row length (`cols`,
 /// GGUF ne0), or zero for other types and for shapes the type's rules refuse
-/// (kHT4: whole 128 x 128 tiles).
+/// (kHT4: whole 128 x 128 tiles; kQ6G64: groups of 64, each row padded to 16
+/// bytes).
 [[nodiscard]] std::size_t RowSizedEncodedBytes(GgmlType type,
                                                std::size_t elements,
                                                std::uint64_t cols) noexcept;

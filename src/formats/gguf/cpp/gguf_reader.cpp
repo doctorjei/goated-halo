@@ -736,6 +736,8 @@ std::size_t RowSizedEncodedBytes(GgmlType type, std::size_t elements,
   switch (type) {
     case GgmlType::kHT4:
       return k % 128 == 0 && n % 128 == 0 ? n * k / 2 : 0;
+    case GgmlType::kQ6G64:
+      return k % 64 == 0 ? n * ((13 * k / 16 + 15) / 16 * 16) : 0;
     default:
       return 0;
   }
