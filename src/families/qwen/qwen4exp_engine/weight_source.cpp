@@ -1,5 +1,7 @@
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 
+#include <cmath>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <optional>
@@ -69,9 +71,26 @@ public:
   std::unique_ptr<NgramTable> Ngram(const ModelWeights& weights,
                                     std::string* error) override {
     const auto& t = weights.ple_table;
-    return NgramTable::Open(
-        reader_->GetMappedRegions()[t.shard].file_descriptor, t.file_offset,
-        t.rows, weights.config.ple_head_dim, t.type, error);
+    const auto file = reader_->GetMappedRegions()[t.shard].file_descriptor;
+    if (t.type == core::GgmlType::kFP8G) {
+      // The scale follows the codes, padded to 64 bytes; the reader sized
+      // the tensor to include it.
+      float scale = 0.0F;
+      std::memcpy(&scale,
+                  static_cast<const std::uint8_t*>(t.data) +
+                      (t.SizeBytes() + 63) / 64 * 64,
+                  sizeof(scale));
+      if (!std::isfinite(scale)) {
+        if (error != nullptr)
+          *error = "per_layer_token_embd.weight has a non-finite FP8G scale";
+        return nullptr;
+      }
+      const std::uint32_t dim = weights.config.ple_head_dim;
+      return NgramTable::OpenEncoded(file, t.file_offset, t.rows, dim, dim,
+                                     Fp8gRowDecoder(dim, scale), error);
+    }
+    return NgramTable::Open(file, t.file_offset, t.rows,
+                            weights.config.ple_head_dim, t.type, error);
   }
 
   [[nodiscard]] std::span<const core::GgufMappedRegion> Regions(

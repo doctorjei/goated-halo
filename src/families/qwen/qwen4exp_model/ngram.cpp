@@ -7,14 +7,17 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <gufo/ext/platform/fs.hpp>
 #include <gufo/ext/platform/mapped_file.hpp>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <system_error>
 
@@ -150,6 +153,26 @@ std::unique_ptr<NgramTable> NgramTable::Open(
   }
   return OpenRows(file, file_offset, rows, row_dim,
                   row_dim / block * block_bytes, type, error_msg);
+}
+
+NgramRowDecoder Fp8gRowDecoder(std::uint32_t row_dim, float scale) {
+  // Every code times the scale, so a row decodes by lookup alone; f32
+  // products round as `fp8 * scale` does.
+  auto values = std::make_shared<std::array<float, 256>>();
+  for (unsigned c = 0; c < 256; ++c) {
+    const unsigned e = (c >> 3) & 15;
+    const unsigned m = c & 7;
+    const float v = e == 0 ? std::ldexp(static_cast<float>(m), -9)
+                           : std::ldexp(static_cast<float>(8 + m),
+                                        static_cast<int>(e) - 10);
+    (*values)[c] = ((c & 0x80) != 0 ? -v : v) * scale;
+  }
+  return [values, row_dim](const std::uint8_t* src, std::uint32_t,
+                           float* dst) {
+    for (std::uint32_t i = 0; i < row_dim; ++i) {
+      dst[i] = (*values)[src[i]];
+    }
+  };
 }
 
 std::unique_ptr<NgramTable> NgramTable::OpenEncoded(

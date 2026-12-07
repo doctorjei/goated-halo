@@ -82,6 +82,11 @@ struct NgramGatherOwner {
 using NgramRowDecoder =
     std::function<void(const std::uint8_t* src, std::uint32_t row, float* dst)>;
 
+/// A decoder for kFP8G rows: `row_dim` one-byte floats per row, each times
+/// the tensor's single `scale`.
+[[nodiscard]] NgramRowDecoder Fp8gRowDecoder(std::uint32_t row_dim,
+                                             float scale);
+
 /// Reads n-gram embedding rows from the GGUF shard through the OS cache, with
 /// a bounded cache of compressed rows.
 /// Rows are dequantized to F32 and laid out [token][head][ple_head_dim].

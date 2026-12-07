@@ -40,6 +40,8 @@ struct Format {
       return {256, 210};
     case GgmlType::kI4R128:
       return {128, 66};
+    case GgmlType::kFP8G:
+      return {1, 1};
     default:
       return {0, 0};
   }
@@ -440,7 +442,8 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     } else {
       w.ple_table =
           b.Get("per_layer_token_embd.weight", c.ple_head_dim, rows, 1,
-                {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kBF16});
+                {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kBF16,
+                 GgmlType::kFP8G});
     }
   }
   w.layers.reserve(c.num_layers);

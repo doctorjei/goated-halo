@@ -55,6 +55,11 @@ enum class GgmlType : std::uint16_t {
   /// bytes, as the public hgn-spec v1.1.0 lays it out
   /// (src/runtime/quant/q6g64_store.hpp). Sized by RowSizedEncodedBytes.
   kQ6G64 = 67,
+  /// 8-bit floats (sign, 4 exponent bits with bias 7, 3 mantissa bits; no
+  /// infinities or NaNs, 0x7F = 480) times one f32 scale for the whole
+  /// tensor, as the public hgn-spec v1.1.0 lays it out: the codes, zero
+  /// padding to a multiple of 64 bytes, then the scale.
+  kFP8G = 68,
 };
 
 [[nodiscard]] constexpr std::string_view ToString(GgmlType type) noexcept {
@@ -115,6 +120,8 @@ enum class GgmlType : std::uint16_t {
       return "HT4";
     case GgmlType::kQ6G64:
       return "Q6G64";
+    case GgmlType::kFP8G:
+      return "FP8G";
   }
   return "UNKNOWN";
 }
