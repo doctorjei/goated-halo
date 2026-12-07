@@ -39,10 +39,12 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
+
 namespace gufo::models::qwen4exp::rocm {
 namespace {
 
-constexpr int kThreads = 256;
+constexpr int kHtThreads = 256;
 constexpr int kWave = 32;
 constexpr int kTargetWorkgroups = 640;
 // One plan per matrix shape, the same at every token count: a launch's
@@ -262,7 +264,7 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
     }
     __syncthreads();
   }
-  for (int i = threadIdx.x; i < T * 128; i += kThreads) {
+  for (int i = threadIdx.x; i < T * 128; i += kHtThreads) {
     const int t = i / 128, r = i % 128;
     const float s = red[t * 128 + r];
     if (splits == 1)
@@ -277,7 +279,7 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
   if (splits > 1) {
     if (!LastArrival(a.counters + band, static_cast<unsigned>(splits)))
       return;
-    for (int i = threadIdx.x; i < T * 128; i += kThreads) {
+    for (int i = threadIdx.x; i < T * 128; i += kHtThreads) {
       const int t = i / 128, r = i % 128;
       float s = 0.0f;
       for (int p = 0; p < splits; ++p)
@@ -326,7 +328,7 @@ struct GroupPlan {
 };
 
 template<int T>
-__global__ __launch_bounds__(kThreads) void HtGroupKernel(GroupPlan g) {
+__global__ __launch_bounds__(kHtThreads) void HtGroupKernel(GroupPlan g) {
   int mi = 0;
   while (mi + 1 < g.count && static_cast<int>(blockIdx.x) >= g.wg_begin[mi + 1])
     ++mi;
@@ -461,7 +463,28 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
   }
 }
 
+__global__ __launch_bounds__(256) void HtNarrowKernel(
+    const float* __restrict__ x, _Float16* __restrict__ out, std::size_t cols,
+    std::size_t stride, std::size_t count) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i < count)
+    out[(i / cols) * stride + i % cols] = static_cast<_Float16>(x[i]);
+}
+
 }  // namespace
+
+std::size_t HtInputStride(std::size_t m, std::size_t k, std::size_t rows) {
+  return rows >= 1024 && IsSsmOutShape(m, k) ? k + 32 : 0;
+}
+
+void HtNarrowRows(const float* x, void* out, std::size_t rows, std::size_t cols,
+                  std::size_t stride, hipStream_t stream) {
+  const std::size_t count = rows * cols;
+  HtNarrowKernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0,
+                   stream>>>(x, static_cast<_Float16*>(out), cols,
+                             stride == 0 ? cols : stride, count);
+}
 
 std::size_t HtDensePartialFloats(int rows, int cols) {
   const Plan p = PlanFor(rows, cols);
@@ -519,22 +542,22 @@ bool HtDenseGroup(const HtGroupArgs& a, hipStream_t stream) {
   const dim3 grid(static_cast<unsigned>(wg));
   switch (T) {
     case 1:
-      HtGroupKernel<1><<<grid, kThreads, lds, stream>>>(g);
+      HtGroupKernel<1><<<grid, kHtThreads, lds, stream>>>(g);
       break;
     case 2:
-      HtGroupKernel<2><<<grid, kThreads, lds, stream>>>(g);
+      HtGroupKernel<2><<<grid, kHtThreads, lds, stream>>>(g);
       break;
     case 4:
-      HtGroupKernel<4><<<grid, kThreads, lds, stream>>>(g);
+      HtGroupKernel<4><<<grid, kHtThreads, lds, stream>>>(g);
       break;
     case 5:
-      HtGroupKernel<5><<<grid, kThreads, lds, stream>>>(g);
+      HtGroupKernel<5><<<grid, kHtThreads, lds, stream>>>(g);
       break;
     case 6:
-      HtGroupKernel<6><<<grid, kThreads, lds, stream>>>(g);
+      HtGroupKernel<6><<<grid, kHtThreads, lds, stream>>>(g);
       break;
     default:
-      HtGroupKernel<8><<<grid, kThreads, lds, stream>>>(g);
+      HtGroupKernel<8><<<grid, kHtThreads, lds, stream>>>(g);
       break;
   }
   return hipGetLastError() == hipSuccess;

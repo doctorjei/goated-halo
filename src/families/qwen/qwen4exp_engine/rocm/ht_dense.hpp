@@ -65,6 +65,14 @@ bool HtDecodeRotatedF16(const std::uint8_t* codes, const float* su,
                         const float* sv, int rows, int cols, void* out, int ld,
                         hipStream_t stream);
 
+/// The row stride (f16 values) of a wide pass's input rows for an m x k
+/// matrix: the output projections' 12 KiB rows are padded from 1,024 rows,
+/// as the GDN epilogue pads them for DenseF16Gemm; 0 = unpadded.
+std::size_t HtInputStride(std::size_t m, std::size_t k, std::size_t rows);
+/// x ([rows][cols] F32) as F16 rows `stride` values apart (0: cols).
+void HtNarrowRows(const float* x, void* out, std::size_t rows, std::size_t cols,
+                  std::size_t stride, hipStream_t stream);
+
 }  // namespace gufo::models::qwen4exp::rocm
 
 #endif  // GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_HT_DENSE_HPP_

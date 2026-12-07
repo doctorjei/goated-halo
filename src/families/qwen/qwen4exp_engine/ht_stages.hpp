@@ -24,7 +24,7 @@ public:
   /// From this many rows a matrix is decoded for a GEMM: below it the
   /// matrix-vector kernels win (a 32-token prompt ran at 110 tok/s decoded,
   /// 125 tok/s on the kernels).
-  static constexpr std::uint32_t kWideRows = 33;
+  static constexpr std::uint32_t kWideRows = kHalfInputRows;
 
   /// Device scratch for the layers' and output head's HT4 projections;
   /// zero when there are none.

@@ -126,7 +126,8 @@ std::size_t HtProjections::ScratchBytes(const Limits& limits) {
     return 0;
   partial_floats_ = partials;
   counters_ = counters;
-  x16_elems_ = std::size_t{limits.max_batch} * max_cols;
+  // Room for padded rows (HtInputStride).
+  x16_elems_ = std::size_t{limits.max_batch} * (max_cols + 32);
   return Align(counters_ * sizeof(unsigned)) +
          Align(partial_floats_ * sizeof(float)) + Align(w16_elems_ * 2) +
          Align(x16_elems_ * 2);
@@ -154,6 +155,11 @@ bool HtProjections::Run(const StageContext& ctx,
   bool wide = in.rows >= kWideRows && x16_elems_ >= jobs[0].w.cols();
   for (const LinearJob& j : jobs)
     wide = wide && std::size_t{j.w.rows()} * j.w.cols() <= w16_elems_;
+  if (!wide && in.x == nullptr) {
+    if (ctx.error != nullptr)
+      *ctx.error = "HT4 projection without F32 rows on the kernels";
+    return false;
+  }
   return wide ? Wide(ctx, jobs, in) : Narrow(ctx, jobs, in);
 }
 
@@ -203,39 +209,57 @@ bool HtProjections::Narrow(const StageContext& ctx,
 bool HtProjections::Wide(const StageContext& ctx,
                          std::span<const LinearJob> jobs,
                          const LinearInput& in) const {
-  const std::uint32_t cols = jobs[0].w.cols();
-  const std::uint32_t piece =
-      static_cast<std::uint32_t>(x16_elems_ / std::max<std::uint32_t>(cols, 1));
-  auto* x16 = static_cast<__half*>(x16_);
-  const auto narrow = [&](std::uint32_t r0, std::uint32_t rows) {
-    rocm::NarrowActivations(in.x + std::size_t{r0} * cols, x16, false,
-                            std::size_t{rows} * cols, ctx.stream);
+  const auto fail = [&](const char* why) {
+    if (ctx.error != nullptr)
+      *ctx.error = why;
+    return false;
   };
-  // One narrowed input for every job when the pass fits the buffer.
-  const bool once = in.rows <= piece;
-  if (once)
+  const std::uint32_t cols = jobs[0].w.cols();
+  // A producer's F16 rows are read as they are. Otherwise a lone output
+  // projection reads padded rows (off the 12 KiB pitch) on DenseF16Gemm's
+  // strided route, as main's own F16 output projections do.
+  const bool given = in.x_half != nullptr;
+  const std::size_t stride =
+      given              ? in.half_stride
+      : jobs.size() == 1 ? rocm::HtInputStride(jobs[0].w.rows(), cols, in.rows)
+                         : 0;
+  const std::size_t pitch = stride != 0 ? stride : cols;
+  const std::uint32_t piece =
+      given ? in.rows : static_cast<std::uint32_t>(x16_elems_ / pitch);
+  const auto* xh = static_cast<const __half*>(given ? in.x_half : x16_);
+  const auto narrow = [&](std::uint32_t r0, std::uint32_t rows) {
+    const float* src = in.x + std::size_t{r0} * cols;
+    if (stride != 0)
+      rocm::HtNarrowRows(src, x16_, rows, cols, stride, ctx.stream);
+    else
+      rocm::NarrowActivations(src, x16_, false, std::size_t{rows} * cols,
+                              ctx.stream);
+  };
+  // One input for every job when the pass fits the buffer.
+  const bool once = given || in.rows <= piece;
+  if (!given && once)
     narrow(0, in.rows);
   for (const LinearJob& j : jobs) {
     if (j.w.cols() != cols ||
         !rocm::HtDecodeRotatedF16(
             static_cast<const std::uint8_t*>(j.w.data()), State(j.w).su_device,
             State(j.w).sv_device, static_cast<int>(j.w.rows()),
-            static_cast<int>(cols), w16_, static_cast<int>(cols), ctx.stream)) {
-      if (ctx.error != nullptr)
-        *ctx.error = "HT4 decode for a wide pass failed";
-      return false;
-    }
+            static_cast<int>(cols), w16_, static_cast<int>(cols), ctx.stream))
+      return fail("HT4 decode for a wide pass failed");
     for (std::uint32_t r0 = 0; r0 < in.rows; r0 += piece) {
       const std::uint32_t rows = std::min(piece, in.rows - r0);
       if (!once)
         narrow(r0, rows);
-      if (!rocm::UnquantizedF16Gemm(w16_, x16,
-                                    j.out + std::size_t{r0} * j.w.rows(), rows,
-                                    j.w.rows(), cols, ctx.stream)) {
-        if (ctx.error != nullptr)
-          *ctx.error = "HT4 wide GEMM refused";
-        return false;
-      }
+      const __half* x = xh + (once ? std::size_t{r0} * pitch : 0);
+      float* out = j.out + std::size_t{r0} * j.w.rows();
+      const bool ok =
+          stride != 0
+              ? rocm::DenseF16Gemm(rocm::DenseWeights::kF16, w16_, x, out, rows,
+                                   j.w.rows(), cols, ctx.stream, stride)
+              : rocm::UnquantizedF16Gemm(w16_, x, out, rows, j.w.rows(), cols,
+                                         ctx.stream);
+      if (!ok)
+        return fail("HT4 wide GEMM refused");
     }
   }
   return true;

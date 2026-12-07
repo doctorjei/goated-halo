@@ -1116,9 +1116,15 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   const bool tiled = MatrixRows(n_tokens) &&
                      (l.ssm_out.type == GgmlType::kQ8_0 || half_ssm_out) &&
                      n_tokens <= options_.max_batch;
-  const bool half_output = tiled && c.MatchGeometry().has_value() &&
-                           l.ssm_out.rows == c.hidden_size &&
-                           l.ssm_out.cols == heads.SsmValueDim();
+  // An encoded output projection (a stage's format) on a wide pass takes the
+  // epilogue's F16 rows too (LinearInput::x_half).
+  const bool half_staged = project_output &&
+                           l.ssm_out.format_state != nullptr &&
+                           n_tokens >= ext::qwen::qwen4exp::kHalfInputRows &&
+                           n_tokens <= options_.max_batch;
+  const bool half_output =
+      (tiled || half_staged) && c.MatchGeometry().has_value() &&
+      l.ssm_out.rows == c.hidden_size && l.ssm_out.cols == heads.SsmValueDim();
   auto* out_half =
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
@@ -1149,6 +1155,12 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   z_join.event = nullptr;  // GatedDeltaNet waited for the Z rows
   if (!project_output) {
     return true;
+  }
+  if (half_output && half_staged) [[unlikely]] {
+    ext::qwen::qwen4exp::LinearInput in{nullptr, n_tokens, 1, nullptr};
+    in.x_half = out_half;
+    in.half_stride = half_stride;
+    return StageLinear(l.ssm_out, in, out, n_tokens, error_msg);
   }
   if (half_output) {
     if (!DenseF16Gemm(WeightsOf(l.ssm_out), l.ssm_out.data, out_half, out,
