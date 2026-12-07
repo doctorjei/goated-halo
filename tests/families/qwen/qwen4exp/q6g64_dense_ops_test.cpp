@@ -184,8 +184,8 @@ int main() {
     (void)hipFree(m.d);
   }
 
-  {
-    Mat m = MakeMat(320, 10240, rng);
+  for (const auto& sh : shapes) {
+    Mat m = MakeMat(sh[0], sh[1], rng);
     const auto x = RandomRows(8, m.cols, rng);
     float* dx = Up(x);
     const auto batch = Run(m, dx, 8);
@@ -195,8 +195,10 @@ int main() {
       for (std::size_t i = 0; i < part.size(); ++i)
         differ += part[i] != batch[i];
     }
-    Check(differ == 0, "batches of 1..7 rows equal the batch of 8 bit for bit",
-          differ);
+    std::snprintf(what, sizeof(what),
+                  "rows=%d cols=%d: batches of 1..7 equal the batch of 8",
+                  m.rows, m.cols);
+    Check(differ == 0, what, differ);
     (void)hipFree(dx);
     (void)hipFree(m.d);
   }
