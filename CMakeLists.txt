@@ -695,6 +695,13 @@ if (ENGINE_ENABLE_HIP AND GUFO_BUILD_TOOLS)
   target_link_libraries(wmma_layout_test PRIVATE gufo_core hip::device)
 endif()
 
+# The HT4 encoder tool (tools/ht4, driven by tools/ht4/quantize.py). Linux
+# only: it loads an optional search library with dlopen. Not installed.
+if (NOT WIN32)
+  add_executable(ht4_encode EXCLUDE_FROM_ALL tools/ht4/ht4_encode.cpp)
+  target_link_libraries(ht4_encode PRIVATE gufo_core ${CMAKE_DL_LIBS})
+endif()
+
 install(TARGETS gufo DESTINATION bin)
 install(FILES
   tests/fixtures/eval/antirez-ds4.json
