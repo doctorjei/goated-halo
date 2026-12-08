@@ -577,4 +577,29 @@ bool HtDecodeRotatedF16(const std::uint8_t* codes, const float* su,
   return hipGetLastError() == hipSuccess;
 }
 
+namespace {
+__global__ void ColumnSquaresKernel(const float* x, const __half* xh,
+                                    std::size_t stride, std::uint32_t rows,
+                                    std::uint32_t cols, float* acc) {
+  const std::uint32_t c = blockIdx.x * 256 + threadIdx.x;
+  if (c >= cols)
+    return;
+  float s = 0.0F;
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    const float v = x != nullptr ? x[std::size_t{r} * cols + c]
+                                 : __half2float(xh[std::size_t{r} * stride + c]);
+    s += v * v;
+  }
+  acc[c] += s;
+}
+}  // namespace
+
+void HtColumnSquares(const float* x, const void* xh, std::size_t stride,
+                     std::uint32_t rows, std::uint32_t cols, float* acc,
+                     hipStream_t stream) {
+  hipLaunchKernelGGL(ColumnSquaresKernel, dim3((cols + 255) / 256), dim3(256),
+                     0, stream, x, static_cast<const __half*>(xh),
+                     stride != 0 ? stride : cols, rows, cols, acc);
+}
+
 }  // namespace gufo::models::qwen4exp::rocm

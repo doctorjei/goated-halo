@@ -86,6 +86,7 @@ struct Binder {
                    .sv = Get(base + "_rot.sv", rows, 1, 1, f16)};
     if (!ok || encoded == nullptr)
       return nullptr;
+    r.name = name;
     return &encoded->emplace_back(r);
   }
 

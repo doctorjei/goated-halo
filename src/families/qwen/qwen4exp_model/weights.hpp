@@ -176,6 +176,7 @@ struct EncodedDense {
   TensorRef sv;  ///< f16 [rows]
   const float* su_device{nullptr};
   const float* sv_device{nullptr};
+  std::string name;  ///< SCRATCH (calibration statistics)
 };
 
 struct ModelWeights {

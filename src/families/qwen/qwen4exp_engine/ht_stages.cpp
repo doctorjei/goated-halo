@@ -3,6 +3,9 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -197,9 +200,65 @@ void HtProjections::Attach(void* scratch) noexcept {
   x16_ = p;
 }
 
+namespace {
+// SCRATCH (calibration): per-column sums of squares of each HT4 projection's
+// input, written at exit to $GUFO_SCRATCH_ACTSTATS as records of
+// [u32 name length][name][u32 cols][u64 rows][cols f32 mean squares].
+struct ColumnStats {
+  float* acc{nullptr};
+  std::uint32_t cols{0};
+  std::uint64_t rows{0};
+};
+std::map<std::string, ColumnStats>& Stats() {
+  static std::map<std::string, ColumnStats> stats;
+  return stats;
+}
+void DumpStats() {
+  const char* path = std::getenv("GUFO_SCRATCH_ACTSTATS");
+  std::FILE* f = path != nullptr ? std::fopen(path, "wb") : nullptr;
+  if (f == nullptr)
+    return;
+  (void)hipDeviceSynchronize();
+  for (const auto& [name, s] : Stats()) {
+    std::vector<float> h(s.cols);
+    (void)hipMemcpy(h.data(), s.acc, s.cols * sizeof(float),
+                    hipMemcpyDeviceToHost);
+    for (float& v : h)
+      v = s.rows != 0 ? v / static_cast<float>(s.rows) : 0.0F;
+    const auto n = static_cast<std::uint32_t>(name.size());
+    std::fwrite(&n, 4, 1, f);
+    std::fwrite(name.data(), 1, n, f);
+    std::fwrite(&s.cols, 4, 1, f);
+    std::fwrite(&s.rows, 8, 1, f);
+    std::fwrite(h.data(), 4, h.size(), f);
+  }
+  std::fclose(f);
+  std::fprintf(stderr, "activation statistics: %zu tensors -> %s\n",
+               Stats().size(), path);
+}
+void RecordStats(const LinearJob& j, const LinearInput& in,
+                 hipStream_t stream) {
+  const std::string& name = State(j.w).name;
+  ColumnStats& s = Stats()[name];
+  if (s.acc == nullptr) {
+    if (Stats().size() == 1)
+      std::atexit(DumpStats);
+    s.cols = j.w.cols();
+    (void)hipMalloc(&s.acc, s.cols * sizeof(float));
+    (void)hipMemsetAsync(s.acc, 0, s.cols * sizeof(float), stream);
+  }
+  rocm::HtColumnSquares(in.x, in.x != nullptr ? nullptr : in.x_half,
+                        in.half_stride, in.rows, s.cols, s.acc, stream);
+  s.rows += in.rows;
+}
+}  // namespace
+
 bool HtProjections::Run(const StageContext& ctx,
                         std::span<const LinearJob> jobs,
                         const LinearInput& in) const {
+  if (std::getenv("GUFO_SCRATCH_ACTSTATS") != nullptr && in.ids == nullptr)
+    for (const LinearJob& j : jobs)
+      RecordStats(j, in, ctx.stream);
   if (in.ids != nullptr || in.slots != 1 || counter_words_ == nullptr) {
     if (ctx.error != nullptr)
       *ctx.error = "HT4 projections are dense and need their scratch";
