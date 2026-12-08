@@ -91,6 +91,22 @@ def main():
         r = subprocess.run(run_j, capture_output=True, text=True)
         check(r.returncode == 0 and (t / "j.gguf").read_bytes() == (t / "h.gguf").read_bytes(),
               "--jobs 2 writes the same patch")
+        # --reference-*: against the same tensor the errors are unchanged;
+        # against a scaled copy they are larger.
+        idx = quantize.read_index(t / "src.gguf")
+        (rc, rr), ty, off = idx["a.weight"]
+        base = [encoder, "--file", str(t / "src.gguf"), "--offset", str(off), "--type", quantize.TYPES[ty],
+                "--cols", str(rc), "--rows", str(rr), "--seed", "3", "--out", str(t / "r"), "--threads", "2"]
+        ref = ["--reference-file", str(t / "src.gguf"), "--reference-offset", str(off),
+               "--reference-type", quantize.TYPES[ty]]
+        plain = subprocess.run(base, capture_output=True, text=True).stdout
+        same = subprocess.run(base + ref, capture_output=True, text=True).stdout
+        check(plain != "" and plain == same, "--reference with the same tensor gives the same errors")
+        _, ty_b, off_b = idx["b.weight"]  # same element count, other values
+        other = subprocess.run(base + ["--reference-file", str(t / "src.gguf"), "--reference-offset", str(off_b),
+                                      "--reference-type", quantize.TYPES[ty_b]], capture_output=True, text=True).stdout
+        err = lambda out: float(dict(zip(out.split()[0::2], out.split()[1::2]))["rel_mse"])
+        check(other != "" and err(other) > 10 * err(plain), "--reference with another tensor reports its larger error")
     print("ALL PASS" if failures == 0 else "FAILURES")
     return 1 if failures else 0
 

@@ -7,6 +7,7 @@
 //              [--col-weights W.f32 [--weight-exponent A] [--clamp LO,HI]]
 //              [--hessian H.f32 | --hessian-upper U.f32]
 //              [--damp D] [--chunk-rows R] [--no-refit]
+//              [--reference-file F2 --reference-offset O2 --reference-type T2]
 //
 // Reads the tensor's bytes at O in F and writes PREFIX.payload (rows * cols / 2
 // bytes), PREFIX.su (cols f16) and PREFIX.sv (rows f16), then prints the
@@ -30,6 +31,9 @@
 // diagonal damping as a fraction of its mean (0.01), --chunk-rows the rows
 // encoded together (8192), --no-refit keeps the initial row scales.
 // --hessian-upper reads only the upper triangle (row-major, i <= j).
+//
+// --reference-* reports the errors against another copy of the same matrix,
+// such as BF16 weights when the encode read a Q8_0 copy.
 #include <dlfcn.h>
 
 #include <algorithm>
@@ -101,7 +105,9 @@ bool Write(const std::string& path, const T* data, std::size_t count) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string file, type, out, lib, weights_path, hessian_path;
+  std::string file, type, out, lib, weights_path, hessian_path, ref_file,
+      ref_type;
+  std::uint64_t ref_offset = 0;
   bool hessian_upper = false;
   double weight_exponent = 1.0, clamp_low = 0.05, clamp_high = 20.0;
   gufo::quant::Ht4LdlqOptions ldlq;
@@ -152,7 +158,13 @@ int main(int argc, char** argv) {
     } else if (k == "--hessian" || k == "--hessian-upper") {
       hessian_path = v;
       hessian_upper = k == "--hessian-upper";
-    } else if (k == "--damp")
+    } else if (k == "--reference-file")
+      ref_file = v;
+    else if (k == "--reference-offset")
+      ref_offset = std::stoull(v);
+    else if (k == "--reference-type")
+      ref_type = v;
+    else if (k == "--damp")
       ldlq.damp = std::stof(v);
     else if (k == "--chunk-rows")
       ldlq.chunk_rows = static_cast<std::uint32_t>(std::stoul(v));
@@ -284,6 +296,20 @@ int main(int argc, char** argv) {
                               back.data(), &error, threads)) {
     std::fprintf(stderr, "decode failed: %s\n", error.c_str());
     return 1;
+  }
+  // --reference-*: report the errors against another copy of the matrix
+  // (say BF16 weights when the encode read a Q8_0 copy).
+  if (!ref_file.empty()) {
+    std::vector<std::uint8_t> ref(Bytes(ref_type, count));
+    std::ifstream f(ref_file, std::ios::binary);
+    f.seekg(static_cast<std::streamoff>(ref_offset));
+    f.read(reinterpret_cast<char*>(ref.data()),
+           static_cast<std::streamsize>(ref.size()));
+    if (ref.empty() || !f) {
+      std::fprintf(stderr, "short read from %s\n", ref_file.c_str());
+      return 1;
+    }
+    Values(ref, ref_type, count, w.data());
   }
   double se = 0, ss = 0, wse = 0, wss = 0;
   for (std::size_t i = 0; i < count; ++i) {
