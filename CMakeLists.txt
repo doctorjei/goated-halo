@@ -433,6 +433,15 @@ add_library(gufo_core STATIC
   src/runtime/quant/q6g64_store.cpp
   src/formats/audio_decode/cpp/audio.cpp
 )
+# ggml's Q6_K reference quantizer: same f32 steps as ggml, so no FMA contraction
+# (the source's clang pragma covers clang only).
+if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
+  set_property(SOURCE src/runtime/quant/ggml_quantize.cpp
+    APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+elseif (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  set_property(SOURCE src/runtime/quant/ggml_quantize.cpp
+    APPEND PROPERTY COMPILE_OPTIONS /clang:-ffp-contract=off)
+endif()
 target_include_directories(gufo_core PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(gufo_core PUBLIC gufo_platform gufo_npu ICU::uc ICU::i18n
   Threads::Threads gufo_json gufo_safetensors gufo_rust PkgConfig::WEBP)
