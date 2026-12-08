@@ -1,10 +1,37 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
 
 namespace gufo::models::qwen4exp::rocm {
 
 // Executor's passes: running and capturing a forward pass, rollback,
 // snapshots and the MTP verification passes.
+
+
+namespace {
+// SCRATCH (MTP investigation): GUFO_SCRATCH_LAYERDUMP=FILE appends, for every
+// decode pass, [layer tag rows start_pos cols] and rows x cols f32 of a
+// buffer (tag 0: attention mixer output, 1: attention/linear block output,
+// 2: FFN mixer output). Decode graphs must be off (GUFO_SCRATCH_NO_GRAPHS).
+void ScratchDump(hipStream_t stream, const float* d, std::uint32_t layer,
+                 std::uint32_t tag, std::uint32_t rows, std::uint32_t start,
+                 std::uint32_t cols) {
+  static const char* path = std::getenv("GUFO_SCRATCH_LAYERDUMP");
+  if (path == nullptr)
+    return;
+  std::vector<float> h(std::size_t{rows} * cols);
+  (void)hipStreamSynchronize(stream);
+  (void)hipMemcpy(h.data(), d, h.size() * sizeof(float), hipMemcpyDeviceToHost);
+  if (std::FILE* f = std::fopen(path, "ab")) {
+    const std::uint32_t head[5] = {layer, tag, rows, start, cols};
+    std::fwrite(head, sizeof(head), 1, f);
+    std::fwrite(h.data(), sizeof(float), h.size(), f);
+    std::fclose(f);
+  }
+}
+}  // namespace
 
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& pass, std::string* error_msg,
@@ -629,6 +656,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     mix_next_ = nullptr;
     if (!mixed_ok)
       return false;
+    if (!prefill_phase)
+      ScratchDump(stream_, s_.mixed, il, 0, n, start_pos, c.hidden_size);
     // The mixer settled the residual (a decode pass's last combine runs in
     // it): the drafter's features of this layer's input.
     if (dflash2())
@@ -658,6 +687,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
 
+    if (!prefill_phase)
+      ScratchDump(stream_, s_.block_out, il, 1, n, start_pos, c.hidden_size);
     const float* next_norm =
         il + 1 < c.num_layers
             ? (c.IsPleLayer(il + 1) ? nullptr
@@ -689,6 +720,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       const bool mixed_ok = HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject,
                                   rows, error_msg, false, no_f32);
       mix_next_ = nullptr;
+      if (mixed_ok && !prefill_phase)
+        ScratchDump(stream_, s_.mixed, il, 2, rows, start_pos, c.hidden_size);
       // A decode pass's MoE epilogue runs in the next layer's fused mixer
       // when the combine below joins it.
       moe_defer_ok_ = !prefill_phase && next_norm != nullptr &&

@@ -973,7 +973,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       return nullptr;
     const std::uint32_t hooks = e->stages_->Hooks();
     e->prompt_layer_hook_ = (hooks & fn::kPromptLayers) != 0;
-    e->allow_decode_graphs_ = (hooks & fn::kNoDecodeGraphs) == 0;
+    // SCRATCH (MTP investigation): GUFO_SCRATCH_NO_GRAPHS runs decode passes eagerly.
+    e->allow_decode_graphs_ = (hooks & fn::kNoDecodeGraphs) == 0 &&
+                              std::getenv("GUFO_SCRATCH_NO_GRAPHS") == nullptr;
     e->allow_decode_overlap_ = (hooks & fn::kNoDecodeOverlap) == 0;
     e->reduce_output_hook_ = (hooks & fn::kReduceOutputs) != 0;
     if (e->prompt_layer_hook_)
