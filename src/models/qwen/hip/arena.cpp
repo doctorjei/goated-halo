@@ -632,7 +632,13 @@ std::size_t QwenGpuArena::SnapshotPayloadBytes(
       2 * QwenKvRowBytes(policy_.kv_cache_storage,
                          static_cast<std::size_t>(config_.num_key_value_heads) *
                              config_.head_dim));
-  return GetMemoryUsage().request_state_bytes - unused;
+  // A snapshot copies bytes, not pages: request_state_bytes counts the K/V in
+  // whole pages where state is demand-mapped (#1668), so size it exactly here.
+  const std::size_t state =
+      CheckedSum(DeclareState(config_, max_context_, policy_)
+                     .ContextBytes(gufo::mem::StateBytes::kSize),
+                 RecurrentStateBytes(config_, policy_));
+  return state - unused;
 }
 
 void CopyKvRows(void* destination, std::size_t dst_pitch, const void* source,

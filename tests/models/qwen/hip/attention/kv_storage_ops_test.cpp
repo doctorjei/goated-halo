@@ -170,8 +170,13 @@ void TestCanonicalMemoryAccountingAndSnapshot() {
                                   config.head_dim;
   const std::size_t duplicate_bytes =
       kv_elements * (sizeof(float) - sizeof(std::uint16_t));
-  Expect(fp32_usage.request_state_bytes - fp16_usage.request_state_bytes ==
-             duplicate_bytes,
+  // Exact bytes: request_state_bytes counts whole pages where state is
+  // demand-mapped (#1668), which this page-boundary context would round.
+  const auto exact_kv_bytes = [&](QwenExecutionPolicy policy) {
+    return QwenGpuArena::DeclareState(config, context, policy)
+        .ContextBytes(gufo::mem::StateBytes::kSize);
+  };
+  Expect(exact_kv_bytes(fp32) - exact_kv_bytes(fp16) == duplicate_bytes,
          "FP16-only accounting must remove exactly the duplicate KV bytes");
   Expect(
       fp32_usage.temporary_scratch_bytes == fp16_usage.temporary_scratch_bytes,
