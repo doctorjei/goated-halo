@@ -284,6 +284,22 @@ target_link_libraries(qwen4exp_attention_ops_test PRIVATE
 add_executable(qwen4exp_dense_gemm_bench EXCLUDE_FROM_ALL dense_gemm_bench.cpp)
 target_link_libraries(qwen4exp_dense_gemm_bench PRIVATE qwen4exp_test_hip)
 
+# Scratch (not for upstream): F16-weight tile plans of the fused SSM input and
+# attention QKV projections. f16_tile_sweep_kernels.hip.cpp compiles its own
+# copy of kernels_gemm.hip.cpp (the kernel template lives only there), so it
+# takes the engine's HIP flags; the copy defines every symbol of the engine's
+# kernels_gemm object, which the linker then never pulls from the archive.
+add_executable(qwen4exp_f16_tile_sweep_bench EXCLUDE_FROM_ALL
+  f16_tile_sweep_bench.cpp
+  f16_tile_sweep_kernels.hip.cpp)
+set_source_files_properties(f16_tile_sweep_kernels.hip.cpp PROPERTIES
+  LANGUAGE HIP)
+target_include_directories(qwen4exp_f16_tile_sweep_bench PRIVATE
+  ${PROJECT_SOURCE_DIR})
+target_compile_options(qwen4exp_f16_tile_sweep_bench PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-command-line-argument>)
+target_link_libraries(qwen4exp_f16_tile_sweep_bench PRIVATE qwen4exp_test_hip)
+
 add_executable(qwen4exp_hc_mix_bench EXCLUDE_FROM_ALL hc_mix_bench.cpp)
 target_link_libraries(qwen4exp_hc_mix_bench PRIVATE qwen4exp_test_hip)
 
