@@ -1,8 +1,8 @@
 // Q6G64 projections on the GPU (rocm/q6g64_dense.hpp) against the CPU
 // decoder (src/runtime/quant/q6g64_store.hpp) on random payloads: the
 // matrix-vector kernel at 1..8 token rows, verify batches bit for bit equal
-// to single tokens, the f16 decode of wide passes, and a corrupted payload as
-// a negative control.
+// to single tokens (each row in every slot), the f16 decode of wide passes,
+// and a corrupted payload as a negative control.
 
 #include <hip/hip_runtime.h>
 
@@ -199,6 +199,19 @@ int main() {
                   "rows=%d cols=%d: batches of 1..7 equal the batch of 8",
                   m.rows, m.cols);
     Check(differ == 0, what, differ);
+    // Each row of the batch equals that row run alone (token slot 0), as a
+    // decode step computes it.
+    int slot_differ = 0;
+    for (int i = 0; i < 8; ++i) {
+      const auto one = Run(m, dx + static_cast<std::size_t>(i) * m.cols, 1);
+      for (int r = 0; r < m.rows; ++r)
+        slot_differ +=
+            one[r] != batch[static_cast<std::size_t>(i) * m.rows + r];
+    }
+    std::snprintf(what, sizeof(what),
+                  "rows=%d cols=%d: each batch row equals the row alone",
+                  m.rows, m.cols);
+    Check(slot_differ == 0, what, slot_differ);
     (void)hipFree(dx);
     (void)hipFree(m.d);
   }
