@@ -69,6 +69,13 @@ Built-in formats:
   `default_rng([seed, layer])` as `tools/i4r128/quantize.py` drew them, and
   the output gets `<arch>.experts.rotation = hadamard128`. The bytes equal
   `quantize.py`'s for the same inputs, seed and layers.
+- `q6_k`: GGML Q6_K (`src/runtime/quant/ggml_quantize.hpp`), ggml's
+  reference quantizer `quantize_row_q6_K_ref` without an importance matrix,
+  no options. A row (ne0) must be a multiple of 256 values; other tensors are
+  refused. The relative RMS error is about 0.018
+  on Gaussian weights, and `--check` fails above 0.05. For example a Q6_K head
+  from a BF16 source onto a base:
+  `output\.weight  q6_k  from=src` before `.* copy`.
 
 - `ht4patch`: a tensor already encoded as HT4
   (`src/runtime/quant/ht4_store.hpp`), taken from a patch input such as
@@ -155,11 +162,14 @@ python3 tools/convert/test_recipe.py
 GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_convert.py
 GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_i4r128.py
 GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_encoders.py
+GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_q6_k.py
 python3 tools/convert/test_ht4patch.py
 ```
 
 `test_encoders.py` needs the real worker: it checks the fp8g bytes, the
 side file, and a run resumed within its second pass.
+`test_q6_k.py` needs it too: the q6_k bytes equal a Python port of ggml's
+reference quantizer, and the decode error is checked.
 
 `test_convert.py` runs on synthetic GGUFs with a stand-in worker; with
 `GUFO_CONVERT_ENCODER` set it also checks that the real worker writes the

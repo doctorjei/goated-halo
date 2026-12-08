@@ -426,6 +426,7 @@ add_library(gufo_core STATIC
   src/runtime/quant/fp8g_store.cpp
   src/runtime/quant/ggml_dequant.cpp
   src/runtime/quant/ggml_gemm.cpp
+  src/runtime/quant/ggml_quantize.cpp
   src/runtime/quant/ht4_store.cpp
   src/runtime/quant/i4r128_store.cpp
   src/runtime/quant/i4r_rotation.cpp
@@ -1878,6 +1879,11 @@ endfunction()
 
   add_test(NAME ggml_gemm_parity_test COMMAND ggml_gemm_parity_test)
   set_tests_properties(ggml_gemm_parity_test PROPERTIES LABELS "cpu;core;quant")
+
+  add_executable(ggml_quantize_test tests/runtime/quant/ggml_quantize_test.cpp)
+  target_link_libraries(ggml_quantize_test PRIVATE gufo_core)
+  add_test(NAME ggml_quantize_test COMMAND ggml_quantize_test)
+  set_tests_properties(ggml_quantize_test PROPERTIES LABELS "cpu;core;quant")
 
   add_executable(fp8g_store_test tests/runtime/quant/fp8g_store_test.cpp)
   target_link_libraries(fp8g_store_test PRIVATE gufo_core)
