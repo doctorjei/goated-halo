@@ -135,6 +135,10 @@ set_tests_properties(qwen4exp.ht_dense_ops PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
 add_dependencies(qwen4exp_tests qwen4exp_ht_dense_ops_test)
 
+add_executable(qwen4exp_q6g64_real_check EXCLUDE_FROM_ALL q6g64_real_check.cpp)
+target_include_directories(qwen4exp_q6g64_real_check PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_q6g64_real_check PRIVATE qwen4exp_test_hip gufo_core)
+
 add_executable(qwen4exp_q6g64_dense_ops_test q6g64_dense_ops_test.cpp)
 target_include_directories(qwen4exp_q6g64_dense_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_q6g64_dense_ops_test PRIVATE qwen4exp_test_hip gufo_core)
