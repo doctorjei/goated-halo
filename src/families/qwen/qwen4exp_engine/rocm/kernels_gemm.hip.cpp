@@ -83,8 +83,13 @@ __device__ __forceinline__ unsigned RasterGroupTokens(std::size_t m,
   return m * (k / 32) * block_bytes <= (std::size_t{8} << 20) ? 256U : 1024U;
 }
 
+// SCRATCH (bench only): nonzero overrides every raster group size.
+__device__ unsigned g_scratch_group_tokens = 0;
+
 template<int BN>
 __device__ __forceinline__ RasterTile GroupedRasterTile(unsigned group_tokens) {
+  if (g_scratch_group_tokens != 0)
+    group_tokens = g_scratch_group_tokens;
   const unsigned group_tiles = max(1U, group_tokens / BN);
   const unsigned per_group = group_tiles * gridDim.y;
   const unsigned linear = (blockIdx.y * gridDim.x) + blockIdx.x;
@@ -1765,9 +1770,50 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
                          pad_bounds, rows_in, rows_out, swiglu_gate, out,
                          out_half, m, k);
       return true;
+    case 10:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 64, 2, 4, 2, 1, false, false, false, true>),
+          dim3((batch + 63) / 64, (m + 127) / 128), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 11:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 64, 1, 4, 2, 1, false, false, false, true>),
+          dim3((batch + 63) / 64, (m + 127) / 128), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 12:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 64, 4, 4, 2, 1, false, false, false, true>),
+          dim3((batch + 63) / 64, (m + 127) / 128), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 13:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<64, 128, 2, 2, 4, 1, false, false, false, true>),
+          dim3((batch + 127) / 128, (m + 63) / 64), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 14:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<64, 64, 2, 2, 4, 1, false, false, false, true>),
+          dim3((batch + 63) / 64, (m + 63) / 64), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 15:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 64, 2, 2, 4, 1, false, false, false, true>),
+          dim3((batch + 63) / 64, (m + 127) / 128), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
     default:
       return false;
   }
+}
+
+void ScratchSetRasterGroup(unsigned tokens) {
+  (void)hipMemcpyToSymbol(HIP_SYMBOL(g_scratch_group_tokens), &tokens,
+                          sizeof(tokens));
 }
 
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
