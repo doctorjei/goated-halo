@@ -69,6 +69,28 @@ def main():
         r = subprocess.run(run, capture_output=True, text=True)
         check(r.returncode == 0 and "rel_mse" not in r.stdout and (t / "p.gguf").read_bytes() == before,
               "a rerun reuses finished tensors and writes the same patch")
+        # A Hessian for a.weight: identity plus a rank-one term (positive
+        # definite), stored as the upper triangle.
+        rng = random.Random(9)
+        v = [rng.uniform(-1, 1) * (3.0 if c % 7 == 0 else 1.0) for c in range(cols)]
+        tri = [(1.0 if i == j else 0.0) + v[i] * v[j] for i in range(cols) for j in range(i, cols)]
+        rec = struct.pack("<I", 1) + struct.pack("<I", 8) + b"a.weight" + struct.pack("<IQ", cols, 100)
+        (t / "h.bin").write_bytes(rec + struct.pack(f"<{len(tri)}f", *tri))
+        run_h = [sys.executable, str(HERE / "quantize.py"), "--source", str(t / "src.gguf"), "--out", str(t / "h.gguf"),
+                 "--encoder", encoder, "--work", str(t / "wh"), "--threads", "2", "--hessians", str(t / "h.bin"),
+                 "--damp", "0.01", "--chunk-rows", "128"]
+        r = subprocess.run(run_h, capture_output=True, text=True)
+        check(r.returncode == 0, "quantize.py runs with --hessians")
+        errs = {l.split("\t")[0]: l.split("\t") for l in (t / "wh" / "errors.tsv").read_text().splitlines()}
+        check(errs["a.weight"][5] == "ldlq" and 0 <= float(errs["a.weight"][6]) < 0.01,
+              "the listed tensor is LDLQ-encoded with a small output error")
+        check(errs["b.weight"][5] == "plain", "other tensors stay plain")
+        check(not list((t / "wh").glob("*.hessian")), "temporary Hessian files are removed")
+        run_j = [x if x != str(t / "wh") else str(t / "wj") for x in run_h]
+        run_j = [x if x != str(t / "h.gguf") else str(t / "j.gguf") for x in run_j] + ["--jobs", "2"]
+        r = subprocess.run(run_j, capture_output=True, text=True)
+        check(r.returncode == 0 and (t / "j.gguf").read_bytes() == (t / "h.gguf").read_bytes(),
+              "--jobs 2 writes the same patch")
     print("ALL PASS" if failures == 0 else "FAILURES")
     return 1 if failures else 0
 
