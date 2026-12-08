@@ -410,10 +410,16 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  // A plain session: a speculative one needs a loaded drafter, which the
+  // probe refuses with I4R128 experts. GUFO_SCRATCH_VERIFY_MODE=verify runs
+  // the chunks as kVerify passes anyway; otherwise kDecode passes of K rows
+  // (the same row-width routes, without the rollback bookkeeping).
+  const bool verify_mode = [] {
+    const char* v = std::getenv("GUFO_SCRATCH_VERIFY_MODE");
+    return v != nullptr && std::string(v) == "verify";
+  }();
   auto session = executor->CreateSession(
-      verify_chunk > 1 ? gufo::core::SessionMode::kSpeculative
-                       : gufo::core::SessionMode::kAutoregressive,
-      context, &error);
+      gufo::core::SessionMode::kAutoregressive, context, &error);
   if (!session) {
     std::fprintf(stderr, "session failed: %s\n", error.c_str());
     return 1;
@@ -524,8 +530,9 @@ int main(int argc, char** argv) {
               *session,
               std::span<const std::int32_t>(continuation.data() + at, k), k,
               row.data(),
-              verify_chunk > 1 ? q::rocm::Executor::ForwardMode::kVerify
-                               : q::rocm::Executor::ForwardMode::kDecode,
+              verify_chunk > 1 && verify_mode
+                  ? q::rocm::Executor::ForwardMode::kVerify
+                  : q::rocm::Executor::ForwardMode::kDecode,
               &error)) {
         std::fprintf(stderr, "decode failed: %s\n", error.c_str());
         return 1;
