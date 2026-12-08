@@ -585,6 +585,35 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            bool embeddings_ready) const {
   UseYarn(session);
   const Config& c = config();
+  // SCRATCH (calibration only, not for upstream). With
+  // GUFO_SCRATCH_STOCK_HESSIANS=FILE every trunk prefill pass adds X^T X of
+  // the inputs of the dense projections an HT4 encode of a stock model
+  // targets, whatever format they are stored in, and FILE gets them at exit
+  // as GUFO_SCRATCH_HESSIANS records (tools/ht4/quantize.py --hessians), one
+  // per distinct input, named after the GGUF tensors reading it: per layer
+  // the attention mixer output (attn_qkv_gate, attn_qkv, attn_gate; or
+  // attn_q/k/v and indexer.q_proj/k_proj), ssm_out or attn_output, the FFN
+  // mixer output (ffn_gate_shexp, ffn_up_shexp) and ffn_down_shexp; plus the
+  // head's input (output.weight). Wide-route inputs the stock path keeps only
+  // as F16 rows are read as those rows. Every prefill pass must request all
+  // of its rows' logits (gpu_probe --nll): otherwise the last layer skips
+  // rows, so the pass fails. Speculative, MTP, draft and decode passes record
+  // nothing. Qwen4-35B-A3B: 161 records, 2,043,337,663 bytes of file and
+  // 3.8 GiB of device accumulators. The hook only reads activations, so
+  // logits should not change.
+  static const bool kCalibrate =
+      std::getenv("GUFO_SCRATCH_STOCK_HESSIANS") != nullptr;
+  const bool calib = kCalibrate && prefill_phase && !speculative;
+  if (calib && n_logits != n) {
+    AssignError(error_msg,
+                "GUFO_SCRATCH_STOCK_HESSIANS needs every row's "
+                "logits in each prefill pass");
+    return false;
+  }
+  struct CalibScope {
+    int& il;
+    ~CalibScope() { il = -1; }
+  } calib_scope{calib_il_};
   if (first_layer == 0) {
     if (!Check(hipMemcpyAsync(session.control_, control_host_,
                               sizeof(Session::Control), hipMemcpyHostToDevice,
@@ -613,6 +642,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         !PromptLayer(il, n, &view, error_msg))
       return false;
     const DeviceLayer& l = *view;
+    calib_il_ = calib ? static_cast<int>(il) : -1;
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, speculative, error_msg,
                                  embeddings_ready, checkpoints)) {
       return false;
@@ -629,6 +659,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     mix_next_ = nullptr;
     if (!mixed_ok)
       return false;
+    if (calib_il_ >= 0) {
+      if (l.linear)
+        CalibMixed({"attn_qkv_gate", "attn_qkv", "attn_gate"}, n, half_only);
+      else
+        CalibMixed(
+            {"attn_q", "attn_k", "attn_v", "indexer.q_proj", "indexer.k_proj"},
+            n, half_only);
+    }
     // The mixer settled the residual (a decode pass's last combine runs in
     // it): the drafter's features of this layer's input.
     if (dflash2())
@@ -689,6 +727,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       const bool mixed_ok = HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject,
                                   rows, error_msg, false, no_f32);
       mix_next_ = nullptr;
+      if (mixed_ok && calib_il_ >= 0)
+        CalibMixed({"ffn_gate_shexp", "ffn_up_shexp"}, rows, no_f32);
       // A decode pass's MoE epilogue runs in the next layer's fused mixer
       // when the combine below joins it.
       moe_defer_ok_ = !prefill_phase && next_norm != nullptr &&
@@ -750,6 +790,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
     normed = next_norm != nullptr;
+    calib_il_ = -1;  // the layer hook below may run other passes
     // A pass whose n-gram rows were not prefetched (a prompt's first) waits
     // for the table read at the PLE layer: yield right after it as well.
     if (hook_ && prefill_phase && il + 1 < c.num_layers &&
@@ -805,8 +846,13 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const std::size_t skip = static_cast<std::size_t>(n - n_logits);
     const DeviceMixer& head = model_->hc_head();
     if (!HcMix(head, s_.res + skip * c.HcDim(), false, s_.mixed, nullptr,
-               n_logits, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg)) {
+               n_logits, error_msg)) {
+      return false;
+    }
+    if (calib)
+      CalibGram({"output"}, s_.mixed, nullptr, 0, n_logits, c.hidden_size,
+                true);
+    if (!Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg)) {
       return false;
     }
     if (download_logits &&

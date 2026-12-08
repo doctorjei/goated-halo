@@ -1,5 +1,6 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/ht_dense.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -1175,6 +1176,15 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   if (!project_output) {
     return true;
   }
+  if (calib_il_ >= 0) {
+    // SCRATCH (calibration): the output projection's input rows.
+    if (tiled && !half_output) {
+      AssignError(error_msg, "stock Hessians: SSM output only as Q8 tiles");
+      return false;
+    }
+    CalibGram({"ssm_out"}, half_output ? nullptr : s_.gdn_out, out_half,
+              half_stride, n_tokens, value_dim);
+  }
   if (half_output && half_staged) [[unlikely]] {
     ext::qwen::qwen4exp::LinearInput in{nullptr, n_tokens, 1, nullptr};
     in.x_half = out_half;
@@ -1463,6 +1473,19 @@ bool Executor::DefaultAttention(
                                 heads.attn_dim, c.compress_ratio, stream_,
                                 last));
   };
+  // SCRATCH (calibration): the output projection's input rows (every row:
+  // a last_only pass computes only the final tile).
+  const auto calib_ctx = [&] {
+    if (calib_il_ < 0)
+      return true;
+    if (last_only) {
+      AssignError(error_msg, "stock Hessians need every attention row");
+      return false;
+    }
+    CalibGram({"attn_output"}, s_.ctx, nullptr, 0, n_tokens,
+              heads.AttentionQDim());
+    return true;
+  };
   if (checkpoints.count != 0 && checkpoints.tokens[0] < n_tokens) {
     // Sparse tiles compact the union of their queries' selected keys.
     // Keep each checkpoint's query grouping identical to a pass ending
@@ -1479,11 +1502,11 @@ bool Executor::DefaultAttention(
       first = std::max(first, end);
     }
     return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+           (calib_ctx() && Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg));
   }
   if (MatrixRows(n_tokens) && attend(0, n_tokens, last_only)) {
     return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+           (calib_ctx() && Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg));
   }
   // Narrow batches split each row's key tiles over kAttnSplits blocks so a
   // decode step at depth fills the device.
@@ -1501,11 +1524,13 @@ bool Executor::DefaultAttention(
   if (project_output && split && l.attn_out.type == GgmlType::kQ8_0 &&
       l.attn_out.cols == q_dim && UnpaddedQ8(q_dim) &&
       SigmoidMulQ8_1(s_.ctx, s_.attn_gate, ctx_count, s_.ctx_q8_1, stream_)) {
-    return Dense(l.attn_out, Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out,
+    return calib_ctx() &&
+           Dense(l.attn_out, Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out,
                  error_msg);
   }
   SigmoidMul(s_.ctx, s_.attn_gate, ctx_count, stream_);
-  return !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+  return !project_output ||
+         (calib_ctx() && Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg));
 }
 
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
@@ -1582,6 +1607,30 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   return true;
 }
 
+void Executor::CalibGram(std::initializer_list<std::string_view> tensors,
+                         const float* x, const void* xh, std::size_t stride,
+                         std::uint32_t rows, std::uint32_t cols,
+                         bool global) const {
+  if (rows == 0)
+    return;
+  const std::string prefix =
+      global ? std::string() : "blk." + std::to_string(calib_il_) + ".";
+  std::vector<std::string> names;
+  for (const std::string_view t : tensors)
+    names.push_back(prefix + std::string(t) + ".weight");
+  RecordGram("GUFO_SCRATCH_STOCK_HESSIANS", names[0], names, x, xh, stride,
+             rows, cols, stream_);
+}
+
+void Executor::CalibMixed(std::initializer_list<std::string_view> tensors,
+                          std::uint32_t rows, bool maybe_half_only) const {
+  const std::uint32_t cols = config().hidden_size;
+  const bool half = maybe_half_only && half_src_ == s_.mixed &&
+                    half_rows_ == rows && half_cols_ == cols && !half_bf16_;
+  CalibGram(tensors, half ? nullptr : s_.mixed, half ? s_.x_half : nullptr, 0,
+            rows, cols);
+}
+
 bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
                                 std::uint32_t n_tokens,
                                 std::string* error_msg) const {
@@ -1589,6 +1638,16 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
   if (!GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
                   &l.shexp_down, error_msg)) {
     return false;
+  }
+  if (calib_il_ >= 0) {
+    // SCRATCH (calibration): the SwiGLU rows the down projection reads.
+    if (!shexp_half_ready_ && q8t_src_ == s_.shexp_up) {
+      AssignError(error_msg, "stock Hessians: SwiGLU rows only as Q8 tiles");
+      return false;
+    }
+    CalibGram({"ffn_down_shexp"}, shexp_half_ready_ ? nullptr : s_.shexp_up,
+              shexp_half_ready_ ? s_.shexp_half : nullptr, 0, n_tokens,
+              l.shexp_down.cols);
   }
   if (shexp_half_ready_) {
     shexp_half_ready_ = false;

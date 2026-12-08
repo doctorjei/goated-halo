@@ -17,6 +17,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <string>
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -78,6 +80,18 @@ void HtNarrowRows(const float* x, void* out, std::size_t rows, std::size_t cols,
 void HtGram(const float* x, const void* xh, std::size_t stride,
             std::uint32_t rows, std::uint32_t cols, float* g,
             hipStream_t stream);
+
+/// SCRATCH (calibration): adds X^T X of `rows` input rows (as HtGram) to
+/// Gram record `key` of the file that environment variable `file_env`
+/// names, allocated on first use, and merges `names` (the tensors reading
+/// this input) into its name list. Each file is written at exit as records
+/// of [u32 name count]{[u32 length][name]}[u32 cols][u64 rows][upper
+/// triangle of X^T X / rows, f32 row-major] (tools/ht4/quantize.py
+/// read_hessians). Aborts without device memory for a record.
+void RecordGram(const char* file_env, const std::string& key,
+                std::span<const std::string> names, const float* x,
+                const void* xh, std::size_t stride, std::uint32_t rows,
+                std::uint32_t cols, hipStream_t stream);
 
 }  // namespace gufo::models::qwen4exp::rocm
 

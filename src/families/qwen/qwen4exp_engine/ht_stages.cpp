@@ -201,71 +201,16 @@ void HtProjections::Attach(void* scratch) noexcept {
 }
 
 namespace {
-// SCRATCH (calibration): X^T X of each distinct HT4 projection input (keyed
-// by the first projection reading it), written at exit to
-// $GUFO_SCRATCH_HESSIANS as records of [u32 name count]{[u32 length][name]}
-// [u32 cols][u64 rows][upper triangle of X^T X / rows, f32 row-major].
-struct GramStats {
-  float* g{nullptr};
-  std::uint32_t cols{0};
-  std::uint64_t rows{0};
+// SCRATCH (calibration): X^T X of each distinct HT4 projection input, keyed
+// by the first projection reading it (rocm::RecordGram).
+void RecordHtGram(std::span<const LinearJob> jobs, const LinearInput& in,
+                  hipStream_t stream) {
   std::vector<std::string> names;
-};
-std::map<std::string, GramStats>& Grams() {
-  static std::map<std::string, GramStats> grams;
-  return grams;
-}
-void DumpGrams() {
-  const char* path = std::getenv("GUFO_SCRATCH_HESSIANS");
-  std::FILE* f = path != nullptr ? std::fopen(path, "wb") : nullptr;
-  if (f == nullptr)
-    return;
-  (void)hipDeviceSynchronize();
-  for (const auto& [key, s] : Grams()) {
-    std::vector<float> h(std::size_t{s.cols} * s.cols);
-    (void)hipMemcpy(h.data(), s.g, h.size() * sizeof(float),
-                    hipMemcpyDeviceToHost);
-    const auto n = static_cast<std::uint32_t>(s.names.size());
-    std::fwrite(&n, 4, 1, f);
-    for (const std::string& name : s.names) {
-      const auto len = static_cast<std::uint32_t>(name.size());
-      std::fwrite(&len, 4, 1, f);
-      std::fwrite(name.data(), 1, len, f);
-    }
-    std::fwrite(&s.cols, 4, 1, f);
-    std::fwrite(&s.rows, 8, 1, f);
-    const float inv = s.rows != 0 ? 1.0F / static_cast<float>(s.rows) : 0.0F;
-    for (std::uint32_t i = 0; i < s.cols; ++i) {
-      float* row = h.data() + std::size_t{i} * s.cols;
-      for (std::uint32_t j = i; j < s.cols; ++j)
-        row[j] *= inv;
-      std::fwrite(row + i, 4, s.cols - i, f);
-    }
-  }
-  std::fclose(f);
-  std::fprintf(stderr, "input Hessians: %zu inputs -> %s\n", Grams().size(),
-               path);
-}
-void RecordGram(std::span<const LinearJob> jobs, const LinearInput& in,
-                hipStream_t stream) {
-  const std::string& key = State(jobs[0].w).name;
-  GramStats& s = Grams()[key];
-  if (s.g == nullptr) {
-    if (Grams().size() == 1)
-      std::atexit(DumpGrams);
-    s.cols = jobs[0].w.cols();
-    (void)hipMalloc(&s.g, std::size_t{s.cols} * s.cols * sizeof(float));
-    (void)hipMemsetAsync(s.g, 0, std::size_t{s.cols} * s.cols * sizeof(float),
-                         stream);
-  }
-  for (const LinearJob& j : jobs) {
-    const std::string& name = State(j.w).name;
-    if (std::find(s.names.begin(), s.names.end(), name) == s.names.end())
-      s.names.push_back(name);
-  }
-  rocm::HtGram(in.x, in.x != nullptr ? nullptr : in.x_half, in.half_stride,
-               in.rows, s.cols, s.g, stream);
-  s.rows += in.rows;
+  for (const LinearJob& j : jobs)
+    names.push_back(State(j.w).name);
+  rocm::RecordGram("GUFO_SCRATCH_HESSIANS", names[0], names, in.x,
+                   in.x != nullptr ? nullptr : in.x_half, in.half_stride,
+                   in.rows, jobs[0].w.cols(), stream);
 }
 }  // namespace
 
@@ -273,7 +218,7 @@ bool HtProjections::Run(const StageContext& ctx,
                         std::span<const LinearJob> jobs,
                         const LinearInput& in) const {
   if (std::getenv("GUFO_SCRATCH_HESSIANS") != nullptr && in.ids == nullptr)
-    RecordGram(jobs, in, ctx.stream);
+    RecordHtGram(jobs, in, ctx.stream);
   if (in.ids != nullptr || in.slots != 1 || counter_words_ == nullptr) {
     if (ctx.error != nullptr)
       *ctx.error = "HT4 projections are dense and need their scratch";
@@ -393,3 +338,85 @@ bool HtProjections::Wide(const StageContext& ctx,
 }
 
 }  // namespace gufo::ext::qwen::qwen4exp
+
+namespace gufo::models::qwen4exp::rocm {
+
+namespace {
+struct GramStats {
+  float* g{nullptr};
+  std::uint32_t cols{0};
+  std::uint64_t rows{0};
+  std::vector<std::string> names;
+};
+/// Gram records by key, per file environment variable.
+std::map<std::string, std::map<std::string, GramStats>>& GramFiles() {
+  static std::map<std::string, std::map<std::string, GramStats>> files;
+  return files;
+}
+void DumpGrams() {
+  (void)hipDeviceSynchronize();
+  for (const auto& [env, grams] : GramFiles()) {
+    const char* path = std::getenv(env.c_str());
+    std::FILE* f = path != nullptr ? std::fopen(path, "wb") : nullptr;
+    if (f == nullptr) {
+      std::fprintf(stderr, "input Hessians: cannot write $%s\n", env.c_str());
+      continue;
+    }
+    for (const auto& [key, s] : grams) {
+      std::vector<float> h(std::size_t{s.cols} * s.cols);
+      (void)hipMemcpy(h.data(), s.g, h.size() * sizeof(float),
+                      hipMemcpyDeviceToHost);
+      const auto n = static_cast<std::uint32_t>(s.names.size());
+      std::fwrite(&n, 4, 1, f);
+      for (const std::string& name : s.names) {
+        const auto len = static_cast<std::uint32_t>(name.size());
+        std::fwrite(&len, 4, 1, f);
+        std::fwrite(name.data(), 1, len, f);
+      }
+      std::fwrite(&s.cols, 4, 1, f);
+      std::fwrite(&s.rows, 8, 1, f);
+      const float inv = s.rows != 0 ? 1.0F / static_cast<float>(s.rows) : 0.0F;
+      for (std::uint32_t i = 0; i < s.cols; ++i) {
+        float* row = h.data() + std::size_t{i} * s.cols;
+        for (std::uint32_t j = i; j < s.cols; ++j)
+          row[j] *= inv;
+        std::fwrite(row + i, 4, s.cols - i, f);
+      }
+    }
+    std::fclose(f);
+    std::fprintf(stderr, "input Hessians: %zu inputs -> %s\n", grams.size(),
+                 path);
+  }
+}
+}  // namespace
+
+void RecordGram(const char* file_env, const std::string& key,
+                std::span<const std::string> names, const float* x,
+                const void* xh, std::size_t stride, std::uint32_t rows,
+                std::uint32_t cols, hipStream_t stream) {
+  auto& files = GramFiles();
+  if (files.empty())
+    std::atexit(DumpGrams);
+  GramStats& s = files[file_env][key];
+  if (s.g == nullptr) {
+    s.cols = cols;
+    const std::size_t bytes = std::size_t{cols} * cols * sizeof(float);
+    if (hipMalloc(&s.g, bytes) != hipSuccess ||
+        hipMemsetAsync(s.g, 0, bytes, stream) != hipSuccess) {
+      std::fprintf(stderr, "input Hessians: no device memory for %s\n",
+                   key.c_str());
+      std::abort();
+    }
+  } else if (s.cols != cols) {
+    std::fprintf(stderr, "input Hessians: %s has %u and %u columns\n",
+                 key.c_str(), s.cols, cols);
+    std::abort();
+  }
+  for (const std::string& name : names)
+    if (std::find(s.names.begin(), s.names.end(), name) == s.names.end())
+      s.names.push_back(name);
+  HtGram(x, xh, stride, rows, cols, s.g, stream);
+  s.rows += rows;
+}
+
+}  // namespace gufo::models::qwen4exp::rocm

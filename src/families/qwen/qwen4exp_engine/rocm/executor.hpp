@@ -15,11 +15,13 @@
 #include <gufo/ext/experimental/host_allocations.hpp>
 #include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/session_mode.hpp>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -918,6 +920,19 @@ private:
                      const ext::qwen::qwen4exp::MoeRouting& routing,
                      const float* x, float* out, std::uint32_t n_tokens,
                      std::string* error_msg) const;
+  /// SCRATCH (calibration, GUFO_SCRATCH_STOCK_HESSIANS; see ForwardBody):
+  /// adds X^T X of `rows` input rows (F32 `x`, else 16-bit `xh` `stride`
+  /// values apart, 0 = `cols`) to the record of the tensors `tensors` read
+  /// (layer calib_il_'s, or global names when `global`), on stream_.
+  void CalibGram(std::initializer_list<std::string_view> tensors,
+                 const float* x, const void* xh, std::size_t stride,
+                 std::uint32_t rows, std::uint32_t cols,
+                 bool global = false) const;
+  /// CalibGram of the `rows` mixer outputs HcMix just wrote to s_.mixed:
+  /// its F16 copy when `maybe_half_only` (HcMix's half_only or no_f32) may
+  /// have skipped the F32 rows.
+  void CalibMixed(std::initializer_list<std::string_view> tensors,
+                  std::uint32_t rows, bool maybe_half_only) const;
   /// The shared expert's rows into s_.shexp_out, on stream_.
   bool SharedExpertRows(const DeviceLayer& l, const float* x,
                         std::uint32_t n_tokens, std::string* error_msg) const;
@@ -1077,6 +1092,9 @@ private:
   mutable bool side_pending_{false};  ///< side_done_ not yet waited on
   /// The weights the kernel after the next fused decode mixer reads.
   mutable const DeviceTensor* mix_next_{nullptr};
+  /// SCRATCH (calibration): the trunk layer whose projection inputs
+  /// GUFO_SCRATCH_STOCK_HESSIANS records, -1 outside a recording pass.
+  mutable int calib_il_{-1};
   /// Decode weight prefetch (Prefetch): a read-only side stream that warms
   /// the last-level cache with the weights a later kernel of the pass reads,
   /// while short latency-bound kernels leave DRAM idle.
