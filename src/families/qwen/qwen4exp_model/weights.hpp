@@ -178,6 +178,16 @@ struct EncodedDense {
   const float* sv_device{nullptr};
 };
 
+/// Rows [row0, row0 + n) of the two-dimensional tensor `whole`, as a view of
+/// its payload. Rows are independent blocks in every format but HT4, which
+/// codes and rotates them in 128-row bands; an HT4 view with a state gets its
+/// own, kept in `states`: su as is, and rows [row0, row0 + n) of sv. Empty
+/// when the rows run past `whole`, split an HT4 band, or need a state and
+/// `states` is null.
+[[nodiscard]] TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0,
+                                  std::uint64_t n,
+                                  std::deque<EncodedDense>* states);
+
 struct ModelWeights {
   Config config;
   TensorRef token_embd;  ///< [hidden -> vocab]

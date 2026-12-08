@@ -32,6 +32,14 @@ set_tests_properties(qwen4exp.ngram PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_ngram_test)
 
+add_executable(qwen4exp_weights_slice_test weights_slice_test.cpp)
+target_include_directories(qwen4exp_weights_slice_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_weights_slice_test PRIVATE gufo_qwen_qwen4exp_model)
+add_test(NAME qwen4exp.weights_slice COMMAND qwen4exp_weights_slice_test)
+set_tests_properties(qwen4exp.weights_slice PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_weights_slice_test)
+
 add_executable(qwen4exp_dflash2_policy_test dflash2_policy_test.cpp)
 target_include_directories(qwen4exp_dflash2_policy_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_dflash2_policy_test PRIVATE gufo_qwen_qwen4exp_engine_host)

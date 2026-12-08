@@ -259,18 +259,17 @@ struct Binder {
     return t;
   }
 
-  /// Rows [row0, row0 + n) of a bound two-dimensional tensor. Rows of every
-  /// format here are independent blocks, so any row boundary is a valid view.
-  static TensorRef Slice(const TensorRef& whole, std::uint64_t row0,
-                         std::uint64_t n) {
-    TensorRef t = whole;
+  /// Rows [row0, row0 + n) of a bound two-dimensional tensor (SliceRows).
+  TensorRef Slice(const TensorRef& whole, std::uint64_t row0,
+                  std::uint64_t n) {
     if (whole.empty()) {
-      return t;
+      return whole;
     }
-    const std::uint64_t offset = whole.RowBytes() * row0;
-    t.data = static_cast<const std::uint8_t*>(whole.data) + offset;
-    t.file_offset = whole.file_offset + offset;
-    t.rows = n;
+    const TensorRef t = SliceRows(whole, row0, n, encoded);
+    if (t.empty()) {
+      Fail("tensor " + std::string(whole.name) + " cannot be split at rows [" +
+           std::to_string(row0) + ", " + std::to_string(row0 + n) + ")");
+    }
     return t;
   }
 
@@ -443,6 +442,34 @@ bool BindExpertRotation(const core::GgufReader& reader, std::uint32_t il,
   Binder b{reader, error_msg};
   b.BindRotation(il, hidden, expert_ff, l);
   return b.ok;
+}
+
+TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0,
+                    std::uint64_t n, std::deque<EncodedDense>* states) {
+  constexpr std::uint64_t kHt4Band = 128;
+  const bool ht4 = whole.type == GgmlType::kHT4;
+  if (whole.experts != 1 || row0 > whole.rows || n > whole.rows - row0 ||
+      (ht4 && (row0 % kHt4Band != 0 || n % kHt4Band != 0)))
+    return TensorRef{};
+  TensorRef t = whole;
+  const std::uint64_t offset = whole.RowBytes() * row0;
+  t.data = static_cast<const std::uint8_t*>(whole.data) + offset;
+  t.file_offset = whole.file_offset + offset;
+  t.rows = n;
+  if (ht4 && whole.format_state != nullptr) {
+    if (states == nullptr)
+      return TensorRef{};
+    // The rows' own rotation: their sv entries, uploaded with the view.
+    EncodedDense s = *static_cast<const EncodedDense*>(whole.format_state);
+    const std::uint64_t sv_offset = 2 * row0;  // f16 entries
+    s.sv.data = static_cast<const std::uint8_t*>(s.sv.data) + sv_offset;
+    s.sv.file_offset += sv_offset;
+    s.sv.cols = n;
+    s.su_device = nullptr;
+    s.sv_device = nullptr;
+    t.format_state = &states->emplace_back(s);
+  }
+  return t;
 }
 
 std::size_t TensorRef::RowBytes() const noexcept {
