@@ -19,6 +19,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -361,6 +362,15 @@ int main(int argc, char** argv) {
                 batch, every_pass_rows != 0 ? every_pass_rows : 64);
   if (mtp_audit || cost_audit)
     options.max_speculative = 8;
+  // SCRATCH (MTP reply investigation): GUFO_SCRATCH_VERIFY_CHUNK=K feeds the
+  // matched-token continuation K tokens per kVerify pass (as speculative
+  // verification does) instead of one per kDecode pass, dumping every row.
+  const std::uint32_t verify_chunk = [] {
+    const char* v = std::getenv("GUFO_SCRATCH_VERIFY_CHUNK");
+    return v == nullptr ? 1U : static_cast<std::uint32_t>(std::atoi(v));
+  }();
+  if (verify_chunk > 1)
+    options.max_speculative = std::max(options.max_speculative, verify_chunk);
 
   if (cost_audit) {
     options.max_batch = 2048;
@@ -401,7 +411,9 @@ int main(int argc, char** argv) {
     }
   }
   auto session = executor->CreateSession(
-      gufo::core::SessionMode::kAutoregressive, context, &error);
+      verify_chunk > 1 ? gufo::core::SessionMode::kSpeculative
+                       : gufo::core::SessionMode::kAutoregressive,
+      context, &error);
   if (!session) {
     std::fprintf(stderr, "session failed: %s\n", error.c_str());
     return 1;
@@ -502,18 +514,26 @@ int main(int argc, char** argv) {
   if (decode) {
     // Matched-token decode: feed a fixed continuation one token at a time
     // through the decode path and dump each step's logits.
-    std::vector<float> row(c.vocab_size);
+    std::vector<float> row(static_cast<std::size_t>(verify_chunk) *
+                           c.vocab_size);
     std::size_t steps = 0;
-    for (const auto t : continuation) {
-      if (!executor->Forward(*session, std::span<const std::int32_t>(&t, 1), 1,
-                             row.data(),
-                             q::rocm::Executor::ForwardMode::kDecode, &error)) {
+    for (std::size_t at = 0; at < continuation.size(); at += verify_chunk) {
+      const auto k = static_cast<std::uint32_t>(std::min<std::size_t>(
+          verify_chunk, continuation.size() - at));
+      if (!executor->Forward(
+              *session,
+              std::span<const std::int32_t>(continuation.data() + at, k), k,
+              row.data(),
+              verify_chunk > 1 ? q::rocm::Executor::ForwardMode::kVerify
+                               : q::rocm::Executor::ForwardMode::kDecode,
+              &error)) {
         std::fprintf(stderr, "decode failed: %s\n", error.c_str());
         return 1;
       }
       if (dump.is_open())
         dump.write(reinterpret_cast<const char*>(row.data()),
-                   static_cast<std::streamsize>(row.size() * sizeof(float)));
+                   static_cast<std::streamsize>(static_cast<std::size_t>(k) *
+                                                c.vocab_size * sizeof(float)));
       ++steps;
     }
     if (dump.is_open()) {
