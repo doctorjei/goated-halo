@@ -33,6 +33,9 @@ __device__ __forceinline__ float HalfBits(std::uint32_t bits) {
 
 template<int T, int L>
 __global__ __launch_bounds__(kThreads) void Q6g64RowKernel(Q6g64Args a) {
+  // Fast-math may otherwise sum each token slot in its own order, so a
+  // token's bits would depend on its place in a verify batch.
+#pragma clang fp reassociate(off) contract(on)
   constexpr int kRowsPerWg = kThreads / L;
   const int lane = threadIdx.x & (kWave - 1);
   const int sub = lane & (L - 1);
