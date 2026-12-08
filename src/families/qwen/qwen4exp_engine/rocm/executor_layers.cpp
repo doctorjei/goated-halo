@@ -6,6 +6,22 @@ namespace gufo::models::qwen4exp::rocm {
 // Executor's per-layer operators: projections, expert routing, the
 // hyper-connection mixers, PLE, linear and full attention, and MoE.
 
+namespace {
+
+using ext::qwen::qwen4exp::HalfSlot;
+
+/// GUFO_ENCODED_F16_ROUTES=0 keeps encoded projections of wide prompt passes
+/// on their stage's own routes (Executor::EncodedHalfRoute), for A/B runs.
+bool EncodedHalfRoutes() {
+  static const bool on = [] {
+    const char* v = std::getenv("GUFO_ENCODED_F16_ROUTES");
+    return v == nullptr || std::string_view(v) != "0";
+  }();
+  return on;
+}
+
+}  // namespace
+
 bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
                      std::string* error_msg) const {
   if (w.type == GgmlType::kQ8_0 && q.data != nullptr) {
@@ -46,8 +62,12 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
     }
     return true;
   }
-  // Encoded projections (a stage's format) share one stage call.
-  if (gate.format_state != nullptr || up.format_state != nullptr) [[unlikely]] {
+  // Encoded projections (a stage's format) share one stage call, unless
+  // both take the F16 routes over their stage's rows (Dense).
+  if ((gate.format_state != nullptr || up.format_state != nullptr) &&
+      !(EncodedHalfRoute({&gate}, n_tokens, HalfSlot::kProjection) &&
+        EncodedHalfRoute({&up}, n_tokens, HalfSlot::kProjection)))
+      [[unlikely]] {
     const ext::qwen::qwen4exp::LinearJob jobs[] = {
         {ToTensor(gate), out}, {ToTensor(up), s_.shexp_gate}};
     if (!StageGroup(jobs, {x, n_tokens, 1, nullptr}, n_tokens, error_msg))
@@ -72,7 +92,8 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
   // the tiled Q8 layout; the cache lets Dense skip its activation pass.
   if (down != nullptr && down->cols == up.rows && MatrixRows(n_tokens) &&
       n_tokens <= options_.max_batch) {
-    if (DenseF16Route(*down, n_tokens)) {
+    if (DenseF16Route(*down, n_tokens) ||
+        EncodedHalfRoute({down}, n_tokens, HalfSlot::kProjection)) {
       // A private F16 buffer: s_.x_half keeps the narrowed token rows the
       // router left there, which the routed experts read next.
       SwigluHalf(out, s_.shexp_gate, s_.shexp_half,
@@ -112,10 +133,62 @@ bool Executor::DenseF16Route(const DeviceTensor& w,
                              std::uint32_t n_tokens) const {
   // A BF16 projection uploaded as F16 has no integer route: every shape
   // takes the F16 one.
-  return MatrixRows(n_tokens) && w.cols <= model_->max_half_cols() &&
-         (w.f16_projection ||
-          (w.type == GgmlType::kQ8_0 && w.rows >= kDenseF16MinRows &&
-           w.cols <= kDenseF16MaxCols));
+  // F16 rows staged for an encoded projection's view may be wider than
+  // the uploaded half matrices (DeviceModel::half_input_cols).
+  if (!MatrixRows(n_tokens))
+    return false;
+  if (w.f16_projection)
+    return w.cols <= model_->half_input_cols();
+  return w.cols <= model_->max_half_cols() && w.type == GgmlType::kQ8_0 &&
+         w.rows >= kDenseF16MinRows && w.cols <= kDenseF16MaxCols;
+}
+
+bool Executor::EncodedHalfRoute(
+    std::initializer_list<const DeviceTensor*> parts, std::uint32_t n_tokens,
+    HalfSlot slot) const {
+  // Wide prompt passes are never captured; the output head (few logit rows,
+  // the largest matrix) keeps its stage's route.
+  if (!EncodedHalfRoutes() || capturing_ || !WidePrefill(n_tokens) ||
+      n_tokens < kEncodedHalfRows || parts.size() == 0 ||
+      parts.size() > kMaxEncodedHalfParts)
+    return false;
+  ext::qwen::qwen4exp::Tensor tensors[kMaxEncodedHalfParts];
+  std::size_t count = 0;
+  for (const DeviceTensor* w : parts) {
+    if (w->empty() || w->format_state == nullptr || w->experts != 1 ||
+        w == &model_->output() || w->cols > model_->half_input_cols())
+      return false;
+    tensors[count++] = ToTensor(*w);
+  }
+  return stages_->HasDenseHalfRows({tensors, count}, slot);
+}
+
+DeviceTensor Executor::EncodedHalfView(
+    std::initializer_list<const DeviceTensor*> parts, std::uint32_t n_tokens,
+    HalfSlot slot, std::string* error_msg) const {
+  ext::qwen::qwen4exp::Tensor tensors[kMaxEncodedHalfParts];
+  std::size_t count = 0;
+  DeviceTensor view;
+  for (const DeviceTensor* w : parts) {
+    if (count == kMaxEncodedHalfParts) {
+      AssignError(error_msg, "too many projections for one F16 view");
+      return {};
+    }
+    tensors[count++] = ToTensor(*w);
+    view.rows += w->rows;
+  }
+  const void* rows = stages_->DenseHalfRows(
+      StageCtx(nullptr, n_tokens, error_msg), {tensors, count}, slot);
+  if (rows == nullptr) {
+    if (error_msg != nullptr && error_msg->empty())
+      *error_msg = "stage F16 rows failed";
+    return {};
+  }
+  view.data = const_cast<void*>(rows);
+  view.type = GgmlType::kF16;
+  view.cols = tensors[0].cols();
+  view.f16_projection = true;
+  return view;
 }
 
 bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
@@ -155,6 +228,12 @@ bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
 bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
                      std::uint32_t n_tokens, std::string* error_msg) const {
   if (w.format_state != nullptr) [[unlikely]] {
+    // Wide prompt passes: the F16 routes over the stage's F16 rows.
+    if (EncodedHalfRoute({&w}, n_tokens, HalfSlot::kProjection)) {
+      const DeviceTensor view =
+          EncodedHalfView({&w}, n_tokens, HalfSlot::kProjection, error_msg);
+      return !view.empty() && Dense(view, x, out, n_tokens, error_msg);
+    }
     return StageLinear(w, {x, n_tokens, 1, nullptr}, out, n_tokens, error_msg);
   }
   if (&w == &model_->output() && !model_->output_q6k().empty())
@@ -1051,22 +1130,35 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
         (void)hipStreamWaitEvent(stream, event, 0);
     }
   } z_join{stream_};
-  if (!l.ssm_in.empty()) {
+  // Encoded qkv and z projections of a wide prompt pass run as the stacked
+  // projection, over the F16 rows their stage decodes.
+  DeviceTensor encoded_in;
+  if (l.ssm_in.empty() && !projections_ready &&
+      l.ssm_qkv.format_state != nullptr && l.ssm_gate.format_state != nullptr &&
+      l.ssm_qkv.rows == channels && l.ssm_gate.rows == heads.SsmValueDim() &&
+      EncodedHalfRoute({&l.ssm_qkv, &l.ssm_gate}, n_tokens,
+                       HalfSlot::kMixerInput)) {
+    encoded_in = EncodedHalfView({&l.ssm_qkv, &l.ssm_gate}, n_tokens,
+                                 HalfSlot::kMixerInput, error_msg);
+    if (encoded_in.empty())
+      return false;
+  }
+  const DeviceTensor& ssm_in = encoded_in.empty() ? l.ssm_in : encoded_in;
+  if (!ssm_in.empty()) {
     // Wide prefill convolves QKV in the projection's LDS tile. The raw
     // boundary rows remain available for the rolling history update.
     if (!projections_ready && !speculative && WidePrefill(n_tokens) &&
-        n_tokens <= options_.max_batch && DenseF16Route(l.ssm_in, n_tokens)) {
-      PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
+        n_tokens <= options_.max_batch && DenseF16Route(ssm_in, n_tokens)) {
+      PrepareHalfInput(x, n_tokens, ssm_in.cols);
       // The Z rows feed only the output norm: the side stream computes them
       // beside the convolution boundary, the alpha/beta GEMM and the
       // recurrence; the epilogue waits for them before it reads z. With the
       // shared-expert overlap on ROCm 10.1: pp512 1,287 -> 1,330 tok/s,
       // pp2048 and pp4096 within 1 %.
       convolved = DenseF16SsmGemm(
-          WeightsOf(l.ssm_in), l.ssm_in.data,
-          static_cast<const __half*>(s_.x_half), l.ssm_conv1d.f32(),
-          s.conv_state, s_.qkvz, s_.conv_scratch, n_tokens, l.ssm_in.rows,
-          l.ssm_in.cols, channels, c.ssm_conv_kernel, stream_,
+          WeightsOf(ssm_in), ssm_in.data, static_cast<const __half*>(s_.x_half),
+          l.ssm_conv1d.f32(), s.conv_state, s_.qkvz, s_.conv_scratch, n_tokens,
+          ssm_in.rows, ssm_in.cols, channels, c.ssm_conv_kernel, stream_,
           [&] {
             PassCheckpoints rows;
             rows.count = checkpoint.count;
@@ -1086,12 +1178,12 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       }
     }
     if (!projections_ready && !convolved &&
-        !Dense(l.ssm_in, x, s_.qkvz, n_tokens, error_msg)) {
+        !Dense(ssm_in, x, s_.qkvz, n_tokens, error_msg)) {
       return false;
     }
     qkv = s_.qkvz;
     z = s_.qkvz + channels;
-    qkv_stride = z_stride = l.ssm_in.rows;
+    qkv_stride = z_stride = ssm_in.rows;
   } else if (!projections_ready) {
     if (l.ssm_qkv.format_state != nullptr || l.ssm_gate.format_state != nullptr)
         [[unlikely]] {
@@ -1175,6 +1267,21 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   if (!project_output) {
     return true;
   }
+  if (half_output && half_staged &&
+      EncodedHalfRoute({&l.ssm_out}, n_tokens, HalfSlot::kProjection))
+      [[unlikely]] {
+    // The F16 output projection's call over the stage's F16 rows.
+    const DeviceTensor w = EncodedHalfView({&l.ssm_out}, n_tokens,
+                                           HalfSlot::kProjection, error_msg);
+    if (w.empty())
+      return false;
+    if (!DenseF16Gemm(WeightsOf(w), w.data, out_half, out, n_tokens, w.rows,
+                      w.cols, stream_, half_stride)) {
+      AssignError(error_msg, "SSM output F16 GEMM failed");
+      return false;
+    }
+    return true;
+  }
   if (half_output && half_staged) [[unlikely]] {
     ext::qwen::qwen4exp::LinearInput in{nullptr, n_tokens, 1, nullptr};
     in.x_half = out_half;
@@ -1251,17 +1358,31 @@ bool Executor::DefaultAttention(
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
   bool prepared = false;
-  if (!l.attn_qkv.empty()) {
+  // Encoded q, k and v projections of a wide prompt pass run as the stacked
+  // projection, over the F16 rows their stage decodes.
+  DeviceTensor encoded_qkv;
+  if (l.attn_qkv.empty() && !projections_ready &&
+      l.attn_q.format_state != nullptr && l.attn_k.format_state != nullptr &&
+      l.attn_v.format_state != nullptr &&
+      EncodedHalfRoute({&l.attn_q, &l.attn_k, &l.attn_v}, n_tokens,
+                       HalfSlot::kMixerInput)) {
+    encoded_qkv = EncodedHalfView({&l.attn_q, &l.attn_k, &l.attn_v}, n_tokens,
+                                  HalfSlot::kMixerInput, error_msg);
+    if (encoded_qkv.empty())
+      return false;
+  }
+  const DeviceTensor& attn_qkv = encoded_qkv.empty() ? l.attn_qkv : encoded_qkv;
+  if (!attn_qkv.empty()) {
     const bool fused_projection =
         !projections_ready && WidePrefill(n_tokens) &&
-        n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
-        l.attn_qkv.rows == (2 * heads.attn + 4) * 256 &&
-        l.attn_qkv.cols == c.hidden_size && c.MatchGeometry().has_value() &&
+        n_tokens <= options_.max_batch && DenseF16Route(attn_qkv, n_tokens) &&
+        attn_qkv.rows == (2 * heads.attn + 4) * 256 &&
+        attn_qkv.cols == c.hidden_size && c.MatchGeometry().has_value() &&
         heads.attn_kv == 2 && heads.attn_dim == 256 && c.rotary_dim == 64;
     if (fused_projection) {
-      PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
+      PrepareHalfInput(x, n_tokens, attn_qkv.cols);
       prepared = AttentionF16Gemm(
-          WeightsOf(l.attn_qkv), l.attn_qkv.data,
+          WeightsOf(attn_qkv), attn_qkv.data,
           static_cast<const __half*>(s_.x_half), l.attn_q_norm.f32(),
           l.attn_k_norm.f32(), s_.q, s_.attn_gate, s.k_cache, s.v_cache,
           n_tokens, pos, c.rope_theta, c.rms_eps, heads.attn, c.hidden_size,
@@ -1272,16 +1393,16 @@ bool Executor::DefaultAttention(
       }
     } else {
       if (!projections_ready &&
-          !Dense(l.attn_qkv, x, s_.qg, n_tokens, error_msg)) {
+          !Dense(attn_qkv, x, s_.qg, n_tokens, error_msg)) {
         return false;
       }
       prepared = PrepareAttention(
-          s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
-          s_.q, s_.attn_gate, s.k_cache, s.v_cache, n_tokens, heads.attn,
+          s_.qg, attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(), s_.q,
+          s_.attn_gate, s.k_cache, s.v_cache, n_tokens, heads.attn,
           heads.attn_kv, heads.attn_dim, c.rotary_dim, pos, c.rope_theta,
           c.rms_eps, stream_, s.rope, prefill_phase, yarn_);
       if (!prepared) {
-        UnpackQGate(s_.qg, l.attn_qkv.rows, s_.q, s_.attn_gate, s_.k, s_.v,
+        UnpackQGate(s_.qg, attn_qkv.rows, s_.q, s_.attn_gate, s_.k, s_.v,
                     n_tokens, heads.attn, heads.attn_dim, kv_row, stream_);
       }
     }
@@ -1592,9 +1713,17 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
   }
   if (shexp_half_ready_) {
     shexp_half_ready_ = false;
-    if (!DenseF16Gemm(WeightsOf(l.shexp_down), l.shexp_down.data, s_.shexp_half,
-                      s_.shexp_out, n_tokens, l.shexp_down.rows,
-                      l.shexp_down.cols, stream_)) {
+    // An encoded down projection has its stage's F16 rows (GatedDense took
+    // this branch through EncodedHalfRoute).
+    const DeviceTensor down =
+        l.shexp_down.format_state != nullptr
+            ? EncodedHalfView({&l.shexp_down}, n_tokens, HalfSlot::kProjection,
+                              error_msg)
+            : l.shexp_down;
+    if (down.empty())
+      return false;
+    if (!DenseF16Gemm(WeightsOf(down), down.data, s_.shexp_half, s_.shexp_out,
+                      n_tokens, down.rows, down.cols, stream_)) {
       AssignError(error_msg, "shared expert F16 GEMM failed");
       return false;
     }

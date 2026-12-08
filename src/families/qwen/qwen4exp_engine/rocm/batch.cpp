@@ -791,10 +791,14 @@ bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
 
 bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                           std::uint32_t rows, std::string* error) const {
-  // The predictor's prompt pass: wide Q8 rows take Dense's GEMMs, with the
+  // The predictor's prompt pass: wide Q8 rows, and encoded projections on
+  // the F16 routes over their stage's rows, take Dense's GEMMs, with the
   // input staged afresh (the predictor rewrites its buffers in place).
-  if (mtp_wide_dense_ && w.type == core::GgmlType::kQ8_0 &&
-      rows > kDecodeRows && w.format_state == nullptr) {
+  if (mtp_wide_dense_ && rows > kDecodeRows &&
+      (w.format_state == nullptr
+           ? w.type == core::GgmlType::kQ8_0
+           : EncodedHalfRoute({&w}, rows,
+                              ext::qwen::qwen4exp::HalfSlot::kProjection))) {
     half_src_ = nullptr;
     q8t_src_ = nullptr;
     return Dense(w, x, out, rows, error);

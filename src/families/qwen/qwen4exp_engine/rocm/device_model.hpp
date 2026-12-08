@@ -1,6 +1,7 @@
 #ifndef GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_DEVICE_MODEL_HPP_
 #define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_DEVICE_MODEL_HPP_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <gufo/ext/gguf_reader.hpp>
@@ -235,6 +236,12 @@ public:
   [[nodiscard]] std::size_t max_half_cols() const noexcept {
     return max_half_cols_;
   }
+  /// Widest K of the F16 activation rows a wide pass stages: the BF16/F16
+  /// matrices, and the HT4 projections, whose stage decodes them to F16 rows
+  /// for those passes (Stages::DenseHalfRows).
+  [[nodiscard]] std::size_t half_input_cols() const noexcept {
+    return std::max(max_half_cols_, max_ht4_cols_);
+  }
   /// Widest K among the Q8_0 matrices (decode activation quantization).
   [[nodiscard]] std::size_t max_q8_cols() const noexcept {
     return max_q8_cols_;
@@ -268,6 +275,7 @@ private:
   std::vector<void*> allocations_;
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};
+  std::size_t max_ht4_cols_{0};
   std::size_t max_q8_cols_{32};
 };
 
