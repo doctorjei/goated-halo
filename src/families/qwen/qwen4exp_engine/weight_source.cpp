@@ -65,7 +65,7 @@ public:
     if (!bound)
       return false;
     *mtp = std::move(*bound);
-    return true;
+    return TagI4rLayer(mtp->config, mtp->block, i4r_, error);
   }
 
   std::unique_ptr<tokenization::QwenTokenizer> Tokenizer(
