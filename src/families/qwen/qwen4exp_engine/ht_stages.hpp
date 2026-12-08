@@ -29,7 +29,8 @@ bool HtDraftHeadQ8(const void* codes, const EncodedDense& state,
 /// kHT4). Up to
 /// kWideRows - 1 token rows run on the matrix-vector kernels, 8 rows a
 /// launch; wider passes decode each matrix to f16, rotations folded in, for
-/// the F16 GEMM.
+/// the F16 GEMM. Wide prompt passes usually take HalfRows instead: the same
+/// f16 rows, stacked per mixer input, run on the executor's F16 routes.
 class HtProjections {
 public:
   /// From this many rows a matrix is decoded for a GEMM: below it the
@@ -45,6 +46,15 @@ public:
   /// The jobs, which all read `in`; every tensor must be HT4.
   bool Run(const StageContext& ctx, std::span<const LinearJob> jobs,
            const LinearInput& in) const;
+  /// Whether HalfRows serves `parts` (HT4 tensors) in `slot`: one width,
+  /// whole 128-row bands, and room in the slot's region.
+  [[nodiscard]] bool HasHalfRows(std::span<const Tensor> parts,
+                                 HalfSlot slot) const;
+  /// Stages::DenseHalfRows for HT4 tensors: each part decoded to f16 with
+  /// both rotations folded in, at its row offset of one stacked matrix.
+  /// kMixerInput has its own region; kProjection shares Wide's.
+  const void* HalfRows(const StageContext& ctx, std::span<const Tensor> parts,
+                       HalfSlot slot) const;
 
 private:
   bool Narrow(const StageContext& ctx, std::span<const LinearJob> jobs,
@@ -56,10 +66,12 @@ private:
   std::size_t counters_{0};
   std::size_t w16_elems_{0};
   std::size_t x16_elems_{0};
+  std::size_t stack16_elems_{0};
   float* partials_{nullptr};
   unsigned* counter_words_{nullptr};
   void* w16_{nullptr};
   void* x16_{nullptr};
+  void* stack16_{nullptr};
 };
 
 }  // namespace gufo::ext::qwen::qwen4exp

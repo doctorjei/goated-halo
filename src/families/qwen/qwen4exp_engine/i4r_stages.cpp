@@ -121,6 +121,25 @@ public:
     return true;
   }
 
+  // HT4 projections of wide prompt passes: their f16 rows for the
+  // executor's F16 routes.
+  bool HasDenseHalfRows(std::span<const Tensor> parts,
+                        HalfSlot slot) const override {
+    for (const Tensor& t : parts) {
+      if (Format(t) != core::GgmlType::kHT4)
+        return false;
+    }
+    return ht_.HasHalfRows(parts, slot);
+  }
+
+  const void* DenseHalfRows(const StageContext& ctx,
+                            std::span<const Tensor> parts,
+                            HalfSlot slot) override {
+    if (HasDenseHalfRows(parts, slot))
+      return ht_.HalfRows(ctx, parts, slot);
+    return Stages::DenseHalfRows(ctx, parts, slot);
+  }
+
   // I4R128 layers leave the epilogue to the combine when their prompt down
   // writes rotated f16 slot rows (rocm::I4rRotatedSlots).
   bool MoeDefersEpilogue(const StageContext& ctx) override {

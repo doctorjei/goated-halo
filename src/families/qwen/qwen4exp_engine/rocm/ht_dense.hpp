@@ -11,7 +11,9 @@
 // registers, and the cross-workgroup sum finished by the last workgroup of
 // each 128-row band, which also applies the output rotation and sv.
 // Wider passes decode the matrix to f16 with both rotations folded in
-// (HtDecodeRotatedF16) for an F16 GEMM.
+// (HtDecodeRotatedF16) for an F16 GEMM: the HT stage's own, or the
+// executor's F16 routes of a BF16 projection uploaded as F16, over the rows
+// of a mixer's input projections stacked in one matrix.
 
 #include <hip/hip_runtime.h>
 

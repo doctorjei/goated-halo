@@ -60,6 +60,20 @@ std::size_t Align(std::size_t bytes) {
   return (bytes + 255) / 256 * 256;
 }
 
+// Zeroed bytes after each decoded f16 matrix, as after every uploaded tensor
+// (kTailMargin in device_model.cpp): the executor's F16 routes read these
+// rows as they read an uploaded F16 matrix.
+constexpr std::size_t kHalfTail = 4096;
+
+bool IsHt4(const Tensor& t) {
+  return t.format_state() != nullptr && State(t).type == core::GgmlType::kHT4;
+}
+
+// The stacked mixer inputs whose parts HalfRows may decode together.
+constexpr TensorId kSsmInput[] = {TensorId::kSsmQkv, TensorId::kSsmGate};
+constexpr TensorId kAttnInput[] = {TensorId::kAttnQ, TensorId::kAttnK,
+                                   TensorId::kAttnV};
+
 }  // namespace
 
 Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
@@ -142,6 +156,7 @@ std::size_t HtProjections::ScratchBytes(const Limits& limits) {
   std::size_t counters = 0;
   std::size_t max_cols = 0;
   w16_elems_ = 0;
+  stack16_elems_ = 0;
   const auto add = [&](const Tensor& t, std::size_t& p, std::size_t& c) {
     if (t.empty() || t.format_state() == nullptr)
       return false;
@@ -163,6 +178,20 @@ std::size_t HtProjections::ScratchBytes(const Limits& limits) {
     }
     partials = std::max(partials, p);
     counters = std::max(counters, c);
+    // A mixer input whose parts are all HT4 of one width, stacked.
+    const auto stack = [&](std::span<const TensorId> ids) {
+      std::size_t rows = 0;
+      const Tensor first = l.tensor(ids[0]);
+      for (const TensorId id : ids) {
+        const Tensor t = l.tensor(id);
+        if (t.empty() || !IsHt4(t) || t.cols() != first.cols())
+          return;
+        rows += t.rows();
+      }
+      stack16_elems_ = std::max(stack16_elems_, rows * first.cols());
+    };
+    stack(kSsmInput);
+    stack(kAttnInput);
   };
   for (const Layer& l : limits.layers)
     layer(l);
@@ -182,8 +211,9 @@ std::size_t HtProjections::ScratchBytes(const Limits& limits) {
   // Room for padded rows (HtInputStride).
   x16_elems_ = std::size_t{limits.max_batch} * (max_cols + 32);
   return Align(counters_ * sizeof(unsigned)) +
-         Align(partial_floats_ * sizeof(float)) + Align(w16_elems_ * 2) +
-         Align(x16_elems_ * 2);
+         Align(partial_floats_ * sizeof(float)) +
+         Align(w16_elems_ * 2 + kHalfTail) + Align(x16_elems_ * 2) +
+         (stack16_elems_ != 0 ? Align(stack16_elems_ * 2 + kHalfTail) : 0);
 }
 
 void HtProjections::Attach(void* scratch) noexcept {
@@ -193,8 +223,52 @@ void HtProjections::Attach(void* scratch) noexcept {
   partials_ = reinterpret_cast<float*>(p);
   p += Align(partial_floats_ * sizeof(float));
   w16_ = p;
-  p += Align(w16_elems_ * 2);
+  p += Align(w16_elems_ * 2 + kHalfTail);
   x16_ = p;
+  p += Align(x16_elems_ * 2);
+  stack16_ = stack16_elems_ != 0 ? p : nullptr;
+}
+
+bool HtProjections::HasHalfRows(std::span<const Tensor> parts,
+                                HalfSlot slot) const {
+  if (parts.empty())
+    return false;
+  const std::uint32_t cols = parts[0].cols();
+  std::size_t elems = 0;
+  for (const Tensor& t : parts) {
+    if (t.empty() || !IsHt4(t) || t.experts() != 1 || t.cols() != cols ||
+        t.rows() % 128 != 0 || cols % 128 != 0)
+      return false;
+    elems += std::size_t{t.rows()} * cols;
+  }
+  return elems <= (slot == HalfSlot::kMixerInput ? stack16_elems_ : w16_elems_);
+}
+
+const void* HtProjections::HalfRows(const StageContext& ctx,
+                                    std::span<const Tensor> parts,
+                                    HalfSlot slot) const {
+  void* base = slot == HalfSlot::kMixerInput ? stack16_ : w16_;
+  if (base == nullptr || !HasHalfRows(parts, slot)) {
+    if (ctx.error != nullptr)
+      *ctx.error = "HT4 f16 rows do not fit their scratch";
+    return nullptr;
+  }
+  const std::uint32_t cols = parts[0].cols();
+  std::size_t row0 = 0;
+  for (const Tensor& t : parts) {
+    if (!rocm::HtDecodeRotatedF16(
+            static_cast<const std::uint8_t*>(t.data()), State(t).su_device,
+            State(t).sv_device, static_cast<int>(t.rows()),
+            static_cast<int>(cols),
+            static_cast<std::uint8_t*>(base) + row0 * cols * 2,
+            static_cast<int>(cols), ctx.stream)) {
+      if (ctx.error != nullptr)
+        *ctx.error = "HT4 decode to f16 rows failed";
+      return nullptr;
+    }
+    row0 += t.rows();
+  }
+  return base;
 }
 
 bool HtProjections::Run(const StageContext& ctx,
