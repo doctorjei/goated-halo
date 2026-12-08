@@ -1,8 +1,10 @@
-// SliceRows: row views of fused tensors, HT4 ones with their own rotation.
+// SliceRows: row views of fused tensors, HT4 ones with their own rotation;
+// HasEncodedWeights.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -160,11 +162,33 @@ void TestOtherFormats() {
         "Q6G64 slice shares its state");
 }
 
+/// HasEncodedWeights: I4R128 experts (trunk or MTP block) or encoded dense
+/// projections each need the weight source; stock weights need none.
+void TestHasEncodedWeights() {
+  q::ModelWeights w;
+  w.layers.resize(2);
+  w.encoded_dense = std::make_shared<std::deque<q::EncodedDense>>();
+  Check(!q::HasEncodedWeights(w), "stock weights are not encoded");
+  q::MtpWeights mtp;
+  Check(!q::HasEncodedWeights(w, &mtp), "stock MTP block is not encoded");
+  w.encoded_dense->emplace_back();
+  Check(q::HasEncodedWeights(w), "encoded dense projections need a source");
+  w.encoded_dense->clear();
+  w.layers[1].rotation.rotated = true;
+  Check(q::HasEncodedWeights(w), "I4R128 experts need a source");
+  w.layers[1].rotation.rotated = false;
+  mtp.block.rotation.rotated = true;
+  Check(q::HasEncodedWeights(w, &mtp), "I4R128 MTP experts need a source");
+  w.encoded_dense.reset();
+  Check(!q::HasEncodedWeights(w), "no encoded_dense deque is not encoded");
+}
+
 }  // namespace
 
 int main() {
   TestHt4();
   TestOtherFormats();
+  TestHasEncodedWeights();
   if (failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);
     return 1;

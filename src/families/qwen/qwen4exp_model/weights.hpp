@@ -227,6 +227,12 @@ struct MtpWeights {
       std::string* error_msg = nullptr);
 };
 
+/// True when the trunk (or the MTP block, if given) has I4R128 experts or
+/// encoded dense projections kept in place: those load through a weight source
+/// and run through the I4R stages.
+[[nodiscard]] bool HasEncodedWeights(const ModelWeights& w,
+                                     const MtpWeights* mtp = nullptr) noexcept;
+
 /// Hyper-connection inject and GDN alpha/beta tensors of `layer` stored as
 /// Q8_0. The official trunk GGUF keeps them in F32; the device expands Q8_0
 /// copies to F32 at load, because their W8A8 route breaks copied identifiers.

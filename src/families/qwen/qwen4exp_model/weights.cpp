@@ -1,5 +1,6 @@
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 
+#include <algorithm>
 #include <initializer_list>
 #include <string>
 #include <utility>
@@ -568,6 +569,13 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
     return std::nullopt;
   }
   return m;
+}
+
+bool HasEncodedWeights(const ModelWeights& w, const MtpWeights* mtp) noexcept {
+  return std::any_of(w.layers.begin(), w.layers.end(),
+                     [](const auto& l) { return l.rotation.rotated; }) ||
+         (mtp != nullptr && mtp->block.rotation.rotated) ||
+         (w.encoded_dense != nullptr && !w.encoded_dense->empty());
 }
 
 std::size_t ExpandedQ8_0Tensors(const LayerWeights& layer) noexcept {

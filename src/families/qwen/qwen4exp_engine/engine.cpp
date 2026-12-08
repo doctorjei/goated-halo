@@ -220,13 +220,7 @@ std::shared_ptr<Model> Model::Load(
   // experts or encoded dense projections are kept in place: the executor
   // keeps its deferred rollback only for those.
   if (!m->stages_) {
-    const auto& layers = m->weights_->layers;
-    const auto& dense = m->weights_->encoded_dense;
-    const bool encoded =
-        std::any_of(layers.begin(), layers.end(),
-                    [](const auto& l) { return l.rotation.rotated; }) ||
-        (m->mtp_weights_ && m->mtp_weights_->block.rotation.rotated) ||
-        (dense != nullptr && !dense->empty());
+    const bool encoded = HasEncodedWeights(*m->weights_, m->mtp_weights_.get());
     m->stages_ = encoded ? ext::qwen::qwen4exp::CreateI4rStages()
                          : std::make_unique<ext::qwen::qwen4exp::Stages>();
   }
