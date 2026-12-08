@@ -1,5 +1,6 @@
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 
+#include <cstdlib>
 #include <initializer_list>
 #include <string>
 #include <utility>
@@ -8,6 +9,21 @@
 #include "src/runtime/quant/q6g64_store.hpp"
 
 namespace gufo::models::qwen4exp {
+namespace {
+bool ScratchDecodes(const std::string& name) {
+  const char* v = std::getenv("GUFO_SCRATCH_DECODE_ALL");
+  if (v == nullptr)
+    return false;
+  const std::string mode = v;
+  const bool output = name == "output.weight";
+  const bool mixer = name.find(".hc_") != std::string::npos ||
+                     name.rfind("output_hc", 0) == 0;
+  return mode == "all" || (mode == "output" && output) ||
+         (mode == "mixers" && mixer) ||
+         (mode == "dense" && !output && !mixer);
+}
+}  // namespace
+
 namespace {
 
 using core::GgmlType;
@@ -218,8 +234,11 @@ struct Binder {
     }
     // HT4 and Q6G64 stay in place where the role runs them (a stage-run
     // projection); elsewhere they are decoded here.
+    // SCRATCH (MTP reply investigation): GUFO_SCRATCH_DECODE_ALL decodes
+    // HT4 and Q6G64 tensors here, so they run on the plain routes: "all",
+    // "output" (output.weight), "mixers" (hc_*) or "dense" (the rest).
     if ((info->type == GgmlType::kHT4 || info->type == GgmlType::kQ6G64) &&
-        !type_ok)
+        (!type_ok || ScratchDecodes(name)))
       return DecodeAtLoad(*info, name, cols, rows, experts, types);
     const Format format = FormatOf(info->type);
     if (!type_ok || format.block == 0 || cols % format.block != 0) {
