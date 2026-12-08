@@ -159,13 +159,13 @@ cmake --install build/release
 - Add `-DGUFO_EXTENSIONS_FROM_LOCK=ON` to build only the official extensions,
   as releases do, or `-DGUFO_EXTENSIONS=<list>` to choose; each extension
   needs only its own libraries.
-- XRT has no distribution package. Build it with its plugin from
-  [xdna-driver](https://github.com/amd/xdna-driver), which installs to
-  `/opt/xilinx/xrt`; for another prefix, set `XILINX_XRT` to it. The Nix
-  build pins the pair in [`.devops/nix/xrt`](../.devops/nix/xrt/default.nix).
-  Only `lib/gufo/libgufo_npu_xrt.so`, which Gufo loads on first NPU use,
-  links XRT: `gufo` starts without XRT and runs on the GPU, and libraries
-  bundled in XRT's `lib` directory never replace the ones `gufo` links.
+- XRT has no distribution package: build it with its plugin from
+  [xdna-driver](https://github.com/amd/xdna-driver) into `/opt/xilinx/xrt`, or
+  set `XILINX_XRT`. The Nix build pins both in
+  [`.devops/nix/xrt`](../.devops/nix/xrt/default.nix). Only
+  `lib/gufo/libgufo_npu_xrt.so` links XRT; `gufo` runs GPU-only without it,
+  and XRT's `lib` never shadows `gufo`'s. On Linux, `-DGUFO_REQUIRE_XRT=OFF`
+  builds without XRT (`nix build .#no-xrt`); Windows always needs XRT.
 - If CMake can't find ROCm, pass `-DCMAKE_PREFIX_PATH=/opt/rocm`, and
   `-DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++` if it picks a system Clang.
 - The Nix build applies a [ROCm runtime patch](../.devops/nix/patches/rocr-fixed-cwsr-rocm10.patch)

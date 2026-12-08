@@ -817,6 +817,10 @@
         in
         {
           default = base;
+          # GPU-only build: no XRT and no NPU designs. The AIE designs (iron/
+          # aiecc) need XRT's xclbinutil, so dropping XRT also drops them; this
+          # builds neither gufo_npu_xrt nor the AIE kernels.
+          no-xrt = base.override { xrt = null; iron = null; };
           # Strix Point (Radeon 880M/890M) build; see gufoPackagesGfx1150.
           gfx1150 = gufoPackagesGfx1150.${system}.gufo.override {
             hipArchitectures = [ "gfx1150" ];
