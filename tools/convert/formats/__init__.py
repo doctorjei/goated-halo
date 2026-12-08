@@ -65,7 +65,9 @@ class Action:
         """Sees every plan entry of this action, in output order, once their
         `outs` are known; may append side tensors to an entry's `outs`, with
         their bytes in `data` (written by the orchestrator once the entry's
-        own tensor is), or refuse the set with ValueError."""
+        own tensor is), or refuse the set with ValueError. An entry holds
+        `name`, `rule`, `from` (the input's name), `input` (that GgufSet),
+        `src` (its tensor), `primary` (the primary input's tensor) and `outs`."""
 
     def kv(self, uses: list, metadata: dict) -> list[bytes]:
         """Metadata records for the output; `uses` holds (tensor, options) and

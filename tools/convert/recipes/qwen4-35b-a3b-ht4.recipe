@@ -1,0 +1,13 @@
+# Qwen4-35B-A3B with HT4 dense projections in the 40 trunk layers and an HT4
+# head, taken from a patch tools/ht4/quantize.py wrote; the rest as in the
+# base (the built-in MTP block, blk.40, stays as it is):
+#
+#   python3 tools/convert/convert.py --recipe tools/convert/recipes/qwen4-35b-a3b-ht4.recipe \
+#     --input base=Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf --input patch=ht4-patch.gguf \
+#     --out Qwen4-35B-A3B-HT4.gguf
+#
+# Every tensor these lines match must be in the patch; for a patch of a few
+# layers, narrow the layer pattern. Drop the output line to keep the base head.
+blk\.([0-9]|[1-3][0-9])\.(attn_qkv_gate|ssm_out|attn_[qkv]|attn_output|indexer\.[qk]_proj|ffn_(gate|up|down)_shexp)\.weight   ht4patch  from=patch
+output\.weight                                                                                                     ht4patch  from=patch
+.*                                                                                                                 copy

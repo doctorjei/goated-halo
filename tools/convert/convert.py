@@ -164,7 +164,8 @@ class Plan:
                 errors.append(f"{label}: {e}")
                 continue
             self.entries.append({"name": t["name"], "rule": rule, "action": action, "from": src_name,
-                                 "src": src, "options": action.identity(rule.options), "outs": outs})
+                                 "input": self.inputs[src_name], "src": src, "primary": t,
+                                 "options": action.identity(rule.options), "outs": outs})
         if errors:
             raise Refused("\n".join(errors))
         for name, action in self.actions.items():
@@ -444,6 +445,21 @@ class Runner:
 
     # --- jobs -------------------------------------------------------------------
 
+    def write_data(self, outs) -> set:
+        """Writes the outputs that carry their bytes in `data` (side tensors);
+        returns the shards written, to be synced."""
+        shards = set()
+        for x in outs:
+            if "data" not in x:
+                continue
+            view = memoryview(x["data"])
+            pos = x["offset"]
+            while view:
+                k = os.pwrite(self.fds[x["shard"]], view, pos)
+                view, pos = view[k:], pos + k
+            shards.add(x["shard"])
+        return shards
+
     def copy_job(self, entries):
         t0 = time.monotonic()
         shards = set()
@@ -452,6 +468,7 @@ class Runner:
             g = src["file"]
             copy_range(g.file.fileno(), g.data_offset + src["offset"], self.fds[o["shard"]], o["offset"], o["nbytes"])
             shards.add(o["shard"])
+            shards |= self.write_data(e["outs"][1:])
         for s in shards:
             os.fdatasync(self.fds[s])
         self.finish(entries, "copied", time.monotonic() - t0)
@@ -498,15 +515,7 @@ class Runner:
         if int(result.get("bytes", -1)) != o["nbytes"]:
             raise RuntimeError(f"gguf_encode wrote {result.get('bytes')} bytes, planned {o['nbytes']}")
         check = " ".join(f"{k}={v}" for k, v in result.items() if k not in ("bytes", "seconds"))
-        sides = [x for x in e["outs"] if "data" in x]
-        for x in sides:
-            fd = self.fds[x["shard"]]
-            view = memoryview(x["data"])
-            pos = x["offset"]
-            while view:
-                k = os.pwrite(fd, view, pos)
-                view, pos = view[k:], pos + k
-        for s in {x["shard"] for x in sides}:
+        for s in self.write_data(e["outs"]):
             os.fdatasync(self.fds[s])
         if self.cache:
             try:

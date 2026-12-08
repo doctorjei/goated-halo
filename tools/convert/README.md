@@ -70,8 +70,20 @@ Built-in formats:
   the output gets `<arch>.experts.rotation = hadamard128`. The bytes equal
   `quantize.py`'s for the same inputs, seed and layers.
 
+- `ht4patch`: a tensor already encoded as HT4
+  (`src/runtime/quant/ht4_store.hpp`), taken from a patch input such as
+  `tools/ht4/quantize.py` writes; needs `from=PATCH` and no worker. The
+  primary input's tensor of the same name must have the same shape; the HT4
+  bytes are copied unchanged, and after each tensor `X.weight` come its F16
+  rotation vectors `X_rot.su` (cols) and `X_rot.sv` (rows) from the patch.
+  The patch must carry a `*.dense.rotation = hadamard128` key, and the output
+  gets `<arch>.dense.rotation = hadamard128`, which Gufo's qwen4exp loader
+  needs for HT4 tensors.
+
 `recipes/` holds ready recipes, e.g. `qwen4-35b-a3b-i4r128.recipe` (I4R128
-experts in Qwen4-35B-A3B's trunk layers, from a BF16 source onto a base).
+experts in Qwen4-35B-A3B's trunk layers, from a BF16 source onto a base) and
+`qwen4-35b-a3b-ht4.recipe` (an HT4 patch's dense projections of the trunk
+layers and its head onto a base).
 
 ## Resuming and stopping
 
@@ -143,6 +155,7 @@ python3 tools/convert/test_recipe.py
 GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_convert.py
 GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_i4r128.py
 GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_encoders.py
+python3 tools/convert/test_ht4patch.py
 ```
 
 `test_encoders.py` needs the real worker: it checks the fp8g bytes, the
@@ -152,5 +165,7 @@ side file, and a run resumed within its second pass.
 `GUFO_CONVERT_ENCODER` set it also checks that the real worker writes the
 same bytes. `test_i4r128.py` checks the sign draw and the plan, and with numpy
 that the output equals `tools/i4r128/quantize.py`'s, through a numpy stand-in
-worker and, with `GUFO_CONVERT_ENCODER`, the real one. The converter itself
-uses only the Python 3 standard library.
+worker and, with `GUFO_CONVERT_ENCODER`, the real one. `test_ht4patch.py`
+merges a synthetic HT4 patch onto a Q8_0 base and checks the output's
+tensors, bytes, vectors and key, and the refusals. The converter itself uses
+only the Python 3 standard library.
