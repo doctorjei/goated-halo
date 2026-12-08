@@ -48,7 +48,22 @@ output\.weight             drop
 - `from=NAME` takes the same-named tensor from another `--input`. Unknown
   actions and keys are errors; path options are relative to the recipe file.
 
-Built-in formats: `f32` (the source decoded to F32, no options).
+Built-in formats:
+
+- `f32`: the source decoded to F32, no options.
+- `i4r128`: Gufo's rotated 4-bit expert format
+  (`src/runtime/quant/i4r128_store.hpp`), for
+  `blk.N.ffn_{gate,up,down}_exps.weight` only; option `seed` (default 128).
+  A layer's three expert tensors must all use it, with one seed. After the
+  layer's last expert tensor come its five F16 sign tensors
+  (`ffn_experts_rot.su`, `ffn_gate_exps_rot.sv`, `ffn_up_exps_rot.sv`,
+  `ffn_down_exps_rot.su`, `ffn_down_exps_rot.sv`), drawn from numpy's
+  `default_rng([seed, layer])` as `tools/i4r128/quantize.py` drew them, and
+  the output gets `<arch>.experts.rotation = hadamard128`. The bytes equal
+  `quantize.py`'s for the same inputs, seed and layers.
+
+`recipes/` holds ready recipes, e.g. `qwen4-35b-a3b-i4r128.recipe` (I4R128
+experts in Qwen4-35B-A3B's trunk layers, from a BF16 source onto a base).
 
 ## Resuming and stopping
 
@@ -99,7 +114,10 @@ It reads the source rows in pieces with positional reads through
 the page cache, writes the encoded bytes at the given offset and syncs them.
 A format is one `encode_<name>.cpp` that registers a `Format`
 (`encode_format.hpp`), listed in `GUFO_CONVERT_FORMATS` in `CMakeLists.txt`,
-plus `formats/<name>.py` declaring its recipe options.
+plus `formats/<name>.py` declaring its recipe options, the worker options it
+passes per tensor and any side tensors. `i4r128` takes its signs as worker
+options `su=HEX sv=HEX`: bit i (byte i / 8, bit i % 8) is set where sign i is
+-1.
 
 ## Checks
 
@@ -107,8 +125,12 @@ plus `formats/<name>.py` declaring its recipe options.
 python3 tools/convert/test_gguf.py
 python3 tools/convert/test_recipe.py
 GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_convert.py
+GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_i4r128.py
 ```
 
 `test_convert.py` runs on synthetic GGUFs with a stand-in worker; with
 `GUFO_CONVERT_ENCODER` set it also checks that the real worker writes the
-same bytes. Uses only the Python 3 standard library.
+same bytes. `test_i4r128.py` checks the sign draw and the plan, and with numpy
+that the output equals `tools/i4r128/quantize.py`'s, through a numpy stand-in
+worker and, with `GUFO_CONVERT_ENCODER`, the real one. The converter itself
+uses only the Python 3 standard library.

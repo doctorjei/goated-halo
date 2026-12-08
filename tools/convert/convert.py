@@ -167,6 +167,13 @@ class Plan:
                                  "src": src, "options": action.identity(rule.options), "outs": outs})
         if errors:
             raise Refused("\n".join(errors))
+        for name, action in self.actions.items():
+            mine = [e for e in self.entries if e["rule"].action == name]
+            if mine:
+                try:
+                    action.finish_outputs(mine)
+                except ValueError as e:
+                    raise Refused(f"{name}: {e}") from None
         names = [o["name"] for e in self.entries for o in e["outs"]]
         if len(set(names)) != len(names):
             raise Refused("the recipe writes some tensor names twice")
@@ -176,7 +183,7 @@ class Plan:
         for e in self.entries:
             uses.setdefault(e["rule"].action, []).append((e["src"], e["rule"].options))
         for action_name, used in uses.items():
-            for rec in self.actions[action_name].kv(used):
+            for rec in self.actions[action_name].kv(used, dict(primary.kv)):
                 key = G.kv_value(rec)[0]
                 kv = [r for r in kv if G.kv_value(r)[0] != key] + [rec]
 
@@ -445,7 +452,7 @@ class Runner:
                "--in", f"{g.path.resolve()}:{g.data_offset + src['offset']}:{src['type']}",
                "--out", f"{self.part(o['shard']).resolve()}:{o['offset']}", "--threads", str(self.args.threads)]
         cmd += ["--check"] if self.args.check else []
-        cmd += e["action"].worker_args(e["rule"].options)
+        cmd += e["action"].worker_args(src, e["rule"].options)
         # A session of its own keeps a terminal's Ctrl-C from reaching the
         # worker: the first signal lets running tensors finish.
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, start_new_session=True)
@@ -462,6 +469,16 @@ class Runner:
         if int(result.get("bytes", -1)) != o["nbytes"]:
             raise RuntimeError(f"gguf_encode wrote {result.get('bytes')} bytes, planned {o['nbytes']}")
         check = " ".join(f"{k}={v}" for k, v in result.items() if k not in ("bytes", "seconds"))
+        sides = [x for x in e["outs"] if "data" in x]
+        for x in sides:
+            fd = self.fds[x["shard"]]
+            view = memoryview(x["data"])
+            pos = x["offset"]
+            while view:
+                k = os.pwrite(fd, view, pos)
+                view, pos = view[k:], pos + k
+        for s in {x["shard"] for x in sides}:
+            os.fdatasync(self.fds[s])
         if self.cache:
             try:
                 self.cache.store(key, [(self.fds[x["shard"]], x["offset"], x["nbytes"]) for x in e["outs"]],

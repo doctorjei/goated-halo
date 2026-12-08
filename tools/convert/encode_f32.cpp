@@ -36,6 +36,7 @@ bool Encode(const EncodeJob& job, std::string* error) {
 }
 
 bool Decode(const EncodedReader& in, std::span<const std::uint64_t> dims,
+            const std::map<std::string, std::string>& /*options*/,
             std::uint64_t row, std::uint64_t count, float* out,
             std::string* error) {
   return in.ReadAt(row * dims[0] * sizeof(float), out,

@@ -1,0 +1,11 @@
+# Qwen4-35B-A3B with I4R128 routed experts in the 40 trunk layers, the rest
+# as in the base (the built-in MTP block, blk.40, stays as it is):
+#
+#   python3 tools/convert/convert.py --recipe tools/convert/recipes/qwen4-35b-a3b-i4r128.recipe \
+#     --input base=Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+#     --input src=<the BF16 GGUF, any shard> \
+#     --out Qwen4-35B-A3B-I4R128.gguf --encoder build/release/gguf_encode
+#
+# The same bytes as tools/i4r128/quantize.py --layers 0-39 (seed 128).
+blk\.([0-9]|[1-3][0-9])\.ffn_(gate|up|down)_exps\.weight   i4r128  from=src seed=128
+.*                                                       copy

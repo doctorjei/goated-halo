@@ -426,6 +426,7 @@ add_library(gufo_core STATIC
   src/runtime/quant/ggml_dequant.cpp
   src/runtime/quant/ggml_gemm.cpp
   src/runtime/quant/ht4_store.cpp
+  src/runtime/quant/i4r128_store.cpp
   src/runtime/quant/i4r_rotation.cpp
   src/runtime/quant/q6g64_store.cpp
   src/formats/audio_decode/cpp/audio.cpp
@@ -1886,6 +1887,11 @@ endfunction()
   target_link_libraries(q6g64_store_test PRIVATE gufo_core)
   add_test(NAME q6g64_store_test COMMAND q6g64_store_test)
   set_tests_properties(q6g64_store_test PROPERTIES LABELS "cpu;core;quant")
+
+  add_executable(i4r128_store_test tests/runtime/quant/i4r128_store_test.cpp)
+  target_link_libraries(i4r128_store_test PRIVATE gufo_core)
+  add_test(NAME i4r128_store_test COMMAND i4r128_store_test)
+  set_tests_properties(i4r128_store_test PROPERTIES LABELS "cpu;core;quant")
 
   add_executable(i4r_rotation_test tests/runtime/quant/i4r_rotation_test.cpp)
   target_link_libraries(i4r_rotation_test PRIVATE gufo_core)

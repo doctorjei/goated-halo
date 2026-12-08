@@ -167,14 +167,15 @@ int Size(int argc, char** argv) {
 bool Check(const Format& format, SourceReader& source,
            const std::filesystem::path& out_path, std::uint64_t out_offset,
            std::uint64_t out_bytes, std::span<const std::uint64_t> dims,
-           double* rel_rmse, double* max_abs, std::string* error) {
+           const std::map<std::string, std::string>& options, double* rel_rmse,
+           double* max_abs, std::string* error) {
   const platform::PlatformFile file = platform::OpenReadFile(out_path, error);
   if (file == platform::kInvalidFile) {
     return false;
   }
   const EncodedReader reader(file, out_offset, out_bytes);
   const std::uint64_t cols = source.cols();
-  const std::uint64_t chunk = ChunkRows(cols);
+  const std::uint64_t chunk = ChunkRows(cols, format.row_group);
   std::vector<float> want(chunk * cols);
   std::vector<float> got(chunk * cols);
   double err = 0.0;
@@ -184,7 +185,7 @@ bool Check(const Format& format, SourceReader& source,
   for (std::uint64_t row = 0; ok && row < source.rows(); row += chunk) {
     const std::uint64_t n = std::min(chunk, source.rows() - row);
     ok = source.ReadRows(row, n, want.data(), error) &&
-         format.decode(reader, dims, row, n, got.data(), error);
+         format.decode(reader, dims, options, row, n, got.data(), error);
     for (std::uint64_t i = 0; ok && i < n * cols; ++i) {
       if (!std::isfinite(got[i])) {
         *error = "decoded a non-finite value";
@@ -279,8 +280,8 @@ int Encode(int argc, char** argv) {
   if (check) {
     double rel_rmse = 0.0;
     double max_abs = 0.0;
-    if (!Check(format, source, out_path, out[0], bytes, args.dims, &rel_rmse,
-               &max_abs, &error)) {
+    if (!Check(format, source, out_path, out[0], bytes, args.dims, options,
+               &rel_rmse, &max_abs, &error)) {
       return Fail("check: " + error);
     }
     char text[96];
@@ -301,8 +302,9 @@ void RegisterFormat(const Format& format) {
   Registry().push_back(format);
 }
 
-std::uint64_t ChunkRows(std::uint64_t cols) noexcept {
-  return std::max<std::uint64_t>(1, (std::uint64_t{64} << 20) / 4 / cols);
+std::uint64_t ChunkRows(std::uint64_t cols, std::uint64_t group) noexcept {
+  const std::uint64_t rows = (std::uint64_t{64} << 20) / 4 / cols;
+  return std::max<std::uint64_t>(1, rows / group) * group;
 }
 
 OutputWriter::~OutputWriter() {

@@ -79,12 +79,16 @@ struct Format {
   std::uint64_t (*size)(std::span<const std::uint64_t> dims);
   bool (*encode)(const EncodeJob& job, std::string* error);
   /// Decodes rows [row, row + count) to f32 for --check; null skips the
-  /// check. Decoded rows are compared with the source rows.
+  /// check. Decoded rows are compared with the source rows. `row` and
+  /// `count` are multiples of `row_group`.
   bool (*decode)(const EncodedReader& in, std::span<const std::uint64_t> dims,
+                 const std::map<std::string, std::string>& options,
                  std::uint64_t row, std::uint64_t count, float* out,
                  std::string* error) = nullptr;
   /// --check fails above this relative RMS error.
   double check_limit = 0.0;
+  /// Rows the encoding couples: --check decodes whole groups of them.
+  std::uint64_t row_group = 1;
 };
 
 void RegisterFormat(const Format& format);
@@ -93,8 +97,10 @@ struct FormatRegistrar {
   explicit FormatRegistrar(const Format& format) { RegisterFormat(format); }
 };
 
-/// Rows per piece so a piece of f32 rows stays near 64 MiB (at least one).
-[[nodiscard]] std::uint64_t ChunkRows(std::uint64_t cols) noexcept;
+/// Rows per piece so a piece of f32 rows stays near 64 MiB: a multiple of
+/// `group` rows, at least one group.
+[[nodiscard]] std::uint64_t ChunkRows(std::uint64_t cols,
+                                      std::uint64_t group = 1) noexcept;
 
 }  // namespace gufo::convert
 

@@ -3,8 +3,9 @@
 A format module defines `FORMAT`, an `Action` (usually a `WorkerFormat`). It
 declares its recipe options and may refuse a tensor in `check`; `outputs`
 lists the tensors it writes in place of its input tensor (its own first, then
-any side tensors), `kv` adds metadata markers when the format is used, and
-`worker_args` passes its options to the gguf_encode worker.
+any side tensors), `finish_outputs` may add side tensors that depend on
+several input tensors, `kv` adds metadata markers when the format is used,
+and `worker_args` passes a tensor's options to the gguf_encode worker.
 """
 from __future__ import annotations
 
@@ -59,11 +60,22 @@ class Action:
         """Tensors written for `tensor`: dicts of name, ne, type, nbytes."""
         return []
 
-    def kv(self, uses: list) -> list[bytes]:
-        """Metadata records for the output; `uses` holds (tensor, options)."""
+    def finish_outputs(self, entries: list[dict]):
+        """Sees every plan entry of this action, in output order, once their
+        `outs` are known; may append side tensors to an entry's `outs`, with
+        their bytes in `data` (written by the orchestrator once the entry's
+        own tensor is), or refuse the set with ValueError."""
+
+    def kv(self, uses: list, metadata: dict) -> list[bytes]:
+        """Metadata records for the output; `uses` holds (tensor, options) and
+        `metadata` the primary input's raw records by key."""
         return []
 
-    def worker_args(self, options: dict) -> list[str]:
+    def worker_keys(self, options: dict) -> set:
+        """The worker options `worker_args` passes."""
+        return set(options)
+
+    def worker_args(self, tensor, options: dict) -> list[str]:
         return [f"{k}={v}" for k, v in sorted(options.items())]
 
     def ram_bytes(self, tensor, options: dict) -> int:
@@ -135,7 +147,7 @@ class WorkerFormat(Action):
             raise ValueError(f"{encoder.path} was built without format {self.name}")
         if tensor["type"] not in encoder.sources:
             raise ValueError(f"{self.name} cannot read source type {tensor['type']}")
-        missing = set(options) - encoder.keys[self.name]
+        missing = self.worker_keys(options) - encoder.keys[self.name]
         if missing:
             raise ValueError(f"{encoder.path} does not take {self.name} options {sorted(missing)}")
 

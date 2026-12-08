@@ -25,3 +25,8 @@ python3 tools/i4r128/quantize.py \
   `tools/convert/gguf.py`. Checks: `test_i4r128.py` (format, rotation,
   scale search), `test_quantize.py` (a synthetic GGUF end to end) and
   `tools/convert/test_gguf.py` (the GGUF reader and writer).
+
+`tools/convert/convert.py` writes the same file with
+`tools/convert/recipes/qwen4-35b-a3b-i4r128.recipe` (or a recipe of your own
+for other layers and seeds), through the C++ encoder
+`src/runtime/quant/i4r128_store.hpp`, which writes the bytes `i4r128.py` does.
