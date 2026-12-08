@@ -602,4 +602,40 @@ void HtColumnSquares(const float* x, const void* xh, std::size_t stride,
                      stride != 0 ? stride : cols, rows, cols, acc);
 }
 
+namespace {
+__global__ void GramKernel(const float* x, const __half* xh, std::size_t stride,
+                           std::uint32_t rows, std::uint32_t cols, float* g) {
+  const std::uint32_t bx = blockIdx.x, by = blockIdx.y;
+  if (by > bx)
+    return;
+  __shared__ float a[16][17];
+  __shared__ float b[16][17];
+  const std::uint32_t tx = threadIdx.x, ty = threadIdx.y;
+  const auto at = [&](std::uint32_t r, std::uint32_t c) {
+    return x != nullptr ? x[std::size_t{r} * cols + c]
+                        : __half2float(xh[std::size_t{r} * stride + c]);
+  };
+  float acc = 0.0F;
+  for (std::uint32_t r0 = 0; r0 < rows; r0 += 16) {
+    const std::uint32_t r = r0 + ty;
+    a[ty][tx] = r < rows ? at(r, by * 16 + tx) : 0.0F;
+    b[ty][tx] = r < rows ? at(r, bx * 16 + tx) : 0.0F;
+    __syncthreads();
+#pragma unroll
+    for (int q = 0; q < 16; ++q)
+      acc += a[q][ty] * b[q][tx];
+    __syncthreads();
+  }
+  g[std::size_t{by * 16 + ty} * cols + bx * 16 + tx] += acc;
+}
+}  // namespace
+
+void HtGram(const float* x, const void* xh, std::size_t stride,
+            std::uint32_t rows, std::uint32_t cols, float* g,
+            hipStream_t stream) {
+  hipLaunchKernelGGL(GramKernel, dim3(cols / 16, cols / 16), dim3(16, 16), 0,
+                     stream, x, static_cast<const __half*>(xh),
+                     stride != 0 ? stride : cols, rows, cols, g);
+}
+
 }  // namespace gufo::models::qwen4exp::rocm

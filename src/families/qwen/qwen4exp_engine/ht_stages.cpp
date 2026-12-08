@@ -251,6 +251,72 @@ void RecordStats(const LinearJob& j, const LinearInput& in,
                         in.half_stride, in.rows, s.cols, s.acc, stream);
   s.rows += in.rows;
 }
+// SCRATCH (calibration): X^T X of each distinct HT4 projection input (keyed
+// by the first projection reading it), written at exit to
+// $GUFO_SCRATCH_HESSIANS as records of [u32 name count]{[u32 length][name]}
+// [u32 cols][u64 rows][upper triangle of X^T X / rows, f32 row-major].
+struct GramStats {
+  float* g{nullptr};
+  std::uint32_t cols{0};
+  std::uint64_t rows{0};
+  std::vector<std::string> names;
+};
+std::map<std::string, GramStats>& Grams() {
+  static std::map<std::string, GramStats> grams;
+  return grams;
+}
+void DumpGrams() {
+  const char* path = std::getenv("GUFO_SCRATCH_HESSIANS");
+  std::FILE* f = path != nullptr ? std::fopen(path, "wb") : nullptr;
+  if (f == nullptr)
+    return;
+  (void)hipDeviceSynchronize();
+  for (const auto& [key, s] : Grams()) {
+    std::vector<float> h(std::size_t{s.cols} * s.cols);
+    (void)hipMemcpy(h.data(), s.g, h.size() * sizeof(float),
+                    hipMemcpyDeviceToHost);
+    const auto n = static_cast<std::uint32_t>(s.names.size());
+    std::fwrite(&n, 4, 1, f);
+    for (const std::string& name : s.names) {
+      const auto len = static_cast<std::uint32_t>(name.size());
+      std::fwrite(&len, 4, 1, f);
+      std::fwrite(name.data(), 1, len, f);
+    }
+    std::fwrite(&s.cols, 4, 1, f);
+    std::fwrite(&s.rows, 8, 1, f);
+    const float inv = s.rows != 0 ? 1.0F / static_cast<float>(s.rows) : 0.0F;
+    for (std::uint32_t i = 0; i < s.cols; ++i) {
+      float* row = h.data() + std::size_t{i} * s.cols;
+      for (std::uint32_t j = i; j < s.cols; ++j)
+        row[j] *= inv;
+      std::fwrite(row + i, 4, s.cols - i, f);
+    }
+  }
+  std::fclose(f);
+  std::fprintf(stderr, "input Hessians: %zu inputs -> %s\n", Grams().size(),
+               path);
+}
+void RecordGram(std::span<const LinearJob> jobs, const LinearInput& in,
+                hipStream_t stream) {
+  const std::string& key = State(jobs[0].w).name;
+  GramStats& s = Grams()[key];
+  if (s.g == nullptr) {
+    if (Grams().size() == 1)
+      std::atexit(DumpGrams);
+    s.cols = jobs[0].w.cols();
+    (void)hipMalloc(&s.g, std::size_t{s.cols} * s.cols * sizeof(float));
+    (void)hipMemsetAsync(s.g, 0, std::size_t{s.cols} * s.cols * sizeof(float),
+                         stream);
+  }
+  for (const LinearJob& j : jobs) {
+    const std::string& name = State(j.w).name;
+    if (std::find(s.names.begin(), s.names.end(), name) == s.names.end())
+      s.names.push_back(name);
+  }
+  rocm::HtGram(in.x, in.x != nullptr ? nullptr : in.x_half, in.half_stride,
+               in.rows, s.cols, s.g, stream);
+  s.rows += in.rows;
+}
 }  // namespace
 
 bool HtProjections::Run(const StageContext& ctx,
@@ -259,6 +325,8 @@ bool HtProjections::Run(const StageContext& ctx,
   if (std::getenv("GUFO_SCRATCH_ACTSTATS") != nullptr && in.ids == nullptr)
     for (const LinearJob& j : jobs)
       RecordStats(j, in, ctx.stream);
+  if (std::getenv("GUFO_SCRATCH_HESSIANS") != nullptr && in.ids == nullptr)
+    RecordGram(jobs, in, ctx.stream);
   if (in.ids != nullptr || in.slots != 1 || counter_words_ == nullptr) {
     if (ctx.error != nullptr)
       *ctx.error = "HT4 projections are dense and need their scratch";
