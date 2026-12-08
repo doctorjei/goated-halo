@@ -600,6 +600,15 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
             c.hidden_size, c.hc_count, c.rms_eps, stream_);
 }
 
+
+// SCRATCH (MTP investigation): see executor_passes.cpp.
+extern int g_scratch_layer;
+extern int g_scratch_mix;
+extern std::uint32_t g_scratch_start;
+void ScratchDump(hipStream_t stream, const float* d, std::uint32_t layer,
+                 std::uint32_t tag, std::uint32_t rows, std::uint32_t start,
+                 std::uint32_t cols);
+
 bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                      float* mixed, float* inject, std::uint32_t n_tokens,
                      std::string* error_msg, bool half_only,
@@ -714,8 +723,17 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
         AssignError(error_msg, "W8A8 mixer down projection failed");
         return false;
       }
-    } else if (!Dense(m.down, s_.xn, s_.lo, n_tokens, error_msg)) {
-      return false;
+    } else {
+      const bool dump = g_scratch_layer == 0;
+      const auto tag = static_cast<std::uint32_t>(3 + 3 * g_scratch_mix);
+      if (dump)
+        ScratchDump(stream_, s_.xn, 0, tag, n_tokens, g_scratch_start,
+                    c.HcDim());
+      if (!Dense(m.down, s_.xn, s_.lo, n_tokens, error_msg))
+        return false;
+      if (dump)
+        ScratchDump(stream_, s_.lo, 0, tag + 1, n_tokens, g_scratch_start,
+                    c.hc_low_rank);
     }
     const float scale = 1.0F / static_cast<float>(c.hc_count);
     const std::uint32_t lo_q8_cols = static_cast<std::uint32_t>(
@@ -734,6 +752,11 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       if (!Dense(m.up, s_.lo, s_.hc_gate, n_tokens, error_msg)) {
         return false;
       }
+      if (g_scratch_layer == 0)
+        ScratchDump(stream_, s_.hc_gate, 0,
+                    static_cast<std::uint32_t>(5 + 3 * g_scratch_mix),
+                    n_tokens, g_scratch_start, c.HcDim());
+      ++g_scratch_mix;
     }
   }
   const bool fused_inject =

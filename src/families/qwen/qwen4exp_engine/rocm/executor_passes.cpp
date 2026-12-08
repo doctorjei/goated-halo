@@ -10,7 +10,11 @@ namespace gufo::models::qwen4exp::rocm {
 // snapshots and the MTP verification passes.
 
 
-namespace {
+// SCRATCH: the layer and mixer call ScratchDump records inside HcMix.
+int g_scratch_layer = -1;
+int g_scratch_mix = 0;
+std::uint32_t g_scratch_start = 0;
+
 // SCRATCH (MTP investigation): GUFO_SCRATCH_LAYERDUMP=FILE appends, for every
 // decode pass, [layer tag rows start_pos cols] and rows x cols f32 of a
 // buffer (tag 0: attention mixer output, 1: attention/linear block output,
@@ -31,7 +35,6 @@ void ScratchDump(hipStream_t stream, const float* d, std::uint32_t layer,
     std::fclose(f);
   }
 }
-}  // namespace
 
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& pass, std::string* error_msg,
@@ -635,6 +638,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   for (std::uint32_t il = first_layer; il < end_layer; ++il) {
     if (!session.CheckCancellation(error_msg))
       return false;
+    g_scratch_layer = prefill_phase ? -1 : static_cast<int>(il);
+    g_scratch_mix = 0;
+    g_scratch_start = start_pos;
     const DeviceLayer* view = &layers[il];
     if (prompt_layer_hook_ && prefill_phase &&
         !PromptLayer(il, n, &view, error_msg))
