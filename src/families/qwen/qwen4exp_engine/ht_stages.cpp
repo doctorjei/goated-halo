@@ -272,6 +272,12 @@ bool HtProjections::Run(const StageContext& ctx,
       *ctx.error = "HT4 projection without F32 rows on the kernels";
     return false;
   }
+  // SCRATCH (MTP reply investigation): one line per pass at layer 0's qkv.
+  if (std::getenv("GUFO_SCRATCH_ROUTELOG") != nullptr &&
+      State(jobs[0].w).name == "blk.0.attn_qkv.weight")
+    std::fprintf(stderr, "ROUTE phase=%s rows=%u n_tokens=%u wide=%d\n",
+                 ctx.phase == Phase::kPrompt ? "prompt" : "decode", in.rows,
+                 ctx.n_tokens, wide ? 1 : 0);
   return wide ? Wide(ctx, jobs, in) : Narrow(ctx, jobs, in);
 }
 
