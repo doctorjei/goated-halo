@@ -296,6 +296,13 @@ target_link_libraries(qwen4exp_decode_attn_bench PRIVATE qwen4exp_test_hip)
 add_executable(qwen4exp_routed_gemm_bench EXCLUDE_FROM_ALL routed_gemm_bench.cpp)
 target_link_libraries(qwen4exp_routed_gemm_bench PRIVATE qwen4exp_test_hip)
 
+# Scratch: HT4 wide-pass decode vs GEMM split (has its own kernels).
+add_executable(qwen4exp_ht4_decode_gemm_bench EXCLUDE_FROM_ALL ht4_decode_gemm_bench.cpp)
+set_source_files_properties(ht4_decode_gemm_bench.cpp PROPERTIES LANGUAGE HIP)
+target_compile_options(qwen4exp_ht4_decode_gemm_bench PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;-Wno-unused-command-line-argument>)
+target_link_libraries(qwen4exp_ht4_decode_gemm_bench PRIVATE qwen4exp_test_hip)
+
 
 # gpu_probe under each model's name: logits against the F32 oracle, MTP audits
 # and cost calibration, launched through the model's own Ops().
