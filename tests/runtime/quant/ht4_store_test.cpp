@@ -164,8 +164,8 @@ int main() {
       se += (double{src[i]} - back[i]) * (double{src[i]} - back[i]);
       ss += double{src[i]} * src[i];
     }
-    Check(se / ss < 0.006, "ht encode error " + std::to_string(se / ss) +
-                               " below 0.006");
+    Check(se / ss < 0.006,
+          "ht encode error " + std::to_string(se / ss) + " below 0.006");
     bool signs = true;
     for (const std::uint16_t v : su1)
       signs = signs && (v == HalfBits(1.0F) || v == HalfBits(-1.0F));

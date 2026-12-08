@@ -116,7 +116,7 @@ float RandomSign(std::uint64_t seed, std::uint64_t i) noexcept {
 /// joined in a circle, whose codebook values are nearest its targets. The
 /// tiles share one pass, a SIMD lane each.
 class TileSearch {
- public:
+public:
   static constexpr unsigned kLanes = 8;
 
   /// `target` holds kLanes tiles of 256 values (value order); `states` gets
@@ -142,7 +142,7 @@ class TileSearch {
     Run(t.data(), overlap, states);
   }
 
- private:
+private:
   static constexpr std::size_t kStates = 65536;
   static constexpr std::size_t kGroups = 4096;
 
@@ -239,10 +239,18 @@ class TileSearch {
       for (unsigned l = 0; l < L; ++l)
         v[l] = t[i * L + l];
       switch (Nibble(i)) {
-        case 0: Step<0>(v, cb, back); break;
-        case 1: Step<1>(v, cb, back); break;
-        case 2: Step<2>(v, cb, back); break;
-        default: Step<3>(v, cb, back); break;
+        case 0:
+          Step<0>(v, cb, back);
+          break;
+        case 1:
+          Step<1>(v, cb, back);
+          break;
+        case 2:
+          Step<2>(v, cb, back);
+          break;
+        default:
+          Step<3>(v, cb, back);
+          break;
       }
     }
     for (unsigned l = 0; l < L; ++l) {

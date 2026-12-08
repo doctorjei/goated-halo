@@ -38,9 +38,8 @@ bool DecodeHt4ToF16(const void* payload, std::uint64_t cols, std::uint64_t rows,
 /// A batch trellis search: for `tiles` tiles of 256 targets each (value
 /// order), the 256 states of each whose codebook values are nearest in least
 /// squares, joined in a circle. Returns false on failure.
-using Ht4TileSearch = std::function<bool(const float* targets,
-                                         std::size_t tiles,
-                                         std::uint16_t* states)>;
+using Ht4TileSearch = std::function<bool(
+    const float* targets, std::size_t tiles, std::uint16_t* states)>;
 
 /// Encodes row-major f32 `w` (`rows` x `cols`, both multiples of 128) as a
 /// kHT4 `payload` of rows * cols / 2 bytes with its f16 rotation vectors: `su`
