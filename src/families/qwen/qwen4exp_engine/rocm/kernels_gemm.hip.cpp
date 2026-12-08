@@ -89,8 +89,13 @@ __device__ __forceinline__ unsigned RasterGroupTokens(std::size_t batch,
   return batch >= 4096 ? 1024U : 4096U;
 }
 
+// SCRATCH (bench only): nonzero overrides every raster group size.
+__device__ unsigned g_scratch_group_tokens = 0;
+
 template<int BN>
 __device__ __forceinline__ RasterTile GroupedRasterTile(unsigned group_tokens) {
+  if (g_scratch_group_tokens != 0)
+    group_tokens = g_scratch_group_tokens;
   const unsigned group_tiles = max(1U, group_tokens / BN);
   const unsigned per_group = group_tiles * gridDim.y;
   const unsigned linear = (blockIdx.y * gridDim.x) + blockIdx.x;
@@ -2912,6 +2917,12 @@ bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
              : DenseF16SsmGemmImpl<false>(
                    w, x, conv_w, history, qkvz, convolved, n_tokens, m, k,
                    channels, kernel, stream, checkpoints, z_stream, z_start);
+}
+
+// SCRATCH (bench only).
+void ScratchSetRasterGroup(unsigned tokens) {
+  (void)hipMemcpyToSymbol(HIP_SYMBOL(g_scratch_group_tokens), &tokens,
+                          sizeof(tokens));
 }
 
 }  // namespace gufo::models::qwen4exp::rocm
