@@ -203,6 +203,80 @@ int main() {
           "ht encode refuses K % 128");
   }
 
+  // Block LDLQ: with the second moments H of inputs that share a few strong
+  // directions, the error in the products W x (tr(E H E^T) / tr(W H W^T))
+  // falls well below that of the plain encode, independent of threads.
+  {
+    constexpr std::size_t kRows = 128;
+    constexpr std::size_t kCols = 256;
+    constexpr std::size_t kSamples = 1024;
+    const auto src = Matrix(kRows, kCols);
+    const auto basis = Matrix(4, kCols);
+    const auto noise = Matrix(kSamples, kCols + 4);
+    std::vector<double> x(kSamples * kCols);
+    for (std::size_t s = 0; s < kSamples; ++s)
+      for (std::size_t c = 0; c < kCols; ++c) {
+        double v = 0.3 * noise[s * (kCols + 4) + c];
+        for (std::size_t j = 0; j < 4; ++j)
+          v += 30.0 * noise[s * (kCols + 4) + kCols + j] * basis[j * kCols + c];
+        x[s * kCols + c] = v;
+      }
+    std::vector<float> h(kCols * kCols);
+    for (std::size_t i = 0; i < kCols; ++i)
+      for (std::size_t j = 0; j < kCols; ++j) {
+        double v = 0;
+        for (std::size_t s = 0; s < kSamples; ++s)
+          v += x[s * kCols + i] * x[s * kCols + j];
+        h[i * kCols + j] = static_cast<float>(v / kSamples);
+      }
+    // tr(D H D^T) / tr(W H W^T) for D = W - decoded.
+    const auto output_error = [&](const std::vector<float>& back) {
+      double se = 0;
+      double ss = 0;
+      for (std::size_t r = 0; r < kRows; ++r)
+        for (std::size_t i = 0; i < kCols; ++i)
+          for (std::size_t j = 0; j < kCols; ++j) {
+            const double hij = h[i * kCols + j];
+            const double di = double{src[r * kCols + i]} - back[r * kCols + i];
+            const double dj = double{src[r * kCols + j]} - back[r * kCols + j];
+            se += di * hij * dj;
+            ss += double{src[r * kCols + i]} * hij * src[r * kCols + j];
+          }
+      return se / ss;
+    };
+    std::vector<std::uint8_t> p(kRows * kCols / 2), p4(p.size());
+    std::vector<std::uint16_t> su(kCols), sv(kRows), su4(kCols), sv4(kRows);
+    std::vector<float> back(kRows * kCols);
+    Check(q::EncodeHt4(src.data(), kCols, kRows, 7, p.data(), su.data(),
+                       sv.data(), &error, 4) &&
+              q::DecodeHt4(p.data(), kCols, kRows, su.data(), sv.data(),
+                           back.data(), &error, 1),
+          "ht plain encode for the LDLQ comparison");
+    const double plain = output_error(back);
+    q::Ht4LdlqOptions options;
+    options.seed = 7;
+    options.threads = 2;
+    options.chunk_rows = 128;
+    Check(q::EncodeHt4Ldlq(src.data(), kCols, kRows, h.data(), options,
+                           p.data(), su.data(), sv.data(), &error) &&
+              q::DecodeHt4(p.data(), kCols, kRows, su.data(), sv.data(),
+                           back.data(), &error, 1),
+          "ht LDLQ encode runs and decodes");
+    const double ldlq = output_error(back);
+    Check(ldlq < 0.5 * plain, "ht LDLQ output error " + std::to_string(ldlq) +
+                                  " below half the plain " +
+                                  std::to_string(plain));
+    options.threads = 4;
+    Check(q::EncodeHt4Ldlq(src.data(), kCols, kRows, h.data(), options,
+                           p4.data(), su4.data(), sv4.data(), &error) &&
+              p4 == p && su4 == su && sv4 == sv,
+          "ht LDLQ encode independent of threads");
+    options.chunk_rows = 100;
+    Check(!q::EncodeHt4Ldlq(src.data(), kCols, kRows, h.data(), options,
+                            p.data(), su.data(), sv.data(), &error),
+          "ht LDLQ refuses chunks of partial bands");
+  }
+
   std::printf("%s\n", failures == 0 ? "ALL PASS" : "FAILURES");
   return failures == 0 ? 0 : 1;
 }

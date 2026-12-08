@@ -546,4 +546,259 @@ bool EncodeHt4(const float* w, std::uint64_t cols, std::uint64_t rows,
   }
 }
 
+namespace {
+
+/// The 128-point rotation of the columns of a cols x cols matrix from both
+/// sides with the column signs: Hn S h S Hn (Hn on each 128 block).
+void RotateHessian(std::vector<double>& h, std::size_t k, const float* su) {
+  for (std::size_t i = 0; i < k; ++i)
+    for (std::size_t j = 0; j < k; ++j)
+      h[i * k + j] *= double{su[i]} * su[j];
+  std::vector<float> row(k);
+  for (int pass = 0; pass < 2; ++pass) {
+    for (std::size_t i = 0; i < k; ++i) {
+      for (std::size_t j = 0; j < k; ++j)
+        row[j] = static_cast<float>(h[i * k + j]);
+      for (std::size_t g = 0; g < k / 128; ++g)
+        Fwht128(row.data() + g * 128);
+      for (std::size_t j = 0; j < k; ++j)
+        h[i * k + j] = double{row[j]} / std::sqrt(128.0);
+    }
+    for (std::size_t i = 0; i < k; ++i)  // transpose: the second pass rotates
+      for (std::size_t j = i + 1; j < k; ++j)  // the other side
+        std::swap(h[i * k + j], h[j * k + i]);
+  }
+}
+
+/// The block feedback N (row-major k x k, nonzero only in blocks j < b) of
+/// h = (I + N) D (I + N)^T with 16-wide blocks: a Cholesky of h in reversed
+/// order, made block-unit. Returns false if h is not positive definite.
+bool BlockFeedback(const std::vector<double>& h, std::size_t k,
+                   std::vector<float>& n, unsigned threads) {
+  constexpr std::size_t g = 16;
+  // c: lower Cholesky of the reversed matrix (index r = k - 1 - original).
+  std::vector<double> c(k * k, 0.0);
+  const auto at = [&](std::size_t r, std::size_t s) {
+    return h[(k - 1 - r) * k + (k - 1 - s)];
+  };
+  for (std::size_t j = 0; j < k; ++j) {
+    double d = at(j, j);
+    for (std::size_t p = 0; p < j; ++p)
+      d -= c[j * k + p] * c[j * k + p];
+    if (!(d > 0))
+      return false;
+    const double cjj = std::sqrt(d);
+    c[j * k + j] = cjj;
+    ParallelFor(k - j - 1, threads, [&](std::size_t t) {
+      const std::size_t i = j + 1 + t;
+      double v = at(i, j);
+      const double* ci = c.data() + i * k;
+      const double* cj = c.data() + j * k;
+      for (std::size_t p = 0; p < j; ++p)
+        v -= ci[p] * cj[p];
+      c[i * k + j] = v / cjj;
+    });
+  }
+  // L = C blockdiag(C_bb)^-1: each block column times the inverse of its
+  // (lower triangular) diagonal block, solved row by row.
+  n.assign(k * k, 0.0F);
+  for (std::size_t b0 = 0; b0 < k; b0 += g) {
+    ParallelFor(k - b0 - g, threads, [&](std::size_t t) {
+      const std::size_t i = b0 + g + t;  // reversed row below the block
+      double x[g];
+      for (std::size_t q = 0; q < g; ++q)  // x C_bb = c_i,b (forward solve)
+        x[q] = c[i * k + b0 + q];
+      for (std::size_t q = g; q-- > 0;) {
+        for (std::size_t r = q + 1; r < g; ++r)
+          x[q] -= x[r] * c[(b0 + r) * k + b0 + q];
+        x[q] /= c[(b0 + q) * k + b0 + q];
+      }
+      // Back to original order: N[orig(b0+q)][orig(i)] = L[i][b0+q]... the
+      // reversal maps a lower entry to an upper one.
+      for (std::size_t q = 0; q < g; ++q)
+        n[(k - 1 - i) * k + (k - 1 - (b0 + q))] = static_cast<float>(x[q]);
+    });
+  }
+  return true;
+}
+
+}  // namespace
+
+bool EncodeHt4Ldlq(const float* w, std::uint64_t cols, std::uint64_t rows,
+                   const float* hessian, const Ht4LdlqOptions& options,
+                   void* payload, std::uint16_t* su, std::uint16_t* sv,
+                   std::string* error) noexcept {
+  const auto fail = [&](const char* message) {
+    if (error != nullptr)
+      *error = message;
+    return false;
+  };
+  const std::size_t k = cols;
+  if (core::RowSizedEncodedBytes(GgmlType::kHT4, k * rows, k) == 0)
+    return fail("HT4 tensor shape is not whole 128 x 128 tiles");
+  if (hessian == nullptr || options.chunk_rows == 0 ||
+      options.chunk_rows % 128 != 0)
+    return fail("HT4 LDLQ needs a Hessian and chunk rows in whole bands");
+  try {
+    const unsigned threads = options.threads;
+    std::vector<float> suf(k);
+    for (std::size_t c = 0; c < k; ++c) {
+      suf[c] = RandomSign(options.seed, c);
+      su[c] = FloatToHalf(suf[c]);
+    }
+    // The rotated, damped Hessian and its block feedback.
+    std::vector<double> h(hessian, hessian + k * k);
+    for (std::size_t i = 0; i < k; ++i)  // symmetric by construction
+      for (std::size_t j = i + 1; j < k; ++j)
+        h[i * k + j] = h[j * k + i] = 0.5 * (h[i * k + j] + h[j * k + i]);
+    RotateHessian(h, k, suf.data());
+    double mean = 0;
+    for (std::size_t i = 0; i < k; ++i)
+      mean += h[i * k + i];
+    mean /= static_cast<double>(k);
+    for (std::size_t i = 0; i < k; ++i)
+      h[i * k + i] += options.damp * (mean > 0 ? mean : 1.0);
+    std::vector<float> n;
+    if (!BlockFeedback(h, k, n, threads))
+      return fail("HT4 LDLQ: the damped Hessian is not positive definite");
+    h = {};
+
+    constexpr unsigned kBits = 4;
+    const std::size_t bands = rows / 128;
+    const std::size_t band_tiles = k / 2;
+    const std::size_t col_tiles = k / 16;
+    const std::size_t chunk = options.chunk_rows / 128;
+    auto* out = static_cast<std::uint8_t*>(payload);
+    std::vector<float> m, acc, targets, q;
+    std::vector<std::uint16_t> states;
+    for (std::size_t first = 0; first < bands; first += chunk) {
+      const std::size_t nb = std::min(chunk, bands - first);
+      const std::size_t nr = nb * 128;
+      // The chunk's rotated rows (the targets of a plain encode).
+      m.resize(nr * k);
+      ParallelFor(nb, threads, [&](std::size_t b) {
+        const std::size_t band = first + b;
+        const float* wb = w + band * 128 * k;
+        float* mb = m.data() + b * 128 * k;
+        std::copy(wb, wb + 128 * k, mb);
+        for (std::size_t r = 0; r < 128; ++r) {
+          double ss = 0;
+          for (std::size_t c = 0; c < k; ++c)
+            ss += double{wb[r * k + c]} * wb[r * k + c];
+          const float rms =
+              static_cast<float>(std::sqrt(ss / static_cast<double>(k)));
+          const float scale = (rms > 0 ? rms : 1.0F) *
+                              RandomSign(~options.seed, band * 128 + r);
+          for (std::size_t c = 0; c < k; ++c)
+            mb[r * k + c] *= suf[c] / scale;
+        }
+        RotateBand(mb, k);
+      });
+      acc.assign(nr * k, 0.0F);
+      q.assign(nr * k, 0.0F);
+      targets.resize(nb * 8 * 256);
+      states.resize(nb * 8 * 256);
+      for (std::size_t ct = 0; ct < col_tiles; ++ct) {
+        // This column block's tiles of every band, targets carrying the
+        // feedback of the earlier blocks.
+        for (std::size_t b = 0; b < nb; ++b)
+          for (std::size_t rt = 0; rt < 8; ++rt)
+            for (unsigned i = 0; i < 256; ++i) {
+              const std::size_t r = b * 128 + rt * 16 + (i / 8) % 16;
+              const std::size_t c = ct * 16 + 8 * (i / 128) + i % 8;
+              targets[(b * 8 + rt) * 256 + i] = m[r * k + c] + acc[r * k + c];
+            }
+        const std::size_t tiles = nb * 8;
+        if (options.search) {
+          if (!options.search(targets.data(), tiles, states.data()))
+            return fail("HT4 tile search failed");
+        } else {
+          constexpr std::size_t L = TileSearch::kLanes;
+          std::vector<float> pad(L * 256, 0.0F);
+          ParallelFor((tiles + L - 1) / L, threads, [&](std::size_t batch) {
+            thread_local TileSearch cpu;
+            thread_local std::vector<std::uint16_t> st(L * 256);
+            const std::size_t t0 = batch * L;
+            const std::size_t count = std::min(L, tiles - t0);
+            const float* src = targets.data() + t0 * 256;
+            std::vector<float> local;
+            if (count < L) {
+              local.assign(L * 256, 0.0F);
+              std::copy(src, src + count * 256, local.begin());
+              src = local.data();
+            }
+            cpu.Encode(src, st.data());
+            std::copy(st.begin(), st.begin() + count * 256,
+                      states.begin() + t0 * 256);
+          });
+        }
+        // Pack the tiles; the block's decoded values and its error against
+        // the plain targets.
+        for (std::size_t b = 0; b < nb; ++b)
+          for (std::size_t rt = 0; rt < 8; ++rt) {
+            const std::uint16_t* st = states.data() + (b * 8 + rt) * 256;
+            std::uint32_t words[32] = {};
+            for (unsigned i = 0; i < 256; ++i) {
+              words[i / 8] |= std::uint32_t{st[i] & 0xFU} << (28 - 4 * (i % 8));
+              const std::size_t r = b * 128 + rt * 16 + (i / 8) % 16;
+              const std::size_t c = ct * 16 + 8 * (i / 128) + i % 8;
+              q[r * k + c] = Codebook()[st[i]];
+            }
+            const std::size_t tile = ct * 8 + rt;  // payload order in a band
+            std::memcpy(out + ((first + b) * band_tiles + tile) * 32 * kBits,
+                        words, sizeof(words));
+          }
+        // Feed this block's error forward: acc[:, later] += E_b N[b, later].
+        const std::size_t c0 = ct * 16;
+        if (c0 + 16 < k) {
+          ParallelFor(nr, threads, [&](std::size_t r) {
+            float e[16];
+            for (std::size_t j = 0; j < 16; ++j)
+              e[j] = m[r * k + c0 + j] - q[r * k + c0 + j];
+            float* ar = acc.data() + r * k;
+            for (std::size_t j = 0; j < 16; ++j) {
+              const float* nj = n.data() + (c0 + j) * k;
+              const float ej = e[j];
+              for (std::size_t c = c0 + 16; c < k; ++c)
+                ar[c] += ej * nj[c];
+            }
+          });
+        }
+      }
+      // Row scales: rotate the decoded rows back and fit each to its source.
+      ParallelFor(nb, threads, [&](std::size_t b) {
+        const std::size_t band = first + b;
+        float* qb = q.data() + b * 128 * k;
+        RotateBand(qb, k);
+        const float* wb = w + band * 128 * k;
+        for (std::size_t r = 0; r < 128; ++r) {
+          if (!options.refit_rows) {
+            double ss = 0;
+            for (std::size_t c = 0; c < k; ++c)
+              ss += double{wb[r * k + c]} * wb[r * k + c];
+            const float rms =
+                static_cast<float>(std::sqrt(ss / static_cast<double>(k)));
+            sv[band * 128 + r] =
+                FloatToHalf((rms > 0 ? rms : 1.0F) *
+                            RandomSign(~options.seed, band * 128 + r));
+            continue;
+          }
+          double wr = 0;
+          double rr = 0;
+          for (std::size_t c = 0; c < k; ++c) {
+            const double d = double{qb[r * k + c]} * suf[c];
+            wr += d * wb[r * k + c];
+            rr += d * d;
+          }
+          sv[band * 128 + r] =
+              FloatToHalf(rr > 0 ? static_cast<float>(wr / rr) : 0.0F);
+        }
+      });
+    }
+    return true;
+  } catch (...) {
+    return fail("HT4 LDLQ encode failed (allocation or thread start)");
+  }
+}
+
 }  // namespace gufo::quant

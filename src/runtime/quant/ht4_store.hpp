@@ -53,6 +53,32 @@ bool EncodeHt4(const float* w, std::uint64_t cols, std::uint64_t rows,
                std::uint16_t* sv, std::string* error, unsigned threads = 0,
                const Ht4TileSearch& search = {}) noexcept;
 
+/// Options of EncodeHt4Ldlq.
+struct Ht4LdlqOptions {
+  std::uint64_t seed{1};
+  unsigned threads{0};
+  /// Replaces the CPU trellis search (see EncodeHt4).
+  Ht4TileSearch search;
+  /// Damping added to the Hessian's diagonal, as a fraction of its mean.
+  float damp{0.01F};
+  /// Rows encoded together (a multiple of 128): more rows batch more tiles
+  /// per search call and use more memory.
+  std::uint32_t chunk_rows{8192};
+  /// Refit each row's scale to the source row after the search.
+  bool refit_rows{true};
+};
+
+/// EncodeHt4 for the output error of a known input distribution: `hessian`
+/// is the cols x cols input second moment E[x x^T] (row-major f32). Columns
+/// are encoded in 16-wide blocks in order, each block's targets carrying the
+/// earlier blocks' errors through the block LDL factor of the rotated,
+/// damped Hessian (block LDLQ), so the search minimizes
+/// tr(E H E^T) instead of the plain squared error. Same outputs as EncodeHt4.
+bool EncodeHt4Ldlq(const float* w, std::uint64_t cols, std::uint64_t rows,
+                   const float* hessian, const Ht4LdlqOptions& options,
+                   void* payload, std::uint16_t* su, std::uint16_t* sv,
+                   std::string* error) noexcept;
+
 }  // namespace gufo::quant
 
 #endif  // GUFO_RUNTIME_QUANT_HT4_STORE_HPP_
