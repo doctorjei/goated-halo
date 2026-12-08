@@ -23,6 +23,15 @@ bool DecodeQ6g64ToF16(const void* payload, std::uint64_t cols,
                       std::uint64_t rows, std::uint16_t* out16,
                       std::string* error, unsigned threads = 0) noexcept;
 
+/// Encodes row-major f32 `w` (`rows` x `cols`) as a kQ6G64 `payload` of rows
+/// padded rows: per group of 64, the f16 (scale, bias) with the smallest
+/// squared error among the min/max range and two ranges shrunk toward the
+/// median. The payload does not depend on `threads`. Returns false with
+/// `error` set on a shape the store refuses or a NaN input.
+bool EncodeQ6g64(const float* w, std::uint64_t cols, std::uint64_t rows,
+                 void* payload, std::string* error,
+                 unsigned threads = 0) noexcept;
+
 }  // namespace gufo::quant
 
 #endif  // GUFO_RUNTIME_QUANT_Q6G64_STORE_HPP_

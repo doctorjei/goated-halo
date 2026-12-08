@@ -1,12 +1,15 @@
 // Checks src/runtime/quant/q6g64_store against the public hgn-spec v1.1.0
-// TEST-VECTORS.md (a q6g64 row) and the kQ6G64 size rule.
+// TEST-VECTORS.md (a q6g64 row) and the kQ6G64 size rule, and the encoder
+// by round trips.
 
 #include "src/runtime/quant/q6g64_store.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
 
@@ -64,6 +67,68 @@ int main() {
   Check(
       gufo::core::RowSizedEncodedBytes(GgmlType::kQ6G64, 100u * 64u, 100) == 0,
       "size q6g64 rejects K % 64");
+
+  // Encoder: an on-grid row (f16-exact scale and bias, codes spanning 0..63
+  // in each group) comes back exactly.
+  {
+    std::vector<float> w(128);
+    for (int i = 0; i < 128; ++i) {
+      const int code = i % 64 == 0 ? 0 : i % 64 == 1 ? 63 : (37 * i + 5) % 64;
+      w[i] = i < 64 ? static_cast<float>(code) * 0.03125F - 1.0F
+                    : static_cast<float>(code) * 0.75F + 2.5F;
+    }
+    std::vector<unsigned char> p(112);
+    std::vector<float> back(128);
+    Check(q::EncodeQ6g64(w.data(), 128, 1, p.data(), &error, 1) &&
+              q::DecodeQ6g64(p.data(), 128, 1, back.data(), &error, 1) &&
+              back == w,
+          "q6g64 encode of an on-grid row is exact");
+  }
+
+  // A pseudo-random 8 x 320 matrix (padded rows) with per-row scales and an
+  // outlier. Measured relative squared error 5.7e-4; bound 2e-3.
+  {
+    constexpr std::uint64_t kRows = 8;
+    constexpr std::uint64_t kCols = 320;
+    constexpr std::size_t kRowBytes = 272;
+    std::vector<float> w(kRows * kCols);
+    std::uint32_t x = 12345;
+    for (std::size_t r = 0; r < kRows; ++r) {
+      for (std::size_t c = 0; c < kCols; ++c) {
+        x = x * 1664525u + 1013904223u;
+        const float u = static_cast<float>(x >> 8) / 16777216.0F - 0.5F;
+        w[r * kCols + c] = u * static_cast<float>(1u << r) * 0.01F;
+      }
+    }
+    w[3 * kCols + 100] = 5.0F;
+    std::vector<unsigned char> p1(kRows * kRowBytes, 0xAA);
+    std::vector<unsigned char> p4(kRows * kRowBytes, 0x55);
+    std::vector<float> back(kRows * kCols);
+    Check(q::EncodeQ6g64(w.data(), kCols, kRows, p1.data(), &error, 1) &&
+              q::EncodeQ6g64(w.data(), kCols, kRows, p4.data(), &error, 4),
+          "q6g64 encode runs");
+    Check(p1 == p4, "q6g64 encode does not depend on the thread count");
+    bool pad = true;
+    for (std::size_t r = 0; r < kRows; ++r)
+      for (std::size_t b = 13 * kCols / 16; b < kRowBytes; ++b)
+        pad = pad && p1[r * kRowBytes + b] == 0;
+    Check(pad, "q6g64 encode zeroes the row padding");
+    Check(q::DecodeQ6g64(p1.data(), kCols, kRows, back.data(), &error, 1),
+          "q6g64 decode of the encoded matrix runs");
+    double err = 0.0;
+    double ref = 0.0;
+    for (std::size_t i = 0; i < w.size(); ++i) {
+      err += (back[i] - w[i]) * static_cast<double>(back[i] - w[i]);
+      ref += w[i] * static_cast<double>(w[i]);
+    }
+    std::printf("q6g64 round-trip relative squared error %.3g\n", err / ref);
+    Check(err / ref < 2e-3, "q6g64 encode round trip");
+    Check(!q::EncodeQ6g64(w.data(), 100, 1, p1.data(), &error, 1),
+          "q6g64 encode refuses K % 64");
+    w[3] = std::nanf("");
+    Check(!q::EncodeQ6g64(w.data(), 64, 1, p1.data(), &error, 1),
+          "q6g64 encode refuses NaN");
+  }
 
   std::printf("%s\n", failures == 0 ? "ALL PASS" : "FAILURES");
   return failures == 0 ? 0 : 1;
