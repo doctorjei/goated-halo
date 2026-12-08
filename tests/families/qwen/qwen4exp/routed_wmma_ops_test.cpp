@@ -934,7 +934,7 @@ void CheckGatedDecodeShape() {
     for (int t = 0; t < tokens; ++t)
       if (qwen4exp_mmq_moe_gated_vec(static_cast<int>(type), wa, wb,
                                      dx + t * cols, di + t * used,
-                                     single + std::size_t{t} * used * rows,
+                                     single + static_cast<std::size_t>(t) * used * rows,
                                      rows, cols, 1, experts, used, nullptr))
         throw std::runtime_error("single-token gated launch failed");
     const auto reference = Download(single, count);
@@ -945,7 +945,7 @@ void CheckGatedDecodeShape() {
         throw std::runtime_error("multi-token gated launch failed");
       const auto out = Download(batch, count);
       if (std::memcmp(reference.data(), out.data(),
-                      std::size_t{n} * used * rows * sizeof(float)) != 0) {
+                      static_cast<std::size_t>(n) * used * rows * sizeof(float)) != 0) {
         std::size_t i = 0;
         while (std::memcmp(&reference[i], &out[i], sizeof(float)) == 0)
           ++i;
@@ -998,7 +998,7 @@ void CheckGatedWideShape() {
     for (int t = 0; t < tokens; ++t)
       if (qwen4exp_mmq_moe_gated_vec(static_cast<int>(type), wa, wb,
                                      dx + t * cols, di + t * used,
-                                     single + std::size_t{t} * used * rows,
+                                     single + static_cast<std::size_t>(t) * used * rows,
                                      rows, cols, 1, experts, used, nullptr))
         throw std::runtime_error("single-token gated launch failed");
     const auto reference = Download(single, count);
@@ -1009,7 +1009,7 @@ void CheckGatedWideShape() {
         throw std::runtime_error("wide gated launch failed");
       const auto out = Download(batch, count);
       if (std::memcmp(reference.data(), out.data(),
-                      std::size_t{n} * used * rows * sizeof(float)) != 0) {
+                      static_cast<std::size_t>(n) * used * rows * sizeof(float)) != 0) {
         std::size_t i = 0;
         while (std::memcmp(&reference[i], &out[i], sizeof(float)) == 0)
           ++i;
@@ -1064,7 +1064,7 @@ void CheckQ6KHeadWidths() {
     if (qwen4exp_mmq_q6_K_dense_vec_preq(dw,
                                          static_cast<const std::uint8_t*>(dq) +
                                              qwen4exp_mmq_q8_1_bytes(t, cols),
-                                         single + std::size_t{t} * rows, rows,
+                                         single + static_cast<std::size_t>(t) * rows, rows,
                                          1, cols, nullptr))
       throw std::runtime_error("one-input head launch failed");
   const auto reference = Download(single, count);
@@ -1073,7 +1073,7 @@ void CheckQ6KHeadWidths() {
       throw std::runtime_error("multi-input head launch failed");
     const auto out = Download(batch, count);
     if (std::memcmp(reference.data(), out.data(),
-                    std::size_t{n} * rows * sizeof(float)) != 0) {
+                    static_cast<std::size_t>(n) * rows * sizeof(float)) != 0) {
       std::size_t i = 0;
       while (std::memcmp(&reference[i], &out[i], sizeof(float)) == 0)
         ++i;
