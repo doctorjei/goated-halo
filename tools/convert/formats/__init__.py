@@ -57,7 +57,8 @@ class Action:
         """Raises ValueError when the action cannot handle `tensor`."""
 
     def outputs(self, tensor, options: dict, encoder) -> list[dict]:
-        """Tensors written for `tensor`: dicts of name, ne, type, nbytes."""
+        """Tensors written for `tensor`: dicts of name, ne, type, nbytes; with
+        "file": GROUP a tensor goes to a side file (see convert.py's Plan)."""
         return []
 
     def finish_outputs(self, entries: list[dict]):

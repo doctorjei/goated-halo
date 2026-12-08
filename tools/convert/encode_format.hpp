@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <span>
@@ -60,12 +61,15 @@ private:
 
 /// One tensor to encode: its source rows, its output region, its GGUF shape
 /// and the format's KEY=VALUE options (only keys the format declares).
+/// `state` is a file of this tensor's own (it may not exist yet) where a
+/// format that resumes part way keeps its progress; empty without --state.
 struct EncodeJob {
   SourceReader& source;
   OutputWriter& output;
   std::span<const std::uint64_t> dims;
   const std::map<std::string, std::string>& options;
   unsigned threads;
+  std::filesystem::path state = {};
 };
 
 /// A format of the gguf_encode worker. Each encode_<name>.cpp defines one and
@@ -97,8 +101,8 @@ struct FormatRegistrar {
   explicit FormatRegistrar(const Format& format) { RegisterFormat(format); }
 };
 
-/// Rows per piece so a piece of f32 rows stays near 64 MiB: a multiple of
-/// `group` rows, at least one group.
+/// Rows per piece: --chunk-rows, else so a piece of f32 rows stays near
+/// 64 MiB; rounded down to a multiple of `group` rows, at least one group.
 [[nodiscard]] std::uint64_t ChunkRows(std::uint64_t cols,
                                       std::uint64_t group = 1) noexcept;
 

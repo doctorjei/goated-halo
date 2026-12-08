@@ -187,22 +187,46 @@ class Plan:
                 key = G.kv_value(rec)[0]
                 kv = [r for r in kv if G.kv_value(r)[0] != key] + [rec]
 
-        shards, size = [[]], 0
+        # An output with "file": GROUP goes to the side file OUT-GROUP.gguf
+        # instead; its "link" names the key ("{arch}" filled in) that tells
+        # the main output the side file's name.
+        shards, size, sides = [[]], 0, {}
         for e in self.entries:
-            if not e["outs"]:
+            main = [o for o in e["outs"] if "file" not in o]
+            for o in e["outs"]:
+                if "file" in o:
+                    sides.setdefault(o["file"], []).append(o)
+            if not main:
                 continue
-            nbytes = sum(G.align_up(o["nbytes"], primary.alignment) for o in e["outs"])
+            nbytes = sum(G.align_up(o["nbytes"], primary.alignment) for o in main)
             if args.split_size and shards[-1] and size + nbytes > args.split_size:
                 shards.append([])
                 size = 0
-            shards[-1].append(e)
+            shards[-1] += main
             size += nbytes
-        headers = G.shard_headers(kv, [[(o["name"], o["ne"], o["type"], o["nbytes"]) for e in s for o in e["outs"]]
+        stem = Path(args.out).name.removesuffix(".gguf")
+        side_paths = [Path(args.out).with_name(f"{stem}-{group}.gguf") for group in sides]
+        arch = [G.kv_value(r)[2] for r in kv if G.kv_value(r)[0] == "general.architecture"]
+        links = {}
+        for path, outs in zip(side_paths, sides.values()):
+            for o in outs:
+                if "link" in o:
+                    if not arch:
+                        raise Refused(f"{o['name']}: no general.architecture to name the link key by")
+                    links.setdefault(o["link"].format(arch=arch[0]), set()).add(path.name)
+        for key, names in links.items():
+            if len(names) > 1:
+                raise Refused(f"{key} would name several side files: {', '.join(sorted(names))}")
+            kv = [r for r in kv if G.kv_value(r)[0] != key] + [G.kv_record(key, G.STRING, names.pop())]
+        side_kv = [r for r in kv if G.kv_value(r)[0] in ("general.architecture", "general.alignment")]
+        headers = G.shard_headers(kv, [[(o["name"], o["ne"], o["type"], o["nbytes"]) for o in s]
                                        for s in shards], primary.alignment)
-        self.paths = G.shard_paths(Path(args.out), len(shards))
+        headers += [G.header(side_kv, [(o["name"], o["ne"], o["type"], o["nbytes"]) for o in outs],
+                             primary.alignment) for outs in sides.values()]
+        shards += list(sides.values())
+        self.paths = G.shard_paths(Path(args.out), len(shards) - len(sides)) + side_paths
         self.headers, self.sizes = [], []
-        for i, (s, (head, offsets)) in enumerate(zip(shards, headers)):
-            outs = [o for e in s for o in e["outs"]]
+        for i, (outs, (head, offsets)) in enumerate(zip(shards, headers)):
             for o, off in zip(outs, offsets):
                 o["shard"], o["offset"] = i, len(head) + off
             self.headers.append(head)
@@ -280,6 +304,10 @@ class Work:
 
     def marker(self, name: str) -> Path:
         return self.done / quote(name, safe="")
+
+    def state(self, name: str) -> Path:
+        """Where a worker that resumes part way keeps its progress."""
+        return self.path / "state" / quote(name, safe="")
 
     def is_done(self, e) -> bool:
         p = self.marker(e["name"])
@@ -450,7 +478,8 @@ class Runner:
         g = src["file"]
         cmd = [str(self.plan.encoder.path), "encode", e["rule"].action, *map(str, src["ne"]),
                "--in", f"{g.path.resolve()}:{g.data_offset + src['offset']}:{src['type']}",
-               "--out", f"{self.part(o['shard']).resolve()}:{o['offset']}", "--threads", str(self.args.threads)]
+               "--out", f"{self.part(o['shard']).resolve()}:{o['offset']}", "--threads", str(self.args.threads),
+               "--state", str(self.work.state(e["name"]).resolve())]
         cmd += ["--check"] if self.args.check else []
         cmd += e["action"].worker_args(src, e["rule"].options)
         # A session of its own keeps a terminal's Ctrl-C from reaching the
@@ -507,6 +536,10 @@ class Runner:
     # --- the run ----------------------------------------------------------------
 
     def create_parts(self):
+        # A worker's state describes pieces already in the old .part; with
+        # a new .part it would skip pieces that are now zero.
+        if (self.work.path / "state").exists():
+            shutil.rmtree(self.work.path / "state")
         for i, (head, size) in enumerate(zip(self.plan.headers, self.plan.sizes)):
             fd = os.open(self.part(i), os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
             try:
@@ -594,6 +627,7 @@ class Runner:
         if not self.prepare():
             print(f"already complete: {', '.join(map(str, plan.paths))}")
             return 0
+        (work.path / "state").mkdir(exist_ok=True)
         report = work.path / "report.tsv"
         new_report = not report.exists()
         self.report = report.open("a")
@@ -610,6 +644,7 @@ class Runner:
             e["redo"] = bool(redo and redo.fullmatch(e["name"]))
             if e["redo"]:
                 work.marker(e["name"]).unlink(missing_ok=True)
+                work.state(e["name"]).unlink(missing_ok=True)
             if e["outs"] and not work.is_done(e) and (only is None or only.fullmatch(e["name"])):
                 pending.append(e)
         fsync_dir(work.done)

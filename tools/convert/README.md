@@ -51,6 +51,14 @@ output\.weight             drop
 Built-in formats:
 
 - `f32`: the source decoded to F32, no options.
+- `fp8g`: FP8G (`src/runtime/quant/fp8g_store`), in two passes over the
+  source (the largest |v|, then the codes); a stopped run resumes within the
+  second pass. `file=GROUP` writes the tensor to the side file
+  `OUT-GROUP.gguf` (its only metadata is `general.architecture`) and sets
+  `{arch}.ple.table_file` in the output to that file's name; tensors with
+  the same GROUP share the file. Gufo's qwen4exp loader on `main` does not
+  read that key yet; without `file=` the table stays in the output, which
+  it does load.
 - `i4r128`: Gufo's rotated 4-bit expert format
   (`src/runtime/quant/i4r128_store.hpp`), for
   `blk.N.ffn_{gate,up,down}_exps.weight` only; option `seed` (default 128).
@@ -68,13 +76,16 @@ experts in Qwen4-35B-A3B's trunk layers, from a BF16 source onto a base).
 ## Resuming and stopping
 
 The work directory (`--work`, default `OUT.work`) holds `plan.json`, a
-`done/` marker per finished tensor, `report.tsv` and a copy of the recipe.
-Output is written to `OUT.gguf.part` at the planned offsets; a tensor counts
-as done once its bytes are synced and its marker is written. The `.part`
-files are renamed only when every tensor is done.
+`done/` marker per finished tensor, `state/` files of workers that resume
+part way, `report.tsv` and a copy of the recipe. Output is written to
+`OUT.gguf.part` (and any side files' `.part`) at the planned offsets; a
+tensor counts as done once its bytes are synced and its marker is written.
+The `.part` files are renamed only when every tensor is done.
 
 - Rerunning the same command resumes; a tensor that was cut off is written
-  again at its offset. A finished output reports `already complete`.
+  again at its offset. A finished output reports `already complete`. If a
+  `.part` file is missing or damaged before any tensor is done, the `.part`
+  files are made again and `state/` is cleared.
 - A run whose plan differs from `plan.json` (recipe actions or options,
   inputs, input files' size or modification time, split size, encoder build)
   is refused with the differences listed. `--jobs` and `--threads` may change.
@@ -106,8 +117,13 @@ Nothing is evicted; remove files from DIR to free space.
 gguf_encode formats
 gguf_encode size FMT NE0 [NE1 ...]
 gguf_encode encode FMT NE0 [NE1 ...] --in FILE:OFFSET:TYPE --out FILE:OFFSET
-    [--threads N] [--check] [KEY=VALUE ...]
+    [--threads N] [--chunk-rows N] [--state FILE] [--check] [KEY=VALUE ...]
 ```
+
+`--chunk-rows` sets the rows per piece (default: about 64 MiB of f32),
+rounded down to whole row groups of formats that couple rows (i4r128: 128).
+`--state` names a file where a format that resumes part way keeps its
+progress; `convert.py` passes `WORK/state/<tensor>`.
 
 It reads the source rows in pieces with positional reads through
 `src/runtime/quant/ggml_dequant` (any GGML type it decodes), drops them from
@@ -126,7 +142,11 @@ python3 tools/convert/test_gguf.py
 python3 tools/convert/test_recipe.py
 GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_convert.py
 GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_i4r128.py
+GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_encoders.py
 ```
+
+`test_encoders.py` needs the real worker: it checks the fp8g bytes, the
+side file, and a run resumed within its second pass.
 
 `test_convert.py` runs on synthetic GGUFs with a stand-in worker; with
 `GUFO_CONVERT_ENCODER` set it also checks that the real worker writes the

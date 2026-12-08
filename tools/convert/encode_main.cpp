@@ -5,13 +5,15 @@
 //   gguf_encode formats
 //   gguf_encode size FMT NE0 [NE1 ...]
 //   gguf_encode encode FMT NE0 [NE1 ...] --in FILE:OFFSET:TYPE
-//       --out FILE:OFFSET [--threads N] [--check] [KEY=VALUE ...]
+//       --out FILE:OFFSET [--threads N] [--chunk-rows N] [--state FILE]
+//       [--check] [KEY=VALUE ...]
 //
 // `formats` prints `source TYPE,...` (the readable source types) and one
 // `format NAME TYPE KEY,...` line per built-in format. `size` prints the
 // encoded byte count. `encode` prints `ok bytes=N seconds=S`, plus
 // `rel_rmse=E max_abs=M` with --check. Errors go to stderr with a nonzero
-// exit status.
+// exit status. --state names a file where a format that resumes part way
+// (fp8g) keeps its progress; a rerun with the same file continues.
 
 #include <algorithm>
 #include <charconv>
@@ -31,6 +33,8 @@
 
 namespace gufo::convert {
 namespace {
+
+std::uint64_t chunk_rows = 0;  // --chunk-rows; 0: ChunkRows's default
 
 std::vector<Format>& Registry() {
   static std::vector<Format> formats;
@@ -63,7 +67,9 @@ int Usage() {
                "       gguf_encode size FMT NE0 [NE1 ...]\n"
                "       gguf_encode encode FMT NE0 [NE1 ...] --in "
                "FILE:OFFSET:TYPE --out FILE:OFFSET\n"
-               "           [--threads N] [--check] [KEY=VALUE ...]\n");
+               "           [--threads N] [--chunk-rows N] [--state FILE] "
+               "[--check]\n"
+               "           [KEY=VALUE ...]\n");
   return 2;
 }
 
@@ -214,6 +220,7 @@ int Encode(int argc, char** argv) {
   std::vector<std::uint64_t> in;
   std::vector<std::uint64_t> out;
   unsigned threads = 0;
+  std::string state;
   bool check = false;
   std::map<std::string, std::string> options;
   for (std::size_t i = 0; i < args.rest.size(); ++i) {
@@ -233,6 +240,12 @@ int Encode(int argc, char** argv) {
         return Fail("--threads expects a count");
       }
       threads = static_cast<unsigned>(n);
+    } else if (a == "--chunk-rows" && has_value) {
+      if (!ParseU64(args.rest[++i], &chunk_rows) || chunk_rows == 0) {
+        return Fail("--chunk-rows expects a count");
+      }
+    } else if (a == "--state" && has_value) {
+      state = std::string(args.rest[++i]);
     } else if (a == "--check") {
       check = true;
     } else if (const auto eq = a.find('=');
@@ -268,7 +281,7 @@ int Encode(int argc, char** argv) {
   if (!writer.Open(out_path, out[0], bytes, &error)) {
     return Fail(out_path + ": " + error);
   }
-  const EncodeJob job{source, writer, args.dims, options, threads};
+  const EncodeJob job{source, writer, args.dims, options, threads, state};
   if (!format.encode(job, &error) || !writer.Sync(&error)) {
     return Fail(std::string(format.name) + ": " + error);
   }
@@ -303,7 +316,8 @@ void RegisterFormat(const Format& format) {
 }
 
 std::uint64_t ChunkRows(std::uint64_t cols, std::uint64_t group) noexcept {
-  const std::uint64_t rows = (std::uint64_t{64} << 20) / 4 / cols;
+  const std::uint64_t rows =
+      chunk_rows != 0 ? chunk_rows : (std::uint64_t{64} << 20) / 4 / cols;
   return std::max<std::uint64_t>(1, rows / group) * group;
 }
 
