@@ -7,6 +7,8 @@
 #include <bit>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
@@ -23,6 +25,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 #include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
+#include "src/runtime/quant/q6g64_store.hpp"  // SCRATCH (GUFO_SCRATCH_Q6_TO_Q8)
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -36,6 +39,18 @@ namespace {
 /// over-read stays inside the allocation (the extra bytes meet zeroed
 /// activation padding and contribute nothing).
 constexpr std::size_t kTailMargin = 4096;
+
+// SCRATCH (A/B, not for upstream): GUFO_SCRATCH_Q6_TO_Q8=1 re-encodes Q6G64
+// HC mixer down/up projections as Q8_0 at upload (decode to f32, then
+// CopyAsQ8_0's rounding), so they take the fused Q8_0 decode mixer instead of
+// running in place. Unset: nothing changes.
+bool ScratchQ6ToQ8() {
+  static const bool on = [] {
+    const char* v = std::getenv("GUFO_SCRATCH_Q6_TO_Q8");
+    return v != nullptr && v[0] == '1';
+  }();
+  return on;
+}
 
 struct Conversion {
   void* source;
@@ -77,6 +92,8 @@ struct Uploader {
   std::uint64_t measured{0};
   /// Mapped GGUF regions indexed by `shard_base + t.shard`.
   std::span<const core::GgufMappedRegion> shards{};
+  /// SCRATCH (GUFO_SCRATCH_Q6_TO_Q8): the one log line was written.
+  bool scratch_q6_to_q8_logged{false};
 
   [[nodiscard]] bool Measuring() const noexcept { return weights == nullptr; }
 
@@ -334,10 +351,16 @@ struct Uploader {
     if (t.empty() || !ok || RejectFormat(t)) {
       return {};
     }
+    // SCRATCH: Q6G64 only under GUFO_SCRATCH_Q6_TO_Q8 (see Mixer()).
+    const bool q6g64 = t.type == core::GgmlType::kQ6G64 && ScratchQ6ToQ8();
     if (t.type != core::GgmlType::kIQ4_NL && t.type != core::GgmlType::kQ6_K &&
-        t.type != core::GgmlType::kQ5_K &&
+        t.type != core::GgmlType::kQ5_K && !q6g64 &&
         !(bf16 && t.type == core::GgmlType::kBF16 && t.cols % 32 == 0)) {
       return Copy(t);
+    }
+    if (q6g64 && t.cols % 64 != 0) {  // SCRATCH: DecodeQ6g64's only refusal
+      Fail(std::string(t.name) + ": Q6G64 rows need whole 64-wide groups");
+      return {};
     }
     constexpr std::size_t kBlock = 32;
     constexpr std::size_t kBlockBytes = 34;
@@ -382,6 +405,8 @@ struct Uploader {
         }
         if (t.type == core::GgmlType::kQ5_K) {
           quant::DequantizeQ5_K(in, values.data(), t.cols);
+        } else if (q6g64) {  // SCRATCH: one padded row (t.RowBytes())
+          (void)quant::DecodeQ6g64(in, t.cols, 1, values.data(), nullptr, 1);
         } else if (t.type == core::GgmlType::kBF16) {
           WidenBF16(reinterpret_cast<const std::uint16_t*>(in), values.data(),
                     t.cols);
@@ -738,6 +763,20 @@ struct Uploader {
     // (llama.cpp's Q8_0 conversion keeps the mixers at BF16) are re-encoded to
     // it; otherwise they would run as separate kernels.
     const auto dense = [&](const TensorRef& t) {
+      // SCRATCH (GUFO_SCRATCH_Q6_TO_Q8): Q6G64 re-encoded as Q8_0 instead of
+      // run in place. The stage state is dropped so CopyAsQ8_0 takes it.
+      if (t.format_state != nullptr && t.type == core::GgmlType::kQ6G64 &&
+          ScratchQ6ToQ8()) {
+        TensorRef plain = t;
+        plain.format_state = nullptr;
+        if (!Measuring() && !scratch_q6_to_q8_logged) {
+          scratch_q6_to_q8_logged = true;
+          std::fprintf(stderr,
+                       "SCRATCH GUFO_SCRATCH_Q6_TO_Q8=1: Q6G64 HC mixer "
+                       "projections re-encoded as Q8_0 at upload\n");
+        }
+        return CopyAsQ8_0(plain);
+      }
       if (t.format_state != nullptr)  // a stage format (Q6G64)
         return Projection(t);
       return t.type == core::GgmlType::kQ5_K ||
