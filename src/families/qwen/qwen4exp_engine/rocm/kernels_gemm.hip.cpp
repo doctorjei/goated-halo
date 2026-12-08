@@ -2882,10 +2882,14 @@ bool DenseF16SsmGemmImpl(const void* w, const __half* x, const float* conv_w,
   if (n_tokens == 0 || !geometry || kernel != kSsmConvTaps) {
     return false;
   }
-  // Row-tile pairs per token tile in launch order (-0.9 %).
+  // Row-tile pairs per token tile in launch order (-0.9 %); F16 rows walk
+  // four row tiles per group: Qwen4-35B-A3B 32.3 to 26.7 ms at 14,336
+  // tokens and 10.0 to 9.4 ms at 4,096, Flash-Next unchanged. Every
+  // known geometry's QKV and Z tile counts divide by 4.
+  constexpr int kRowGroup = kF16W ? 4 : 2;
   const unsigned token_tiles = (n_tokens + 127) / 128;
   const unsigned qkv_tiles = z_stream != nullptr ? channels / 256 : m / 256;
-  LaunchDense<DenseKernel<kF16W, 256, 128, 2, 8, 1, 2, false, true>>(
+  LaunchDense<DenseKernel<kF16W, 256, 128, 2, 8, 1, kRowGroup, false, true>>(
       dim3(token_tiles, qkv_tiles), dim3(kThreads), stream, w, x, qkvz,
       n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
       AttentionProjectionOutput{}, checkpoints, 0, 0, channels);
@@ -2896,7 +2900,7 @@ bool DenseF16SsmGemmImpl(const void* w, const __half* x, const float* conv_w,
     if (hipEventRecord(z_start, stream) != hipSuccess ||
         hipStreamWaitEvent(z_stream, z_start, 0) != hipSuccess)
       z_stream = stream;
-    LaunchDense<DenseKernel<kF16W, 256, 128, 2, 8, 1, 2, false, true>>(
+    LaunchDense<DenseKernel<kF16W, 256, 128, 2, 8, 1, kRowGroup, false, true>>(
         dim3(token_tiles, m / 256 - qkv_tiles), dim3(kThreads), z_stream, w, x,
         qkvz, n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
         AttentionProjectionOutput{}, checkpoints, 0, qkv_tiles, channels);
