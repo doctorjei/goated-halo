@@ -21,6 +21,8 @@
 #include <stdexcept>
 #include <system_error>
 
+#include "src/runtime/quant/fp8g_store.hpp"
+
 namespace gufo::models::qwen4exp {
 namespace {
 
@@ -160,12 +162,7 @@ NgramRowDecoder Fp8gRowDecoder(std::uint32_t row_dim, float scale) {
   // products round as `fp8 * scale` does.
   auto values = std::make_shared<std::array<float, 256>>();
   for (unsigned c = 0; c < 256; ++c) {
-    const unsigned e = (c >> 3) & 15;
-    const unsigned m = c & 7;
-    const float v = e == 0 ? std::ldexp(static_cast<float>(m), -9)
-                           : std::ldexp(static_cast<float>(8 + m),
-                                        static_cast<int>(e) - 10);
-    (*values)[c] = ((c & 0x80) != 0 ? -v : v) * scale;
+    (*values)[c] = quant::Fp8Value(static_cast<std::uint8_t>(c)) * scale;
   }
   return [values, row_dim](const std::uint8_t* src, std::uint32_t, float* dst) {
     for (std::uint32_t i = 0; i < row_dim; ++i) {
