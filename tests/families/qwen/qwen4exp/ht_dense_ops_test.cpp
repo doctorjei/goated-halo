@@ -240,9 +240,13 @@ int main() {
 
   // Verify batches give bit for bit the single-token results, for every
   // projection shape of the v2 weights (split and unsplit inputs).
-  const int verify_shapes[][2] = {{1024, 2560}, {128, 2560},   {256, 2560},
-                                  {6144, 2560}, {10240, 2560}, {12288, 2560},
-                                  {2560, 6144}, {2560, 1024},  {512, 384}};
+  // Rows by inputs: SSM and attention inputs, the shared expert (gate, up and
+  // their pair, down), attention k and v, the outputs and the output head.
+  const int verify_shapes[][2] = {
+      {1024, 2560},  {128, 2560},   {256, 2560},  {6144, 2560},
+      {10240, 2560}, {12288, 2560}, {640, 2560},  {1280, 2560},
+      {512, 2560},   {2560, 640},   {2560, 6144}, {2560, 1024},
+      {512, 384},    {248320, 2560}};
   for (const auto& sh : verify_shapes) {
     Mat m = MakeMat(sh[0], sh[1], rng);
     const auto x = RandomRows(8, m.cols, rng);
