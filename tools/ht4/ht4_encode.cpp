@@ -3,7 +3,10 @@
 //
 //   ht4_encode --file F --offset O --type q8_0|bf16|f16|f32
 //              --cols K --rows N --seed S --out PREFIX
-//              [--threads T] [--search-lib LIB] [--col-weights W.f32]
+//              [--threads T] [--search-lib LIB]
+//              [--col-weights W.f32 [--weight-exponent A] [--clamp LO,HI]]
+//              [--hessian H.f32 | --hessian-upper U.f32]
+//              [--damp D] [--chunk-rows R] [--no-refit]
 //
 // Reads the tensor's bytes at O in F and writes PREFIX.payload (rows * cols / 2
 // bytes), PREFIX.su (cols f16) and PREFIX.sv (rows f16), then prints the
@@ -19,6 +22,14 @@
 // calibration text) makes the encode minimize the activation-weighted error:
 // columns are scaled by d = sqrt(weight) (mean 1, clamped to 0.05..20) before
 // the search and su is divided by d, so the stored tensor still decodes to W.
+// --weight-exponent A uses d = weight^(A/2) instead (A = 1: the square root);
+// --clamp LO,HI bounds d after normalizing it to mean 1 (default 0.05,20).
+//
+// --hessian (cols x cols f32, the input second moment E[x x^T]) encodes for
+// the output error instead (EncodeHt4Ldlq, block LDLQ): --damp is the
+// diagonal damping as a fraction of its mean (0.01), --chunk-rows the rows
+// encoded together (8192), --no-refit keeps the initial row scales.
+// --hessian-upper reads only the upper triangle (row-major, i <= j).
 #include <dlfcn.h>
 
 #include <algorithm>
@@ -90,11 +101,24 @@ bool Write(const std::string& path, const T* data, std::size_t count) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string file, type, out, lib, weights_path;
+  std::string file, type, out, lib, weights_path, hessian_path;
+  bool hessian_upper = false;
+  double weight_exponent = 1.0, clamp_low = 0.05, clamp_high = 20.0;
+  gufo::quant::Ht4LdlqOptions ldlq;
   std::uint64_t offset = 0, cols = 0, rows = 0, seed = 0;
   unsigned threads = 0;
-  for (int i = 1; i + 1 < argc; i += 2) {
-    const std::string k = argv[i], v = argv[i + 1];
+  for (int i = 1; i < argc; i += 2) {
+    const std::string k = argv[i];
+    if (k == "--no-refit") {
+      ldlq.refit_rows = false;
+      --i;
+      continue;
+    }
+    if (i + 1 >= argc) {
+      std::fprintf(stderr, "option %s needs a value\n", k.c_str());
+      return 2;
+    }
+    const std::string v = argv[i + 1];
     if (k == "--file")
       file = v;
     else if (k == "--offset")
@@ -115,6 +139,24 @@ int main(int argc, char** argv) {
       lib = v;
     else if (k == "--col-weights")
       weights_path = v;
+    else if (k == "--weight-exponent")
+      weight_exponent = std::stod(v);
+    else if (k == "--clamp") {
+      const auto comma = v.find(',');
+      if (comma == std::string::npos) {
+        std::fprintf(stderr, "--clamp takes LO,HI\n");
+        return 2;
+      }
+      clamp_low = std::stod(v.substr(0, comma));
+      clamp_high = std::stod(v.substr(comma + 1));
+    } else if (k == "--hessian" || k == "--hessian-upper") {
+      hessian_path = v;
+      hessian_upper = k == "--hessian-upper";
+    }
+    else if (k == "--damp")
+      ldlq.damp = std::stof(v);
+    else if (k == "--chunk-rows")
+      ldlq.chunk_rows = static_cast<std::uint32_t>(std::stoul(v));
     else {
       std::fprintf(stderr, "unknown option %s\n", k.c_str());
       return 2;
@@ -156,8 +198,40 @@ int main(int argc, char** argv) {
       mean += v;
     }
     mean /= static_cast<double>(cols);
+    for (float& v : d) {
+      // v is sqrt(weight); d = weight^(A/2) = v^A, normalized to mean 1.
+      v = static_cast<float>(std::pow(v, weight_exponent));
+    }
+    mean = 0;
+    for (const float v : d)
+      mean += v;
+    mean /= static_cast<double>(cols);
     for (float& v : d)
-      v = static_cast<float>(std::clamp(v / mean, 0.05, 20.0));
+      v = static_cast<float>(std::clamp(v / mean, clamp_low, clamp_high));
+  }
+  if (!weights_path.empty() && !hessian_path.empty()) {
+    std::fprintf(stderr, "--col-weights and --hessian are exclusive\n");
+    return 2;
+  }
+  std::vector<float> hessian;
+  if (!hessian_path.empty()) {
+    hessian.resize(cols * cols);
+    std::ifstream f(hessian_path, std::ios::binary);
+    if (!hessian_upper) {
+      f.read(reinterpret_cast<char*>(hessian.data()),
+             static_cast<std::streamsize>(cols * cols * 4));
+    } else {
+      for (std::size_t i = 0; i < cols && f; ++i)
+        f.read(reinterpret_cast<char*>(hessian.data() + i * cols + i),
+               static_cast<std::streamsize>((cols - i) * 4));
+      for (std::size_t i = 0; i < cols; ++i)
+        for (std::size_t j = 0; j < i; ++j)
+          hessian[i * cols + j] = hessian[j * cols + i];
+    }
+    if (!f) {
+      std::fprintf(stderr, "short read from %s\n", hessian_path.c_str());
+      return 1;
+    }
   }
   std::vector<float> scaled(w);
   for (std::size_t r = 0; r < rows; ++r)
@@ -182,8 +256,18 @@ int main(int argc, char** argv) {
   std::vector<std::uint8_t> payload(count / 2);
   std::vector<std::uint16_t> su(cols), sv(rows);
   std::string error;
-  if (!gufo::quant::EncodeHt4(scaled.data(), cols, rows, seed, payload.data(),
-                              su.data(), sv.data(), &error, threads, search)) {
+  ldlq.seed = seed;
+  ldlq.threads = threads;
+  ldlq.search = search;
+  const bool ok =
+      hessian.empty()
+          ? gufo::quant::EncodeHt4(scaled.data(), cols, rows, seed,
+                                   payload.data(), su.data(), sv.data(),
+                                   &error, threads, search)
+          : gufo::quant::EncodeHt4Ldlq(w.data(), cols, rows, hessian.data(),
+                                       ldlq, payload.data(), su.data(),
+                                       sv.data(), &error);
+  if (!ok) {
     std::fprintf(stderr, "encode failed: %s\n", error.c_str());
     return 1;
   }
@@ -218,7 +302,32 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "cannot write %s.*\n", out.c_str());
     return 1;
   }
-  std::printf("weighted_rel_mse %.6f rel_mse %.6f\n", wss > 0 ? wse / wss : 0.0,
-              ss > 0 ? se / ss : 0.0);
+  // With a Hessian: the output error tr(E H E^T) / tr(W H W^T), over up to
+  // 1,024 evenly spaced rows.
+  double hessian_rel = -1;
+  if (!hessian.empty()) {
+    const std::size_t step = std::max<std::size_t>(1, rows / 1024);
+    double he = 0, hw = 0;
+    std::vector<double> ev(cols), wv(cols);
+    for (std::size_t r = 0; r < rows; r += step) {
+      for (std::size_t c = 0; c < cols; ++c) {
+        ev[c] = double{w[r * cols + c]} - back[r * cols + c];
+        wv[c] = w[r * cols + c];
+      }
+      for (std::size_t i = 0; i < cols; ++i) {
+        double he_i = 0, hw_i = 0;
+        const float* hi = hessian.data() + i * cols;
+        for (std::size_t j = 0; j < cols; ++j) {
+          he_i += hi[j] * ev[j];
+          hw_i += hi[j] * wv[j];
+        }
+        he += ev[i] * he_i;
+        hw += wv[i] * hw_i;
+      }
+    }
+    hessian_rel = hw > 0 ? he / hw : 0.0;
+  }
+  std::printf("weighted_rel_mse %.6f rel_mse %.6f hessian_rel %.6g\n",
+              wss > 0 ? wse / wss : 0.0, ss > 0 ? se / ss : 0.0, hessian_rel);
   return 0;
 }
