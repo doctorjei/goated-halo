@@ -176,7 +176,9 @@ int main() {
       "concurrent frontend/chunk scheduling preserves independent transcripts");
   // Each call reports its gate waits, within its wall time; the two contend
   // for the one GPU turn, so one of them waits longer than a lone call.
-  for (const auto* output : {&result, &first_output, &second_output}) {
+  for (const auto* output :
+       std::initializer_list<const qwen3_asr::TranscriptionResult*>{
+           &result, &first_output, &second_output}) {
     Check(output->timings.queue_ms >= 0.0 &&
               output->timings.queue_ms <= output->timings.total_ms,
           "queue wait is reported and part of the total");
