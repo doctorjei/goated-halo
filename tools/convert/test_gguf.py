@@ -179,6 +179,16 @@ def check_sets(tmp: Path):
         pass
 
 
+def check_sizes():
+    # Against EncodedSizeBytes / RowSizedEncodedBytes (gguf_reader.cpp).
+    assert G.tensor_nbytes([64, 3], 0) == 768 and G.tensor_nbytes([64, 3], 30) == 384
+    assert G.tensor_nbytes([64, 3], 8) == 2 * 3 * 34 and G.tensor_nbytes([256, 2], 12) == 2 * 144
+    assert G.tensor_nbytes([128, 2], 64) == 2 * 66 and G.tensor_nbytes([48, 2], 8) is None
+    assert G.tensor_nbytes([256, 128], G.HT4) == 256 * 128 // 2 and G.tensor_nbytes([256, 64], G.HT4) is None
+    assert G.tensor_nbytes([128, 3], G.Q6G64) == 3 * 112 and G.tensor_nbytes([100], G.FP8G) == 132
+    assert G.tensor_nbytes([4], 99) is None
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -186,7 +196,8 @@ def main() -> int:
         check_alignment(tmp)
         check_large_header(tmp)
         check_sets(tmp)
-    print("PASS: gguf.py (KV types, alignment, mmap/pread, large header, split sets)")
+    check_sizes()
+    print("PASS: gguf.py (KV types, alignment, mmap/pread, large header, split sets, tensor sizes)")
     return 0
 
 

@@ -461,6 +461,10 @@ if (GUFO_BUILD_TOOLS)
   target_link_libraries(sampling_bench PRIVATE gufo_core)
 endif()
 
+# gguf_encode, the GGUF converter's worker (tools/convert/README.md); build it
+# with --target gguf_encode.
+add_subdirectory(tools/convert)
+
 if (ENGINE_ENABLE_HIP)
   target_sources(gufo_core PRIVATE
     src/runtime/hip/weight_upload.cpp

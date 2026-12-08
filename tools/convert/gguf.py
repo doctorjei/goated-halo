@@ -174,6 +174,35 @@ def shard_paths(out: Path, count: int) -> list[Path]:
     return [out.with_name(f"{stem}-{i:05d}-of-{count:05d}.gguf") for i in range(1, count + 1)]
 
 
+# GGML storage types: (elements per block, bytes per block).
+BLOCKS = {0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 8: (32, 34),
+          9: (32, 36), 10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210),
+          15: (256, 292), 16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18),
+          21: (256, 110), 22: (256, 82), 23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4),
+          27: (1, 8), 28: (1, 8), 29: (256, 56), 30: (1, 2), 64: (128, 66)}
+HT4, Q6G64, FP8G = 65, 67, 68
+
+
+def tensor_nbytes(ne, ttype: int) -> int | None:
+    """Data bytes of a tensor (without padding); None for an unknown type or a
+    shape its type refuses. Matches EncodedSizeBytes and RowSizedEncodedBytes."""
+    n = 1
+    for d in ne:
+        n *= d
+    cols = ne[0] if ne else 1
+    rows = n // cols if cols else 0
+    if ttype in BLOCKS:
+        qk, size = BLOCKS[ttype]
+        return None if cols % qk else n // qk * size
+    if ttype == HT4:
+        return n // 2 if cols % 128 == 0 and rows % 128 == 0 else None
+    if ttype == Q6G64:
+        return rows * ((13 * cols // 16 + 15) // 16 * 16) if cols % 64 == 0 else None
+    if ttype == FP8G:
+        return align_up(n, 64) + 4
+    return None
+
+
 def align_up(n: int, alignment: int) -> int:
     return (n + alignment - 1) // alignment * alignment
 

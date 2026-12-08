@@ -1,0 +1,114 @@
+# GGUF converter
+
+`convert.py` writes a GGUF model from one or more input GGUFs as a recipe
+says: each tensor is copied, dropped, or encoded by the `gguf_encode` worker.
+It plans the whole output first, writes it in place into preallocated files,
+and resumes where it stopped when you run the same command again.
+
+```sh
+python3 tools/convert/convert.py --recipe my.recipe \
+  --input src=Model-BF16-00001-of-00008.gguf --input base=Model-Q4_K_M.gguf \
+  --out Model-new.gguf --split-size 48G --encoder build/release/gguf_encode --jobs 4
+```
+
+- `--input NAME=PATH` names an input; any shard of a split set opens the
+  whole set. The first input is the **primary**: its metadata and its tensor
+  list, in order, define the output. Input split keys are dropped.
+- `--out` is one file, or with `--split-size SIZE` (K/M/G/T are powers of
+  1024) a split set `OUT-0000N-of-0000M.gguf` with at most SIZE of tensor
+  data per file. A tensor never spans two files.
+- `--plan` writes nothing. It prints one line per tensor (rule line, action,
+  input, types, shape, bytes, shard, estimated memory, state), the size of
+  each output file and the free disk space the run needs.
+- `--encoder` is needed when the recipe encodes tensors. Build it with
+  `cmake --build --preset release --target gguf_encode`.
+- `--jobs N` converts N tensors at once (default 1); `--threads T` is each
+  worker's thread count (default: CPUs / jobs).
+- `--check` decodes each encoded tensor and compares it with its source;
+  the error goes to `report.tsv`, and a format's limit stops the run.
+
+## Recipes
+
+Each line is `REGEX ACTION [KEY=VALUE ...]`; a word starting with `#` starts
+a comment.
+
+```text
+blk\.\d+\.ffn_up\.weight   f32               # decode to F32
+token_embd\.weight         copy  from=base   # this tensor from another input
+output\.weight             drop
+.*                         copy
+```
+
+- The regex must match the whole tensor name, and the first matching line
+  wins. Every tensor of the primary input must match a line, and every line
+  must be the first match of some tensor; either mistake is an error.
+- `copy` writes the tensor's bytes unchanged, with `copy_file_range` where
+  the file systems allow it. `drop` leaves the tensor out. Any other action
+  is a format from `formats/`.
+- `from=NAME` takes the same-named tensor from another `--input`. Unknown
+  actions and keys are errors; path options are relative to the recipe file.
+
+Built-in formats: `f32` (the source decoded to F32, no options).
+
+## Resuming and stopping
+
+The work directory (`--work`, default `OUT.work`) holds `plan.json`, a
+`done/` marker per finished tensor, `report.tsv` and a copy of the recipe.
+Output is written to `OUT.gguf.part` at the planned offsets; a tensor counts
+as done once its bytes are synced and its marker is written. The `.part`
+files are renamed only when every tensor is done.
+
+- Rerunning the same command resumes; a tensor that was cut off is written
+  again at its offset. A finished output reports `already complete`.
+- A run whose plan differs from `plan.json` (recipe actions or options,
+  inputs, input files' size or modification time, split size, encoder build)
+  is refused with the differences listed. `--jobs` and `--threads` may change.
+  To start over, remove the work directory and the `.part` files.
+- `--only REGEX` converts only the matching tensors, for a pilot; the output
+  stays `.part`. `--redo REGEX` converts the matching tensors again.
+- SIGINT or SIGTERM stops scheduling and lets running tensors finish (exit
+  status 128 + signal); a second signal kills the workers at once. If
+  `$JOB_DRAIN` names a file that exists, the run finishes its running
+  tensors, removes the file and exits with status 0. A failed tensor stops
+  scheduling the same way and exits with status 1.
+
+## Encoded-tensor cache
+
+`--cache DIR` keeps every encoded tensor in DIR, shared between runs. A
+later run, for example of a recipe variant, copies a stored tensor instead
+of encoding it again when all of these match: tensor name; source file path,
+size and modification time; the tensor's type, shape and offset; a hash of
+its first, middle and last 64 KiB; format; options (a path option also by its
+file's size and modification time); and the SHA-256 of the `gguf_encode`
+binary. `--plan` shows such tensors as `cached`. `--redo` ignores the cache.
+Nothing is evicted; remove files from DIR to free space.
+
+## The worker
+
+`gguf_encode` encodes one tensor per run:
+
+```text
+gguf_encode formats
+gguf_encode size FMT NE0 [NE1 ...]
+gguf_encode encode FMT NE0 [NE1 ...] --in FILE:OFFSET:TYPE --out FILE:OFFSET
+    [--threads N] [--check] [KEY=VALUE ...]
+```
+
+It reads the source rows in pieces with positional reads through
+`src/runtime/quant/ggml_dequant` (any GGML type it decodes), drops them from
+the page cache, writes the encoded bytes at the given offset and syncs them.
+A format is one `encode_<name>.cpp` that registers a `Format`
+(`encode_format.hpp`), listed in `GUFO_CONVERT_FORMATS` in `CMakeLists.txt`,
+plus `formats/<name>.py` declaring its recipe options.
+
+## Checks
+
+```sh
+python3 tools/convert/test_gguf.py
+python3 tools/convert/test_recipe.py
+GUFO_CONVERT_ENCODER=build/release/gguf_encode python3 tools/convert/test_convert.py
+```
+
+`test_convert.py` runs on synthetic GGUFs with a stand-in worker; with
+`GUFO_CONVERT_ENCODER` set it also checks that the real worker writes the
+same bytes. Uses only the Python 3 standard library.

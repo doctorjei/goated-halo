@@ -21,7 +21,7 @@ benchmark/tuning executables; Python tools run from this source tree.
 | `llama_parity/` | Regenerates the llama.cpp tool-grammar verdicts `json_constraint_test` replays |
 | `gufo/` | Shared Python helpers and model-specific reference implementations |
 | `i4r128/` | I4R128 quantizer: rotated 4-bit routed experts from BF16/F16/F32 weights, merged into a base GGUF |
-| `convert/` | GGUF reading and writing shared by the conversion tools: raw metadata passthrough, split sets in and out |
+| `convert/` | Recipe-driven GGUF converter (`convert.py`, worker `gguf_encode`): copy, drop or encode each tensor, resumable, split output; also the GGUF reader and writer the conversion tools share |
 
 `gufo/gguf.py` reads metadata and decodes existing GGUF tensors for independent
 Qwen reference tests. `gufo/safetensors.py` validates source snapshots used by
