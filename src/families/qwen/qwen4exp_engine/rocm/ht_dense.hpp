@@ -73,6 +73,12 @@ std::size_t HtInputStride(std::size_t m, std::size_t k, std::size_t rows);
 void HtNarrowRows(const float* x, void* out, std::size_t rows, std::size_t cols,
                   std::size_t stride, hipStream_t stream);
 
+/// SCRATCH (calibration): adds X^T X of `rows` input rows (F32 `x`, else F16
+/// `xh` `stride` values apart) to the upper 16 x 16 tiles of `g` [cols][cols].
+void HtGram(const float* x, const void* xh, std::size_t stride,
+            std::uint32_t rows, std::uint32_t cols, float* g,
+            hipStream_t stream);
+
 }  // namespace gufo::models::qwen4exp::rocm
 
 #endif  // GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_HT_DENSE_HPP_
