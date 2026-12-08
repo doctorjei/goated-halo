@@ -306,10 +306,12 @@ int main(int argc, char** argv) {
   }
   std::unique_ptr<q::NgramTable> ngram;
   if (c.ple_layer >= 0) {
+    // The weight source opens encoded (FP8G) tables as the engine does.
     const auto& t = weights->ple_table;
-    ngram = q::NgramTable::Open(
-        reader->GetMappedRegions()[t.shard].file_descriptor, t.file_offset,
-        t.rows, c.ple_head_dim, t.type, &error);
+    ngram = source ? source->Ngram(*weights, &error)
+                   : q::NgramTable::Open(
+                         reader->GetMappedRegions()[t.shard].file_descriptor,
+                         t.file_offset, t.rows, c.ple_head_dim, t.type, &error);
     if (!ngram) {
       std::fprintf(stderr, "n-gram table failed: %s\n", error.c_str());
       return 1;
