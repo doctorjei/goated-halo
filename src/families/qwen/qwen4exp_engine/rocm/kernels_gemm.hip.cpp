@@ -2937,4 +2937,74 @@ bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
                    channels, kernel, stream, checkpoints, z_stream, z_start);
 }
 
+// SCRATCH (bench only): F16-weight GEMM tile variants.
+bool ScratchF16Variant(int variant, const void* w, const __half* x, float* out,
+                       std::size_t batch, std::size_t m, std::size_t k,
+                       hipStream_t stream) {
+  switch (variant) {
+    case 0:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true>),
+          dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 1:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 128, 4, 2, 4, 1, false, false, false, true>),
+          dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 2:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 128, 1, 2, 4, 1, false, false, false, true>),
+          dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 3:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<256, 128, 2, 4, 2, 1, false, false, false, true>),
+          dim3((batch + 127) / 128, (m + 255) / 256), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 4:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<256, 128, 2, 2, 4, 1, false, false, false, true>),
+          dim3((batch + 127) / 128, (m + 255) / 256), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 5:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<256, 128, 1, 4, 2, 1, false, false, false, true>),
+          dim3((batch + 127) / 128, (m + 255) / 256), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 6:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 256, 2, 2, 4, 1, false, false, false, true>),
+          dim3((batch + 255) / 256, (m + 127) / 128), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 7:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 256, 1, 2, 4, 1, false, false, false, true>),
+          dim3((batch + 255) / 256, (m + 127) / 128), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 8:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 128, 2, 4, 2, 1, false, false, false, true>),
+          dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    case 9:
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<256, 256, 1, 4, 2, 1, false, false, false, true>),
+          dim3((batch + 255) / 256, (m + 255) / 256), dim3(kThreads), 0, stream, w,
+          x, out, batch, m, k);
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace gufo::models::qwen4exp::rocm
