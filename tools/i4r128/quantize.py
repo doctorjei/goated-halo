@@ -17,9 +17,7 @@ from __future__ import annotations
 import argparse
 import multiprocessing as mp
 import os
-import mmap
 import re
-import struct
 import sys
 import time
 from pathlib import Path
@@ -27,94 +25,14 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "convert"))
 import i4r128 as q  # noqa: E402
+import gguf  # noqa: E402
+from gguf import Gguf  # noqa: E402,F401  (tests read the output with it)
 
 # GGML tensor types this tool reads as values, and block sizes for copying.
 F32, F16, BF16 = 0, 1, 30
 EXPERTS = ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")
-
-
-class Gguf:
-    """One GGUF file: raw KV records and tensor infos, data mapped."""
-
-    def __init__(self, path: Path):
-        self.path = path
-        self.file = path.open("rb")
-        self.data = mmap.mmap(self.file.fileno(), 0, access=mmap.ACCESS_READ)
-        d = self.data
-        assert d[:4] == b"GGUF", f"{path}: not a GGUF file"
-        self.version, n_tensors, n_kv = struct.unpack_from("<IQQ", d, 4)
-        self.pos = 24
-        self.kv = []  # (key, raw bytes of the whole record)
-        self.alignment = 32
-        for _ in range(n_kv):
-            start = self.pos
-            key = self._string()
-            tag = self._u32()
-            if key == "general.alignment":
-                self.alignment = struct.unpack_from("<I", d, self.pos)[0]
-            self._skip(tag)
-            self.kv.append((key, bytes(d[start:self.pos])))
-        self.tensors = []
-        for _ in range(n_tensors):
-            name = self._string()
-            n_dims = self._u32()
-            ne = struct.unpack_from(f"<{n_dims}Q", d, self.pos)
-            self.pos += 8 * n_dims
-            ttype, offset = struct.unpack_from("<IQ", d, self.pos)
-            self.pos += 12
-            self.tensors.append({"name": name, "ne": list(ne), "type": ttype,
-                                 "offset": offset, "file": self})
-        self.data_offset = (self.pos + self.alignment - 1) // self.alignment * self.alignment
-        offsets = sorted(t["offset"] for t in self.tensors) + [len(d) - self.data_offset]
-        nxt = {o: offsets[i + 1] for i, o in enumerate(offsets[:-1])}
-        for t in self.tensors:
-            t["span"] = nxt[t["offset"]] - t["offset"]  # includes padding
-
-    def _u32(self):
-        v = struct.unpack_from("<I", self.data, self.pos)[0]
-        self.pos += 4
-        return v
-
-    def _u64(self):
-        v = struct.unpack_from("<Q", self.data, self.pos)[0]
-        self.pos += 8
-        return v
-
-    def _string(self):
-        n = self._u64()
-        s = bytes(self.data[self.pos:self.pos + n]).decode("utf-8")
-        self.pos += n
-        return s
-
-    def _skip(self, tag):
-        size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-        if tag in size:
-            self.pos += size[tag]
-        elif tag == 8:
-            self._string()
-        elif tag == 9:
-            sub = self._u32()
-            n = self._u64()
-            if sub in size:
-                self.pos += size[sub] * n
-            else:
-                for _ in range(n):
-                    self._skip(sub)
-        else:
-            raise ValueError(f"{self.path}: unknown GGUF value type {tag}")
-
-    def raw(self, t, nbytes=None):
-        start = self.data_offset + t["offset"]
-        return self.data[start:start + (t["span"] if nbytes is None else nbytes)]
-
-
-def shard_set(path: Path) -> list[Path]:
-    m = re.match(r"(.*)-(\d{5})-of-(\d{5})\.gguf$", path.name)
-    if not m:
-        return [path]
-    n = int(m.group(3))
-    return [path.with_name(f"{m.group(1)}-{i:05d}-of-{n:05d}.gguf") for i in range(1, n + 1)]
 
 
 def values(t) -> np.ndarray:
@@ -140,11 +58,6 @@ def _quantize_expert(e: int) -> bytes:
     return q.quantize_matrix(w[e], su, sv).tobytes()
 
 
-def gguf_string(s: str) -> bytes:
-    b = s.encode("utf-8")
-    return struct.pack("<Q", len(b)) + b
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--base", required=True, type=Path)
@@ -160,32 +73,29 @@ def main() -> int:
                     help="layers to convert, e.g. 0-39 or 1,3,5 (default: all)")
     args = ap.parse_args()
 
-    base = [Gguf(p) for p in shard_set(args.base)]
-    source = [Gguf(p) for p in shard_set(args.source)]
-    src = {t["name"]: t for g in source for t in g.tensors}
+    base = gguf.GgufSet(args.base)
+    src = gguf.GgufSet(args.source).by_name
     only = set()
     for part in filter(None, args.layers.split(",")):
         lo, _, hi = part.partition("-")
         only.update(range(int(lo), int(hi or lo) + 1))
-    first = base[0]
 
     # Output tensor list: base order, experts retyped, signs after a layer's
     # last expert tensor.
     out = []
-    for g in base:
-        for t in g.tensors:
-            m = re.match(r"blk\.(\d+)\.(" + "|".join(EXPERTS) + r")\.weight$", t["name"])
-            if not m or (only and int(m.group(1)) not in only):
-                out.append(("copy", t))
-                continue
-            if t["name"] not in src:
-                raise SystemExit(f"source has no {t['name']}")
-            ne0, ne1, ne2 = t["ne"]
-            if ne0 % q.BLOCK or ne1 % q.BLOCK:
-                raise SystemExit(f"{t['name']}: {t['ne']} not in 128-blocks")
-            if src[t["name"]]["ne"] != t["ne"]:
-                raise SystemExit(f"{t['name']}: source shape {src[t['name']]['ne']} != base {t['ne']}")
-            out.append(("i4r", t))
+    for t in base.tensors:
+        m = re.match(r"blk\.(\d+)\.(" + "|".join(EXPERTS) + r")\.weight$", t["name"])
+        if not m or (only and int(m.group(1)) not in only):
+            out.append(("copy", t))
+            continue
+        if t["name"] not in src:
+            raise SystemExit(f"source has no {t['name']}")
+        ne0, ne1, ne2 = t["ne"]
+        if ne0 % q.BLOCK or ne1 % q.BLOCK:
+            raise SystemExit(f"{t['name']}: {t['ne']} not in 128-blocks")
+        if src[t["name"]]["ne"] != t["ne"]:
+            raise SystemExit(f"{t['name']}: source shape {src[t['name']]['ne']} != base {t['ne']}")
+        out.append(("i4r", t))
     layers = sorted({int(re.match(r"blk\.(\d+)\.", t["name"]).group(1))
                      for kind, t in out if kind == "i4r"})
     # Signs: su of the gate/up input (hidden), sv of gate and up (ff), su of
@@ -226,53 +136,42 @@ def main() -> int:
 
     # The engine loads I4R128 experts only from files carrying
     # <arch>.experts.rotation = hadamard128.
-    raw = dict(first.kv)["general.architecture"]  # key, string tag, value
-    arch = raw[8 + len("general.architecture") + 4 + 8:].decode()
+    arch = gguf.kv_value(dict(base.kv)["general.architecture"])[2]
     marker = f"{arch}.experts.rotation"
-    kv = [(k, raw) for k, raw in first.kv if not k.startswith("split.") and k != marker]
+    kv = [raw for k, raw in base.kv if not k.startswith("split.") and k != marker]
     if layers:
-        kv.append((marker, gguf_string(marker) + struct.pack("<I", 8) + gguf_string("hadamard128")))
-    align = first.alignment
-    header = b"GGUF" + struct.pack("<IQQ", 3, len(plan), len(kv))
-    infos = bytearray()
-    offset = 0
-    offsets = []
-    for name, ne, ttype, nbytes, _ in plan:
-        offsets.append(offset)
-        infos += gguf_string(name) + struct.pack("<I", len(ne)) + struct.pack(f"<{len(ne)}Q", *ne)
-        infos += struct.pack("<IQ", ttype, offset)
-        offset += (nbytes + align - 1) // align * align
-    head = header + b"".join(raw for _, raw in kv) + bytes(infos)
-    pad = (-len(head)) % align
+        kv.append(gguf.kv_record(marker, gguf.STRING, "hadamard128"))
+    align = base.alignment
+    head, offsets = gguf.header(kv, [p[:4] for p in plan], align)
 
     t0 = time.time()
-    start = len(head) + pad
+    start = len(head)
     first = 0
     if args.resume and args.out.exists():
         size = args.out.stat().st_size
         with args.out.open("rb") as old:
-            same = old.read(start) == head + b"\0" * pad
+            same = old.read(start) == head
         if not same:
             raise SystemExit(f"{args.out}: header differs from this run's plan; not resuming")
         # Tensors are written in plan order at fixed offsets: those that end
         # within the file are complete.
         while first < len(plan):
             nb = plan[first][3]
-            if start + offsets[first] + (nb + align - 1) // align * align > size:
+            if start + offsets[first] + gguf.align_up(nb, align) > size:
                 break
             first += 1
         print(f"resuming: {first} of {len(plan)} tensors already written", flush=True)
     mode = "r+b" if first > 0 else "wb"
     with args.out.open(mode) as f:
         if first == 0:
-            f.write(head + b"\0" * pad)
+            f.write(head)
         else:
             f.seek(start + offsets[first])
             f.truncate()
         for (name, ne, ttype, nbytes, (kind, obj)), off in list(zip(plan, offsets))[first:]:
             assert f.tell() - start == off
             if kind == "copy":
-                f.write(obj["file"].raw(obj))
+                obj["file"].copy(obj, f)
                 written = obj["span"]
             elif kind == "sign":
                 f.write(obj.astype("<f2").tobytes())
@@ -293,7 +192,7 @@ def main() -> int:
                 written = nbytes
                 print(f"{name}: {w.shape[0]} experts of {w.shape[1]}x{w.shape[2]} "
                       f"({time.time() - t0:.0f} s)", flush=True)
-            f.write(b"\0" * ((-written) % align))
+            f.write(gguf.padding(written, align))
     print(f"wrote {args.out} ({args.out.stat().st_size / 1e9:.2f} GB, "
           f"{len(layers)} layers converted, {time.time() - t0:.0f} s)")
     return 0

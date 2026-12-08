@@ -21,5 +21,7 @@ python3 tools/i4r128/quantize.py \
 - `--resume` continues an interrupted run from its last complete tensor.
 - `--layers` limits the conversion (Gufo runs I4R128 only on trunk layers, so
   leave an MTP layer out); `--jobs` sets the worker processes.
-- Needs Python 3 and numpy. Checks: `test_i4r128.py` (format, rotation,
-  scale search) and `test_quantize.py` (a synthetic GGUF end to end).
+- Needs Python 3 and numpy. GGUF files are read and written with
+  `tools/convert/gguf.py`. Checks: `test_i4r128.py` (format, rotation,
+  scale search), `test_quantize.py` (a synthetic GGUF end to end) and
+  `tools/convert/test_gguf.py` (the GGUF reader and writer).
