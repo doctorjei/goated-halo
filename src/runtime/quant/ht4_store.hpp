@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace gufo::quant {
@@ -33,6 +34,25 @@ bool DecodeHt4ToF16(const void* payload, std::uint64_t cols, std::uint64_t rows,
                     const std::uint16_t* su, const std::uint16_t* sv,
                     std::uint16_t* out16, std::string* error,
                     unsigned threads = 0) noexcept;
+
+/// A batch trellis search: for `tiles` tiles of 256 targets each (value
+/// order), the 256 states of each whose codebook values are nearest in least
+/// squares, joined in a circle. Returns false on failure.
+using Ht4TileSearch = std::function<bool(const float* targets,
+                                         std::size_t tiles,
+                                         std::uint16_t* states)>;
+
+/// Encodes row-major f32 `w` (`rows` x `cols`, both multiples of 128) as a
+/// kHT4 `payload` of rows * cols / 2 bytes with its f16 rotation vectors: `su`
+/// (cols) random signs from `seed`, `sv` (rows) a random sign times a row
+/// scale. Each tile's states come from a least-squares trellis search; each
+/// row's scale is then refitted to the decoded row. `search` replaces the
+/// built-in CPU search (e.g. with a GPU one giving the same states). Returns
+/// false with `error` set on a refused shape.
+bool EncodeHt4(const float* w, std::uint64_t cols, std::uint64_t rows,
+               std::uint64_t seed, void* payload, std::uint16_t* su,
+               std::uint16_t* sv, std::string* error, unsigned threads = 0,
+               const Ht4TileSearch& search = {}) noexcept;
 
 }  // namespace gufo::quant
 

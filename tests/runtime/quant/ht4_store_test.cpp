@@ -4,6 +4,7 @@
 
 #include "src/runtime/quant/ht4_store.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -36,6 +37,29 @@ std::vector<std::uint8_t> GoldenWords(std::size_t n) {
     std::memcpy(out.data() + 4 * w, &v, 4);
   }
   return out;
+}
+
+/// rows x cols of Gaussian values with per-row and per-column scales, from a
+/// fixed generator.
+std::vector<float> Matrix(std::size_t rows, std::size_t cols) {
+  std::uint64_t x = 0x243F6A8885A308D3ULL;
+  const auto uniform = [&] {
+    x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (static_cast<double>(x >> 11) + 0.5) / 9007199254740992.0;
+  };
+  std::vector<float> w(rows * cols);
+  std::vector<double> col(cols);
+  for (auto& c : col)
+    c = 0.2 + 2.8 * uniform();
+  for (std::size_t r = 0; r < rows; ++r) {
+    const double row = 0.002 + 0.03 * uniform();
+    for (std::size_t c = 0; c < cols; ++c) {
+      const double g = std::sqrt(-2.0 * std::log(uniform())) *
+                       std::cos(6.283185307179586 * uniform());
+      w[r * cols + c] = static_cast<float>(g * row * col[c]);
+    }
+  }
+  return w;
 }
 
 }  // namespace
@@ -114,6 +138,70 @@ int main() {
   for (std::size_t i = 0; i < w.size(); ++i)
     f16ok = f16ok && w16[i] == HalfBits(w[i]);
   Check(f16ok, "ht f16 decode equals the rounded f32 decode");
+
+  // The encoder: a round trip through the decoder stays near the 4-bit
+  // trellis bound (relative squared error 2^-8 = 0.0039 for Gaussian data;
+  // the search gives about 0.0046), the column vector is random signs, and
+  // the payload depends only on the seed, not on the thread count.
+  {
+    constexpr std::size_t kRows = 128;
+    constexpr std::size_t kCols = 128;
+    const auto src = Matrix(kRows, kCols);
+    std::vector<std::uint8_t> p1(kRows * kCols / 2), p4(p1.size()),
+        p2(p1.size());
+    std::vector<std::uint16_t> su1(kCols), sv1(kRows), su4(kCols), sv4(kRows),
+        su2(kCols), sv2(kRows);
+    Check(q::EncodeHt4(src.data(), kCols, kRows, 7, p1.data(), su1.data(),
+                       sv1.data(), &error, 2),
+          "ht encode runs");
+    std::vector<float> back(kRows * kCols);
+    Check(q::DecodeHt4(p1.data(), kCols, kRows, su1.data(), sv1.data(),
+                       back.data(), &error, 1),
+          "ht encode decodes");
+    double se = 0;
+    double ss = 0;
+    for (std::size_t i = 0; i < src.size(); ++i) {
+      se += (double{src[i]} - back[i]) * (double{src[i]} - back[i]);
+      ss += double{src[i]} * src[i];
+    }
+    Check(se / ss < 0.006, "ht encode error " + std::to_string(se / ss) +
+                               " below 0.006");
+    bool signs = true;
+    for (const std::uint16_t v : su1)
+      signs = signs && (v == HalfBits(1.0F) || v == HalfBits(-1.0F));
+    Check(signs, "ht encode su holds random signs");
+    Check(q::EncodeHt4(src.data(), kCols, kRows, 7, p4.data(), su4.data(),
+                       sv4.data(), &error, 4) &&
+              p4 == p1 && su4 == su1 && sv4 == sv1,
+          "ht encode independent of threads");
+    // A replacement search gives the states: all-zero states make a zero
+    // payload; the vectors follow the seed.
+    const q::Ht4TileSearch zeros = [](const float*, std::size_t tiles,
+                                      std::uint16_t* states) {
+      std::fill(states, states + tiles * 256, std::uint16_t{0});
+      return true;
+    };
+    Check(q::EncodeHt4(src.data(), kCols, kRows, 8, p2.data(), su2.data(),
+                       sv2.data(), &error, 4, zeros) &&
+              std::all_of(p2.begin(), p2.end(),
+                          [](std::uint8_t b) { return b == 0; }),
+          "ht encode takes a replacement search");
+    Check(su2 != su1, "ht encode follows the seed");
+    // A replacement search sees every tile and its failure is reported.
+    std::size_t searched = 0;
+    const q::Ht4TileSearch failing = [&](const float*, std::size_t tiles,
+                                         std::uint16_t*) {
+      searched += tiles;
+      return false;
+    };
+    Check(!q::EncodeHt4(src.data(), kCols, kRows, 7, p2.data(), su2.data(),
+                        sv2.data(), &error, 4, failing) &&
+              searched == kRows * kCols / 256,
+          "ht encode reports a failed search");
+    Check(!q::EncodeHt4(src.data(), 100, 128, 7, p2.data(), su2.data(),
+                        sv2.data(), &error, 1),
+          "ht encode refuses K % 128");
+  }
 
   std::printf("%s\n", failures == 0 ? "ALL PASS" : "FAILURES");
   return failures == 0 ? 0 : 1;
