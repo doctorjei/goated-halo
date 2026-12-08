@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <atomic>
 #include <bit>
 #include <cassert>
@@ -228,6 +229,11 @@ struct Uploader {
     if ((t.type == core::GgmlType::kQ6_K || t.type == core::GgmlType::kQ5_K) &&
         t.experts == 1)
       return CopyAsQ8_0(t);
+    // SCRATCH (timing only): Q4_K dense projections as Q8_0, so a Q4_K_M
+    // file runs the dense GEMMs a Q8_0 file runs.
+    if (t.type == core::GgmlType::kQ4_K && t.experts == 1 &&
+        std::getenv("GUFO_SCRATCH_DENSE_Q8") != nullptr)
+      return CopyAsQ8_0(t);
     return Copy(t);
   }
 
@@ -354,7 +360,9 @@ struct Uploader {
           }
           continue;
         }
-        if (t.type == core::GgmlType::kQ5_K) {
+        if (t.type == core::GgmlType::kQ4_K) {
+          quant::DequantizeQ4_K(in, values.data(), t.cols);
+        } else if (t.type == core::GgmlType::kQ5_K) {
           quant::DequantizeQ5_K(in, values.data(), t.cols);
         } else if (t.type == core::GgmlType::kBF16) {
           WidenBF16(reinterpret_cast<const std::uint16_t*>(in), values.data(),
@@ -405,7 +413,7 @@ struct Uploader {
       return {};
     }
     if (t.type != core::GgmlType::kIQ4_NL && t.type != core::GgmlType::kQ6_K &&
-        t.type != core::GgmlType::kQ5_K &&
+        t.type != core::GgmlType::kQ5_K && t.type != core::GgmlType::kQ4_K &&
         !(bf16 && t.type == core::GgmlType::kBF16 && t.cols % 32 == 0)) {
       return Copy(t);
     }
