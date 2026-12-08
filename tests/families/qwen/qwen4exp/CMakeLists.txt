@@ -287,6 +287,9 @@ target_link_libraries(qwen4exp_dense_gemm_bench PRIVATE qwen4exp_test_hip)
 add_executable(qwen4exp_hc_mix_bench EXCLUDE_FROM_ALL hc_mix_bench.cpp)
 target_link_libraries(qwen4exp_hc_mix_bench PRIVATE qwen4exp_test_hip)
 
+add_executable(qwen4exp_q6g64_mixer_bench EXCLUDE_FROM_ALL q6g64_mixer_bench.cpp)
+target_link_libraries(qwen4exp_q6g64_mixer_bench PRIVATE qwen4exp_test_hip)
+
 add_executable(qwen4exp_attn_bench EXCLUDE_FROM_ALL attn_bench.cpp)
 target_link_libraries(qwen4exp_attn_bench PRIVATE qwen4exp_test_hip)
 
