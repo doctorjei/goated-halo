@@ -164,7 +164,18 @@ void QuantizeBlockQ8_0(const float* x, std::uint8_t* out) noexcept {
   const std::uint16_t bits = FloatToHalf(d);
   std::memcpy(out, &bits, 2);
   for (int j = 0; j < 32; ++j) {
-    const auto q = static_cast<std::int8_t>(std::lround(x[j] * inverse));
+    // round(127 x / amax), ties away from zero, decided exactly: 127 x and
+    // k * amax are exact in f32 for f16 values and |k| <= 127, so a tie is
+    // not tipped by the rounding of 1 / d (the device decides it the same
+    // way).
+    long k = std::lround(x[j] * inverse);
+    const float t = x[j] * 127.0F;
+    const float twice = 2.0F * (t - static_cast<float>(k) * amax);
+    if (twice > amax || (twice == amax && t > 0.0F))
+      ++k;
+    else if (twice < -amax || (twice == -amax && t < 0.0F))
+      --k;
+    const auto q = static_cast<std::int8_t>(k);
     std::memcpy(out + 2 + j, &q, 1);
   }
 }

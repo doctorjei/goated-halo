@@ -197,6 +197,22 @@ int main() {
           "zero block");
   }
 
+  // An exact tie the f32 product x * (1 / d) misses: x = amax / 2 makes
+  // 127 x / amax = 63.5 exactly, which must round to 64 (x * (1 / d) is
+  // 63.4999962 for this amax).
+  {
+    std::vector<std::uint16_t> x(32, HalfBits(0.0f));
+    x[0] = 0x2C57;  // 0.0678100586 (amax)
+    x[1] = 0x2857;  // 0.0339050293 = amax / 2
+    x[2] = 0xA857;  // -0.0339050293
+    std::vector<std::uint8_t> got(34, 0xEE);
+    q::QuantizeHalfToQ8_0(x.data(), x.size(), got.data());
+    Check(static_cast<std::int8_t>(got[2]) == 127 &&
+              static_cast<std::int8_t>(got[3]) == 64 &&
+              static_cast<std::int8_t>(got[4]) == -64,
+          "q8_0 blocks: exact ties (x = amax / 2) round away from zero");
+  }
+
   // The Q8_0 decode (the rows the GPU's wide passes run on the Q8_0 routes)
   // is the f16 decode quantized per 32 values, bit for bit; parts decoded at
   // their row offsets form the stacked matrix, as for f16.
