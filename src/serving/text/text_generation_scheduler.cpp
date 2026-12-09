@@ -122,10 +122,8 @@ struct ScheduledRequest {
   std::string client_id{"anonymous"};
   std::vector<TextRunnerToken> prompt;
   std::shared_ptr<const TextPromptContext> prompt_context;
-  bool cache_prompt{true};
-  bool cache_persist{true};
-  bool cache_capture{true};
-  std::size_t cache_prefix_tokens{0};
+  bool cache_prompt{true}, cache_persist{true}, cache_capture{true};
+  std::size_t cache_prefix_tokens{0}, shared_prefix_tokens{0};
   // Align the prompt to a live frontier when admitted (#1154); the value
   // says whether a chat template trimmed reply whitespace.
   std::optional<bool> align_frontier;
@@ -1673,7 +1671,7 @@ struct TextGenerationScheduler::Impl {
             request->publication_wait_exhausted
                 ? request->publication.checkpoint_id
                 : 0,
-            request->cache_capture);
+            request->cache_capture, request->shared_prefix_tokens);
         // What the session did not claim returns to the budget.
         request->state_ticket.reset();
         // Each admission may restore or capture a checkpoint of its own.
@@ -3149,6 +3147,7 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->cache_persist = metadata.cache_persist;
   request->cache_capture = metadata.cache_capture;
   request->cache_prefix_tokens = metadata.cache_prefix_tokens;
+  request->shared_prefix_tokens = metadata.shared_prefix_tokens;
   // A client replays the previous answer as text, and the next prompt's
   // tokenization of it need not match the sampled tokens (#1154). Comparing
   // that text needs exact per-token decoding. A prompt context with image
