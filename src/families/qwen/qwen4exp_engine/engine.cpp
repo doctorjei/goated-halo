@@ -167,8 +167,9 @@ std::shared_ptr<Model> Model::Load(
   m->options_ = options;
   m->builtin_traversal_ = !weights && !stages;
   m->source_ = weights ? std::move(weights)
-                       : ext::qwen::qwen4exp::CreateGgufWeightSource(
-                             std::string(options.traits->display_name()));
+                       : ext::qwen::qwen4exp::WithI4rExperts(
+                             ext::qwen::qwen4exp::CreateGgufWeightSource(
+                                 std::string(options.traits->display_name())));
   m->stages_ = std::move(stages);
   m->prefill_chunk_ = m->source_->PreferredPrefillChunk();
   if (m->prefill_chunk_ == 0) {
