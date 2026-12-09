@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -152,7 +153,45 @@ bool Decode(const void* payload, std::uint64_t cols, std::uint64_t rows,
   }
 }
 
+/// One Q8_0 block of 32 values (already f16, widened), QuantizeHalfToQ8_0's
+/// rounding.
+void QuantizeBlockQ8_0(const float* x, std::uint8_t* out) noexcept {
+  float amax = 0.0F;
+  for (int j = 0; j < 32; ++j)
+    amax = std::max(amax, std::fabs(x[j]));
+  const float d = amax / 127.0F;
+  const float inverse = d != 0.0F ? 1.0F / d : 0.0F;
+  const std::uint16_t bits = FloatToHalf(d);
+  std::memcpy(out, &bits, 2);
+  for (int j = 0; j < 32; ++j) {
+    // round(127 x / amax), ties away from zero: x * (1 / d) rounds to
+    // within one code, and the correction decides halves exactly (127 x and
+    // k * amax are exact in f32 for f16 values and |k| <= 127), so a tie is
+    // not tipped by the rounding of 1 / d. The GPU's wide-pass Q8_0 decode
+    // rounds the same way.
+    long k = std::lround(x[j] * inverse);
+    const float t = x[j] * 127.0F;
+    const float twice = 2.0F * (t - static_cast<float>(k) * amax);
+    if (twice > amax || (twice == amax && t > 0.0F))
+      ++k;
+    else if (twice < -amax || (twice == -amax && t < 0.0F))
+      --k;
+    const auto q = static_cast<std::int8_t>(k);
+    std::memcpy(out + 2 + j, &q, 1);
+  }
+}
+
 }  // namespace
+
+void QuantizeHalfToQ8_0(const std::uint16_t* f16, std::size_t count,
+                        std::uint8_t* out) noexcept {
+  float x[32];
+  for (std::size_t b = 0; b < count / 32; ++b) {
+    for (int j = 0; j < 32; ++j)
+      x[j] = HalfToFloat(f16[b * 32 + j]);
+    QuantizeBlockQ8_0(x, out + b * 34);
+  }
+}
 
 float HtCodebook(std::uint16_t state) noexcept {
   return Codebook()[state];
@@ -200,6 +239,23 @@ bool DecodeHt4ToF16(const void* payload, std::uint64_t cols, std::uint64_t rows,
                   std::uint16_t* dst = out16 + first * cols;
                   for (std::size_t i = 0; i < count * cols; ++i)
                     dst[i] = FloatToHalf(f[i]);
+                });
+}
+
+bool DecodeHt4ToQ8_0(const void* payload, std::uint64_t cols,
+                     std::uint64_t rows, const std::uint16_t* su,
+                     const std::uint16_t* sv, std::uint8_t* out,
+                     std::string* error, unsigned threads) noexcept {
+  return Decode(payload, cols, rows, su, sv, error, threads,
+                [&](std::size_t first, std::size_t count, const float* f) {
+                  const std::size_t blocks = count * cols / 32;
+                  std::uint8_t* dst = out + first * cols / 32 * 34;
+                  float x[32];
+                  for (std::size_t b = 0; b < blocks; ++b) {
+                    for (int j = 0; j < 32; ++j)
+                      x[j] = HalfToFloat(FloatToHalf(f[b * 32 + j]));
+                    QuantizeBlockQ8_0(x, dst + b * 34);
+                  }
                 });
 }
 

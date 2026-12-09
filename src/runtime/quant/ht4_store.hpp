@@ -34,6 +34,20 @@ bool DecodeHt4ToF16(const void* payload, std::uint64_t cols, std::uint64_t rows,
                     std::uint16_t* out16, std::string* error,
                     unsigned threads = 0) noexcept;
 
+/// `count` f16 values (whole 32-value blocks) as GGUF Q8_0 blocks of 34
+/// bytes (f16 scale d, then 32 int8 codes q; the value is q * d): d = amax /
+/// 127 in f32, stored as f16; q = 127 x / amax rounded to the nearest integer,
+/// halves away from zero, decided exactly (lround(x * (1 / d)) can miss an
+/// exact tie by the rounding of 1 / d).
+void QuantizeHalfToQ8_0(const std::uint16_t* f16, std::size_t count,
+                        std::uint8_t* out) noexcept;
+/// DecodeHt4ToF16's rows as Q8_0 blocks (QuantizeHalfToQ8_0), cols / 32 a
+/// row: what the GPU's wide-pass Q8_0 decode makes of its own f16 decode.
+bool DecodeHt4ToQ8_0(const void* payload, std::uint64_t cols,
+                     std::uint64_t rows, const std::uint16_t* su,
+                     const std::uint16_t* sv, std::uint8_t* out,
+                     std::string* error, unsigned threads = 0) noexcept;
+
 }  // namespace gufo::quant
 
 #endif  // GUFO_RUNTIME_QUANT_HT4_STORE_HPP_
