@@ -993,6 +993,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // the shared-expert overlap; where those cost more than the overlap saves
   // (issue #1107), the prefetch would too.
   e->decode_prefetch_ = e->decode_overlap_;
+  // Map the wide scratch set now, not at the first wide prompt (which then
+  // waited for it); it stays mapped while ReleaseWidePasses() finds the
+  // minimum buffer free, as after any wide pass.
+  if (e->scratch_arena_)
+    (void)e->AcquireWidePasses();
   return e;
 }
 
@@ -1176,37 +1181,77 @@ bool Executor::CarveRowScratch(
   return ok;
 }
 
-bool Executor::AcquireWidePasses() const {
-  if (!scratch_arena_)
-    return false;
-  if (scratch_arena_->transient_mapped())
-    return true;
-  // The wide set plus room for what the pass maps itself (its K/V and
-  // checkpoint pages) must fit the device heap after the state promised to
-  // sessions, and leave the host its free floor. Mapping may reclaim clean
-  // page cache: 55-91 ms for the 4.6 GiB set with no compaction stalls,
-  // while only prefills run. The RAM cache's pages are pinned and stay.
-  const std::size_t bytes = scratch_arena_->transient_bytes() + kWidePassSpare;
+// Whether `bytes` fit the device heap after the state promised to sessions
+// and leave the host its free floor.
+bool Executor::HasRoomFor(std::size_t bytes) const {
   std::size_t free_bytes = 0;
   std::size_t total_bytes = 0;
   if (gufo::mem::MemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
     (void)hipGetLastError();
     return false;
   }
-  if (free_bytes < bytes ||
-      gufo::mem::HostAvailableBytes() < gufo::mem::HostFreeFloorBytes() + bytes)
+  return free_bytes >= bytes && gufo::mem::HostAvailableBytes() >=
+                                    gufo::mem::HostFreeFloorBytes() + bytes;
+}
+
+bool Executor::AcquireWidePasses() const {
+  if (!scratch_arena_)
     return false;
-  return scratch_arena_->MapTransient(nullptr);
+  if (scratch_arena_->transient_mapped())
+    return true;
+  // The wide set plus room for what the pass maps itself (its K/V and
+  // checkpoint pages). Mapping may reclaim clean page cache: 55-91 ms for the
+  // 4.6 GiB set with no compaction stalls, while only prefills run. The RAM
+  // cache's pages are pinned and stay.
+  if (!HasRoomFor(scratch_arena_->transient_bytes() + kWidePassSpare) ||
+      !scratch_arena_->MapTransient(nullptr))
+    return false;
+  wide_keep_checked_ = {};
+  return true;
+}
+
+std::size_t Executor::WideKeepMargin() {
+  // GUFO_WIDE_KEEP_GIB (default 8); a value above installed memory never
+  // keeps the set.
+  static const std::size_t margin = [] {
+    const char* v = std::getenv("GUFO_WIDE_KEEP_GIB");
+    const double gib = v != nullptr ? std::strtod(v, nullptr) : 8.0;
+    return static_cast<std::size_t>(std::clamp(gib, 0.0, 1e9) * 0x1p30);
+  }();
+  return margin;
+}
+
+bool Executor::KeepWideOr(const std::function<bool()>& map,
+                          std::string* error) const {
+  if (map())
+    return true;
+  // A kept wide set must never make our own mapping fail: return it and try
+  // once more (not while a wide pass uses it).
+  if (!scratch_arena_ || !scratch_arena_->transient_mapped() ||
+      wide_pass_running_)
+    return false;
+  scratch_arena_->ReleaseTransient();
+  if (!map())
+    return false;
+  if (error != nullptr)
+    error->clear();
+  return true;
 }
 
 void Executor::ReleaseWidePasses() const {
-  // Nothing reads the wide set once the pass that used it returned: only
-  // the shared pinned n-gram buffer outlives it, for the next prefetch.
   // Unmapping waits for in-flight GPU work (10-15 ms measured).
   if (!scratch_arena_ || !scratch_arena_->transient_mapped() ||
       wide_pass_running_)
     return;
-  scratch_arena_->ReleaseTransient();
+  // Remapping costs every wide prompt time, so the set stays mapped while
+  // WideKeepMargin() stays free. Decode steps and the idle tick call this; the
+  // answer is re-read at most every 250 ms.
+  const auto now = std::chrono::steady_clock::now();
+  if (now - wide_keep_checked_ < std::chrono::milliseconds(250))
+    return;
+  wide_keep_checked_ = now;
+  if (!HasRoomFor(WideKeepMargin()))
+    scratch_arena_->ReleaseTransient();
 }
 
 bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
@@ -1730,9 +1775,14 @@ bool Executor::EnsureKv(Session& session, std::uint32_t trunk_end,
       return region->Ensure(region->shape().rows, error);
     });
   };
-  return ensure(session.kv_regions_, trunk_end) &&
-         ensure(session.mtp_kv_regions_, mtp_end) &&
-         whole(session.pooled_regions_) && whole(session.mtp_pooled_regions_);
+  return KeepWideOr(
+      [&] {
+        return ensure(session.kv_regions_, trunk_end) &&
+               ensure(session.mtp_kv_regions_, mtp_end) &&
+               whole(session.pooled_regions_) &&
+               whole(session.mtp_pooled_regions_);
+      },
+      error);
 }
 
 void Executor::MapKvAhead(Session& session, std::uint32_t trunk_end,
@@ -1747,14 +1797,21 @@ bool Executor::UnshareKv(Session& session, bool draft, std::uint32_t first,
                          std::uint32_t end, std::uint32_t kept,
                          std::uint32_t first_block, std::uint32_t end_block,
                          std::uint32_t kept_block, std::string* error) const {
-  for (const auto& region :
-       draft ? session.mtp_kv_regions_ : session.kv_regions_)
-    if (!region->PrepareWrite(first, end, kept, error))
-      return false;
-  for (const auto& region :
-       draft ? session.mtp_pooled_regions_ : session.pooled_regions_)
-    if (!region->PrepareWrite(first_block, end_block, kept_block, error))
-      return false;
+  const bool prepared = KeepWideOr(
+      [&] {
+        for (const auto& region :
+             draft ? session.mtp_kv_regions_ : session.kv_regions_)
+          if (!region->PrepareWrite(first, end, kept, error))
+            return false;
+        for (const auto& region :
+             draft ? session.mtp_pooled_regions_ : session.pooled_regions_)
+          if (!region->PrepareWrite(first_block, end_block, kept_block, error))
+            return false;
+        return true;
+      },
+      error);
+  if (!prepared)
+    return false;
   // Replaced pages reach the device, and get their copies, only now: one
   // barrier for every buffer. Two atomic reads when nothing was replaced.
   const auto& regions = draft ? session.mtp_kv_regions_ : session.kv_regions_;
