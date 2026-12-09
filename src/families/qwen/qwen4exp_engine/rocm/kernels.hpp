@@ -6,7 +6,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <gufo/ext/sampling.hpp>
+#include <string_view>
 #include <vector>
 
 #include "src/families/qwen/hip_common/rope.hpp"
