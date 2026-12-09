@@ -73,6 +73,7 @@ Text serving defaults match llama.cpp for context and generation length:
 | --- | --- |
 | `--context` | `0`: native context from model metadata, per session |
 | `--enable-yarn` | Off; Flash-Next requires it for `--context` above 262144 |
+| `--long-context-memory` | Off; qwen4exp models (Flash-Next, Qwen4 35B-A3B) let the indexer selection score buffer grow from 128 MiB to 512 MiB (at most 512 bytes per context token), the first use of this memory-for-speed switch; a 12,500-token Flash-Next turn at 758K tokens: 0.900 ms per new token at 128 MiB, 0.889 at 512 MiB (December 2026) |
 | `--max-tokens` | `-1`: until EOS or remaining context is exhausted |
 | `--sessions` | `1` |
 | Thinking / reasoning effort | Enabled; Qwen `xhigh`, DeepSeek `high` |

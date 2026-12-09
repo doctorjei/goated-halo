@@ -357,6 +357,10 @@ public:
     /// (DflashFeatures) at the inputs of these layers (the completed outputs
     /// of layers 5, 15, 25, 35 and 45); all zero: none.
     std::array<std::uint32_t, 5> dflash2_layers{};
+    /// Spend extra memory for speed at very long contexts
+    /// (`--long-context-memory`): the indexer selection score buffer may
+    /// grow to 512 MiB instead of 128 MiB.
+    bool long_context_memory{false};
   };
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],
@@ -435,6 +439,10 @@ public:
   [[nodiscard]] std::size_t DemandMappedBytes(core::SessionMode mode,
                                               std::uint32_t max_context) const;
   [[nodiscard]] std::size_t DeferredScratchBytes() const;
+  /// Bytes of the indexer selection score buffer.
+  [[nodiscard]] std::size_t SelectScoreBytes() const noexcept {
+    return select_score_floats_ * sizeof(float);
+  }
   /// Backs the K/V rows of trunk positions below `trunk_end` and MTP
   /// positions below `mtp_end`, plus a tile of rows past each, before they
   /// are written or read; asks the page pool to map further ahead. Every

@@ -296,6 +296,7 @@ std::shared_ptr<Model> Model::Load(
   if (m->dflash_)
     exec.dflash2_layers = Dflash2::TargetLayers();
   exec.ops = options.ops;
+  exec.long_context_memory = options.long_context_memory;
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
   if (!m->executor_) {
@@ -500,6 +501,10 @@ std::size_t Model::DemandMappedBytes(core::SessionMode mode,
 
 std::size_t Model::DeferredScratchBytes() const {
   return executor_->DeferredScratchBytes();
+}
+
+std::size_t Model::SelectScoreBytes() const {
+  return executor_->SelectScoreBytes();
 }
 
 void Model::LimitCopyRows(std::uint32_t rows) noexcept {
