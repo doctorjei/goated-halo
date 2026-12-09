@@ -384,6 +384,16 @@ __device__ __forceinline__ int Sw(int r, int c) {
   return r * 128 + (c ^ ((r & 31) << 1));
 }
 
+/// f16 -> f32 keeping subnormals: v_cvt_f32_f16 flushes them in this file's
+/// fast-math denormal mode, the host's Q8_0 quantizer keeps them.
+__device__ __forceinline__ float WidenExact(_Float16 h) {
+  const std::uint16_t b = __builtin_bit_cast(std::uint16_t, h);
+  if ((b & 0x7C00u) != 0)
+    return static_cast<float>(h);
+  const float m = static_cast<float>(b & 0x3FFu) * 0x1p-24f;
+  return (b & 0x8000u) != 0 ? -m : m;
+}
+
 template<bool kQ8>
 __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     const std::uint32_t* __restrict__ words, const float* __restrict__ su,
@@ -462,8 +472,11 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     if constexpr (kQ8) {
       // Rounded as the engine's Q8_0 quantizers: d = amax / 127 (stored as
       // f16), q = round(x / d) computed as x * (1 / d), halves away from 0.
-      const float v[4] = {static_cast<float>(a0[0]), static_cast<float>(a0[1]),
-                          static_cast<float>(a1[0]), static_cast<float>(a1[1])};
+      // The f16 values widen through WidenExact: the hardware conversion
+      // flushes f16 subnormals under this file's denormal mode, which moved
+      // about 1 code in 10,000 against the host's quantizer.
+      const float v[4] = {WidenExact(a0[0]), WidenExact(a0[1]),
+                          WidenExact(a1[0]), WidenExact(a1[1])};
       float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])),
                          fmaxf(fabsf(v[2]), fabsf(v[3])));
       amax = fmaxf(amax, __shfl_xor(amax, 1, kWave));
