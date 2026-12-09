@@ -48,6 +48,7 @@ enum class GgmlType : std::uint16_t {
   kBF16 = 30,
   /// OCP MXFP4: 32 E2M1 values sharing one E8M0 scale (17 bytes).
   kMXFP4 = 39,
+  kI4R128 = 64,  ///< Gufo: 4-bit codes in a rotated basis (i4r_rotation.hpp)
 };
 
 [[nodiscard]] constexpr std::string_view ToString(GgmlType type) noexcept {
@@ -104,6 +105,8 @@ enum class GgmlType : std::uint16_t {
       return "BF16";
     case GgmlType::kMXFP4:
       return "MXFP4";
+    case GgmlType::kI4R128:
+      return "I4R128";
   }
   return "UNKNOWN";
 }
@@ -137,6 +140,8 @@ enum class GgmlType : std::uint16_t {
     case GgmlType::kQ6_K:
     case GgmlType::kQ8_K:
       return 256;
+    case GgmlType::kI4R128:
+      return 128;
     default:
       return 0;
   }

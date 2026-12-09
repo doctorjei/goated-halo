@@ -1044,7 +1044,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     // An extension's stages may read the recurrent state themselves.
     e->default_stages_ = options.stages == nullptr ||
                          typeid(*options.stages) == typeid(fn::Stages);
-    e->lazy_rollback_ = e->default_stages_;
+    e->lazy_rollback_ = e->default_stages_ || (options.stages->Hooks() &
+                                               fn::kDefaultRecurrentState) != 0;
     if (e->halo_mtp_ && e->default_stages_ && model.has_mtp() &&
         c.vocab_size == 248320) {
       // GreedyMtpPredictions handles at most seven drafts per call.
