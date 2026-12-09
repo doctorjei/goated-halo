@@ -74,6 +74,9 @@ struct ModelOptions {
   /// artifact's own setting, which is always off: no GGUF metadata key sets
   /// it today.
   std::optional<RopeScaling> rope_scaling{};
+  /// Spend extra memory for speed at very long contexts
+  /// (`--long-context-memory`; Executor::Options::long_context_memory).
+  bool long_context_memory = false;
   /// The model this engine runs (required): its geometry, names and the
   /// shared defaults it overrides (model_traits.hpp). Outlives the Model.
   const ModelTraits* traits = nullptr;
@@ -181,6 +184,8 @@ public:
   [[nodiscard]] std::size_t DemandMappedBytes(core::SessionMode mode,
                                               std::uint32_t context) const;
   [[nodiscard]] std::size_t DeferredScratchBytes() const;
+  /// Bytes of the indexer selection score buffer (Executor::SelectScoreBytes).
+  [[nodiscard]] std::size_t SelectScoreBytes() const;
   /// Caps wide copy verification (Executor::LimitCopyRows); call before any
   /// session is created.
   void LimitCopyRows(std::uint32_t rows) noexcept;
