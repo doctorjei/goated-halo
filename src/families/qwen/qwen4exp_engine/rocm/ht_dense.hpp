@@ -75,9 +75,9 @@ inline constexpr std::size_t HtQ8Bytes(std::size_t rows, std::size_t cols) {
 }
 /// The f16 values HtDecodeRotatedF16 computes, as row-major Q8_0 blocks
 /// (cols / 32 a row, rows packed) in the layout of an uploaded Q8_0 tensor,
-/// rounded as gufo::quant::QuantizeHalfToQ8_0 rounds (in the fast-math
-/// build, a code may be one step off where x / d is within an ulp of a
-/// half). One workgroup per 128 x 128 block.
+/// rounded exactly as gufo::quant::QuantizeHalfToQ8_0 rounds (correctly
+/// rounded division and product, despite the fast-math build). One workgroup
+/// per 128 x 128 block.
 bool HtDecodeRotatedQ8(const std::uint8_t* codes, const float* su,
                        const float* sv, int rows, int cols, void* out,
                        hipStream_t stream);

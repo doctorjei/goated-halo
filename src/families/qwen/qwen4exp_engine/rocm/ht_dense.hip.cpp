@@ -462,6 +462,9 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     if constexpr (kQ8) {
       // Rounded as the engine's Q8_0 quantizers: d = amax / 127 (stored as
       // f16), q = round(x / d) computed as x * (1 / d), halves away from 0.
+      // Correctly rounded division and product: this file builds with
+      // fast-math, whose approximate reciprocal moved about 1 code in 10,000
+      // by one step against the host's rounding.
       const float v[4] = {static_cast<float>(a0[0]), static_cast<float>(a0[1]),
                           static_cast<float>(a1[0]), static_cast<float>(a1[1])};
       float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])),
@@ -469,12 +472,13 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
       amax = fmaxf(amax, __shfl_xor(amax, 1, kWave));
       amax = fmaxf(amax, __shfl_xor(amax, 2, kWave));
       amax = fmaxf(amax, __shfl_xor(amax, 4, kWave));
-      const float d = amax / 127.0f;
-      const float id = d != 0.0f ? 1.0f / d : 0.0f;
+      const float d = __fdiv_rn(amax, 127.0f);
+      const float id = d != 0.0f ? __fdiv_rn(1.0f, d) : 0.0f;
       std::uint32_t q[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j)
-        q[j] = static_cast<std::uint32_t>(static_cast<int>(roundf(v[j] * id))) &
+        q[j] = static_cast<std::uint32_t>(
+                   static_cast<int>(roundf(__fmul_rn(v[j], id)))) &
                0xFFu;
       // Blocks are 34 bytes: 2-byte stores.
       std::uint8_t* blk =
