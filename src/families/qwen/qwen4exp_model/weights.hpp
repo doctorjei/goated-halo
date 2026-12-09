@@ -3,7 +3,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <gufo/ext/gguf_reader.hpp>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -101,6 +103,11 @@ struct LayerRotation {
 inline constexpr std::string_view kRotationMarkerKey =
     "qwen4exp.experts.rotation";
 inline constexpr std::string_view kRotationMarkerValue = "hadamard128";
+/// Metadata every file with HT4 dense matrices carries (same value). Each HT4
+/// tensor `X.weight` has its f16 vectors `X_rot.su` (cols) and `X_rot.sv`
+/// (rows).
+inline constexpr std::string_view kDenseRotationMarkerKey =
+    "qwen4exp.dense.rotation";
 
 struct LayerWeights {
   bool linear{false};
@@ -160,6 +167,27 @@ struct LayerWeights {
   HcMixer nextn_head;  ///< Output mixer of the draft block.
 };
 
+/// The format_state of a dense projection kept encoded for the stages: its
+/// storage type and, for HT4 (W = diag(sv) Hn M Hn diag(su)), its rotation,
+/// whose device copies (f32) are set when the tensor is uploaded.
+struct EncodedDense {
+  core::GgmlType type{core::GgmlType::kHT4};
+  TensorRef su;  ///< f16 [cols]
+  TensorRef sv;  ///< f16 [rows]
+  const float* su_device{nullptr};
+  const float* sv_device{nullptr};
+};
+
+/// Rows [row0, row0 + n) of the two-dimensional tensor `whole`, as a view of
+/// its payload. Rows are independent blocks in every format but HT4, which
+/// codes and rotates them in 128-row bands; an HT4 view with a state gets its
+/// own, kept in `states`: su as is, and rows [row0, row0 + n) of sv. Empty
+/// when the rows run past `whole`, split an HT4 band, or need a state and
+/// `states` is null.
+[[nodiscard]] TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0,
+                                  std::uint64_t n,
+                                  std::deque<EncodedDense>* states);
+
 struct ModelWeights {
   Config config;
   TensorRef token_embd;  ///< [hidden -> vocab]
@@ -167,9 +195,16 @@ struct ModelWeights {
   HcMixer hc_head;       ///< Final mixer, doubles as the output norm.
   TensorRef ple_table;   ///< [ple_head_dim, ple_rows], read from disk only.
   std::vector<LayerWeights> layers;
+  /// f16 rows of the HT4 tensors decoded on the host while binding
+  /// (their TensorRef::shard is kHostShard) so the f16 kernels run them.
+  std::shared_ptr<std::deque<std::vector<std::uint16_t>>> host_payloads;
+  /// The format_state of encoded tensors kept in place (stage-run
+  /// projections).
+  std::shared_ptr<std::deque<EncodedDense>> encoded_dense;
 
   /// Binds and validates the trunk artifact. Tensor payloads stay mapped and
-  /// untouched; only headers are read.
+  /// untouched, except HT4 ones outside the stage-run projections, decoded to
+  /// f16 or f32 (host_payloads).
   [[nodiscard]] static std::optional<ModelWeights> Bind(
       const core::GgufReader& reader, std::string* error_msg = nullptr);
 };
@@ -191,6 +226,12 @@ struct MtpWeights {
       const core::GgufReader& reader, const Config& trunk,
       std::string* error_msg = nullptr);
 };
+
+/// True when the trunk (or the MTP block, if given) has I4R128 experts or
+/// encoded dense projections kept in place: those load through a weight source
+/// and run through the I4R stages.
+[[nodiscard]] bool HasEncodedWeights(const ModelWeights& w,
+                                     const MtpWeights* mtp = nullptr) noexcept;
 
 /// Hyper-connection inject and GDN alpha/beta tensors of `layer` stored as
 /// Q8_0. The official trunk GGUF keeps them in F32; the device expands Q8_0

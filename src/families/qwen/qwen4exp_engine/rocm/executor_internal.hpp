@@ -154,6 +154,15 @@ inline constexpr std::uint32_t kAttnSplits = 8;
 inline constexpr std::uint32_t kDenseF16MinRows = 2048;
 inline constexpr std::uint32_t kDenseF16MaxCols = 2560;
 
+/// Prompt passes from this many rows run encoded projections on the Q8_0
+/// routes over their stage's decoded rows (Executor::EncodedQ8Route): the
+/// boundary at which the HT4 stage already switches from its matrix-vector
+/// kernels to decoding the matrix (HtProjections::kWideRows).
+inline constexpr std::uint32_t kEncodedQ8Rows =
+    ext::qwen::qwen4exp::kHalfInputRows;
+/// Encoded projections one Q8_0 view stacks at most (attention q + k + v).
+inline constexpr std::size_t kMaxEncodedQ8Parts = 3;
+
 /// Token rows per routed F16 expert GEMM tile: the narrow tile for batches
 /// whose buckets pad to one or two 16-row tiles, the wide one when the
 /// mean bucket fills most of it (the weight dequantization is per tile).

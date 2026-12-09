@@ -5,12 +5,14 @@
 #include <utility>
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_engine/ht_stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp"
 
 namespace gufo::ext::qwen::qwen4exp {
 namespace {
 
 namespace rocm = ::gufo::models::qwen4exp::rocm;
+using ::gufo::models::qwen4exp::EncodedDense;
 
 const I4rExperts* State(const Tensor& t) {
   return static_cast<const I4rExperts*>(t.format_state());
@@ -22,9 +24,16 @@ public:
     return kDefaultRecurrentState;
   }
 
+  // The I4R128 region, then the HT4 projections' (16-byte aligned).
   std::size_t ScratchBytes(const Limits& limits) const override {
-    // Every I4R128 layer, the MTP draft block's too (its config matches the
-    // trunk's), has the same expert geometry: the first one sizes the region.
+    const std::size_t i4r = (I4rScratchBytes(limits) + 15) / 16 * 16;
+    ht_offset_ = i4r;
+    return i4r + ht_.ScratchBytes(limits);
+  }
+
+  // Every I4R128 layer, the MTP draft block's too (its config matches the
+  // trunk's), has the same expert geometry: the first one sizes the region.
+  std::size_t I4rScratchBytes(const Limits& limits) const {
     std::vector<Layer> layers(limits.layers.begin(), limits.layers.end());
     if (limits.mtp.valid())
       layers.push_back(limits.mtp);
@@ -58,6 +67,8 @@ public:
 
   bool Attach(const Attachment& attachment, std::string* error) override {
     counters_ = static_cast<unsigned*>(attachment.scratch);
+    if (counters_ != nullptr)
+      ht_.Attach(static_cast<std::uint8_t*>(attachment.scratch) + ht_offset_);
     if (counters_ == nullptr ||
         (hipMemsetAsync(counters_, 0, attachment.scratch_bytes,
                         attachment.stream) == hipSuccess &&
@@ -65,6 +76,48 @@ public:
       return true;
     *error = "I4R128 arrival counters could not be cleared";
     return false;
+  }
+
+  // Dense projections with a format_state are HT4 (ht_stages.hpp).
+  bool Linear(const StageContext& ctx, const Tensor& w, const LinearInput& in,
+              float* out) override {
+    const LinearJob job{w, out};
+    return ht_.Run(ctx, {&job, 1}, in);
+  }
+
+  bool LinearGroup(const StageContext& ctx, std::span<const LinearJob> jobs,
+                   const LinearInput& in) override {
+    bool all = true;
+    for (const LinearJob& job : jobs)
+      all = all && job.w.format_state() != nullptr;
+    if (all)
+      return ht_.Run(ctx, jobs, in);
+    for (const LinearJob& job : jobs) {
+      if (!(job.w.format_state() != nullptr
+                ? ht_.Run(ctx, {&job, 1}, in)
+                : ctx.defaults.Linear(ctx, job.w, in, job.out)))
+        return false;
+    }
+    return true;
+  }
+
+  // HT4 projections of wide prompt passes: their Q8_0 rows for the
+  // executor's Q8_0 routes.
+  bool HasDenseQ8Rows(std::span<const Tensor> parts,
+                      DenseSlot slot) const override {
+    for (const Tensor& t : parts) {
+      if (Format(t) != core::GgmlType::kHT4)
+        return false;
+    }
+    return ht_.HasQ8Rows(parts, slot);
+  }
+
+  const void* DenseQ8Rows(const StageContext& ctx,
+                          std::span<const Tensor> parts,
+                          DenseSlot slot) override {
+    if (HasDenseQ8Rows(parts, slot))
+      return ht_.Q8Rows(ctx, parts, slot);
+    return Stages::DenseQ8Rows(ctx, parts, slot);
   }
 
   // I4R128 layers leave the epilogue to the combine when their prompt down
@@ -147,6 +200,14 @@ private:
     return reinterpret_cast<T*>(counters_ + offsets_[i]);
   }
 
+  // mutable: Stages::ScratchBytes is const, and it fixes the layout.
+  static core::GgmlType Format(const Tensor& t) {
+    const auto* d = static_cast<const EncodedDense*>(t.format_state());
+    return d != nullptr ? d->type : core::GgmlType::kI32;
+  }
+
+  mutable HtProjections ht_;
+  mutable std::size_t ht_offset_{0};
   mutable std::size_t up_counters_{0};
   mutable std::vector<std::size_t> offsets_;
   unsigned* counters_{nullptr};
@@ -189,6 +250,8 @@ public:
   void UploadDone(bool measuring) override { inner_->UploadDone(measuring); }
   Tensor Upload(const TensorRef& tensor, const UploadHint& hint,
                 UploadContext& upload) override {
+    if (tensor.type == ::gufo::core::GgmlType::kHT4)
+      return UploadHtDense(tensor, upload);
     for (const I4rExperts& s : i4r_) {
       if (tensor.format_state == &s)
         return UploadI4rExperts(tensor, upload);
