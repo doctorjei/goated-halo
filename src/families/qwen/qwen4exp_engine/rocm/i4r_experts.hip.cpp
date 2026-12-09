@@ -6,6 +6,8 @@
 #include <array>
 #include <cstdint>
 
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+
 // After the published i4r expert decode specification,
 // https://github.com/doctorjei/i4r-expert-decode-halogen.
 //
@@ -261,15 +263,22 @@ __global__ __launch_bounds__(kThreads) void GateUpKernel(I4rExpertArgs a) {
   }
 }
 
+__device__ __forceinline__ float LoadPartial(const _Float16* p) {
+  return static_cast<float>(*p);
+}
+
 // out = sv_down * Hn(sum of the token's weighted slot outputs) plus the gated
-// shared expert, for one 128-row tile.
+// shared expert, for one 128-row tile. Decode writes the slot outputs in f32,
+// prompt passes in f16.
+template<typename T>
 __device__ __forceinline__ void Combine(const I4rExpertArgs& a, int token,
                                         int tile) {
   const int lane = threadIdx.x & (kWave - 1);
+  const T* part = reinterpret_cast<const T*>(a.down_part);
   float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (std::uint32_t e = 0; e < a.used; ++e) {
     const std::size_t sl = std::size_t(token) * a.used + e;
-    const float* p = a.down_part + sl * a.hidden + tile * 128;
+    const T* p = part + sl * a.hidden + tile * 128;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
       sum[j] = fmaf(a.weights[sl], LoadPartial(p + lane + 32 * j), sum[j]);
@@ -341,7 +350,7 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
     const int mt = members[m] / a.used;
     if (LastArrival(a.down_counters + mt * tiles + tile, per_tile) &&
         tid < kWave)
-      Combine(a, mt, tile);
+      Combine<float>(a, mt, tile);
   }
 }
 
@@ -500,8 +509,9 @@ __global__ void RotateInputKernel(I4rExpertArgs a, int total) {
   float v[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j)
-    v[j] =
-        a.x[base + lane + 32 * j] * At(a.su_experts, b * 128 + lane + 32 * j);
+    v[j] = (a.x_half != nullptr ? __half2float(a.x_half[base + lane + 32 * j])
+                                : a.x[base + lane + 32 * j]) *
+           At(a.su_experts, b * 128 + lane + 32 * j);
   Fwht128Wave(v);
 #pragma unroll
   for (int j = 0; j < 4; ++j)
@@ -667,8 +677,10 @@ __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
   }
 }
 
-// Writes each slot's output.
-template<int NB, int kTok, bool kFull>
+// Writes each slot's output: f32 stores, or with kHalf coalesced f16 rows;
+// kRot (with kHalf) rotates each 128-row block first (sv_down * H), so the
+// slot rows are final and the weighted sum can run elsewhere.
+template<int NB, int kTok, bool kHalf, bool kRot, bool kFull>
 __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
                                                typename Tile<kTok>::Lds& s,
                                                const Item& it, int tile) {
@@ -724,24 +736,86 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
           __builtin_memcpy(&s.b[buf][st][c0], h, 64);
         });
   }
+  if constexpr (!kHalf) {
 #pragma unroll
-  for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 2; ++i)
 #pragma unroll
-    for (int j = 0; j < T::kGroups; ++j) {
-      const int t = j * 16 + (lane & 15);
-      if (t >= it.n_tok)
-        continue;
-      float* p = a.down_part +
-                 std::size_t(a.group_slots[it.first + t]) * a.hidden +
-                 tile * kTileRows + (2 * wave + i) * 16 + (lane >> 4);
+      for (int j = 0; j < T::kGroups; ++j) {
+        const int t = j * 16 + (lane & 15);
+        if (t >= it.n_tok)
+          continue;
+        float* p = a.down_part +
+                   std::size_t(a.group_slots[it.first + t]) * a.hidden +
+                   tile * kTileRows + (2 * wave + i) * 16 + (lane >> 4);
 #pragma unroll
-      for (int k = 0; k < 8; ++k)
-        p[2 * k] = acc[i][j][k];
+        for (int k = 0; k < 8; ++k)
+          p[2 * k] = acc[i][j][k];
+      }
+    return;
+  } else {
+    // The outputs pass through LDS 16 tokens at a time and leave as coalesced
+    // f16 rows (after snailbrainx's qwen4-35b-strix-halo patch, MIT).
+    constexpr int kPart = 260;
+    float (*xs)[kPart] = reinterpret_cast<float (*)[kPart]>(&s.b[0][0][0]);
+    auto* out = reinterpret_cast<half2_t*>(a.down_part);
+#pragma unroll 1
+    for (int grp = 0; grp < it.n_groups; ++grp) {
+      if (grp > 0)
+        __syncthreads();
+#pragma unroll
+      for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < T::kGroups; ++j) {
+          if (j != grp)
+            continue;
+#pragma unroll
+          for (int k = 0; k < 8; ++k)
+            xs[lane & 15][(2 * wave + i) * 16 + (lane >> 4) + 2 * k] =
+                acc[i][j][k];
+        }
+      __syncthreads();
+#pragma unroll 1
+      for (int t = wave; t < min(16, it.n_tok - 16 * grp);
+           t += kThreads / kWave) {
+        if constexpr (kRot) {
+          _Float16* q =
+              reinterpret_cast<_Float16*>(a.down_part) +
+              std::size_t(a.group_slots[it.first + 16 * grp + t]) * a.hidden +
+              tile * kTileRows;
+#pragma unroll
+          for (int h = 0; h < kTileRows / 128; ++h) {
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+              v[j] = xs[t][h * 128 + lane + 32 * j];
+            Fwht128Wave(v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const int i = h * 128 + lane + 32 * j;
+              q[i] = static_cast<_Float16>(v[j] *
+                                           At(a.sv_down, tile * kTileRows + i));
+            }
+          }
+          continue;
+        }
+        half2_t* p =
+            out +
+            (std::size_t(a.group_slots[it.first + 16 * grp + t]) * a.hidden +
+             tile * kTileRows) /
+                2;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int c = 2 * (lane + 32 * k);
+          p[lane + 32 * k] = half2_t{static_cast<_Float16>(xs[t][c]),
+                                     static_cast<_Float16>(xs[t][c + 1])};
+        }
+      }
     }
+  }
 }
 
 // grid.x = (hidden / 256) * items.
-template<int NB, int kTok>
+template<int NB, int kTok, bool kHalf, bool kRot>
 __global__ __launch_bounds__(kThreads) void DownPromptKernel(I4rExpertArgs a) {
   __shared__ __attribute__((aligned(16))) typename Tile<kTok>::Lds s;
   const int tiles = a.hidden / kTileRows, tile = blockIdx.x % tiles;
@@ -751,16 +825,18 @@ __global__ __launch_bounds__(kThreads) void DownPromptKernel(I4rExpertArgs a) {
   // Full 128-token items skip the per-group checks.
   if constexpr (kTok == 128)
     if (it.n_tok == kTok)
-      return DownPromptBody<NB, kTok, true>(a, s, it, tile);
-  DownPromptBody<NB, kTok, false>(a, s, it, tile);
+      return DownPromptBody<NB, kTok, kHalf, kRot, true>(a, s, it, tile);
+  DownPromptBody<NB, kTok, kHalf, kRot, false>(a, s, it, tile);
 }
 
-// One wave per (token, 128-row tile), as the decode combine.
+// One wave per (token, 128-row tile), as the decode combine. T is the slot
+// output type DownPromptKernel wrote.
+template<typename T>
 __global__ __launch_bounds__(256) void CombineKernel(I4rExpertArgs a,
                                                      int total) {
   const int w = blockIdx.x * 8 + threadIdx.x / kWave;
   if (w < total)
-    Combine(a, w / (a.hidden / 128), w % (a.hidden / 128));
+    Combine<T>(a, w / (a.hidden / 128), w % (a.hidden / 128));
 }
 
 #define GUFO_I4R_LAUNCH(kernel, blocks, grid, a, stream, ...)                  \
@@ -820,6 +896,12 @@ int PromptTile(const I4rExpertArgs& a) {
   return a.n_tokens >= kWideTileTokens ? 128 : 64;
 }
 
+bool I4rRotatedSlots(std::uint32_t n_tokens, std::uint32_t used,
+                     std::uint32_t hidden) {
+  return !ExactNumerics() && I4rPromptBatch(n_tokens, used) &&
+         hidden % kTileRows == 0;
+}
+
 bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream) {
   if (const int tile = PromptTile(a); tile != 0) {
     const int slots = a.n_tokens * a.used, blocks = a.n_tokens * a.hidden / 128;
@@ -850,18 +932,48 @@ bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
   if (const int tile = PromptTile(a); tile != 0) {
     const std::uint32_t items =
         I4rPromptItems(a.n_tokens * a.used, a.n_experts);
+    // f16 slot outputs by default; GUFO_PRECISION=exact keeps them f32.
+    const bool half = !ExactNumerics();
+    const bool rot = half && a.rotated_slots;
     const auto down = [&]() -> bool {
+      if (rot) {
+        if (tile == 128) {
+          GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
+                          (a.hidden / kTileRows) * items, a, stream, 128, true,
+                          true);
+        }
+        GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
+                        (a.hidden / kTileRows) * items, a, stream, 64, true,
+                        true);
+      }
+      if (half) {
+        if (tile == 128) {
+          GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
+                          (a.hidden / kTileRows) * items, a, stream, 128, true,
+                          false);
+        }
+        GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
+                        (a.hidden / kTileRows) * items, a, stream, 64, true,
+                        false);
+      }
       if (tile == 128) {
         GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
-                        (a.hidden / kTileRows) * items, a, stream, 128);
+                        (a.hidden / kTileRows) * items, a, stream, 128, false,
+                        false);
       }
       GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
-                      (a.hidden / kTileRows) * items, a, stream, 64);
+                      (a.hidden / kTileRows) * items, a, stream, 64, false,
+                      false);
     };
     if (!down())
       return false;
+    if (rot)
+      return true;  // the caller sums the rotated slot rows
     const int total = a.n_tokens * (a.hidden / 128);
-    CombineKernel<<<(total + 7) / 8, 256, 0, stream>>>(a, total);
+    if (half)
+      CombineKernel<_Float16><<<(total + 7) / 8, 256, 0, stream>>>(a, total);
+    else
+      CombineKernel<float><<<(total + 7) / 8, 256, 0, stream>>>(a, total);
     return hipGetLastError() == hipSuccess;
   }
   GUFO_I4R_LAUNCH(DownKernel, a.ff / 128,
