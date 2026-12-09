@@ -1059,7 +1059,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     namespace fn = ext::qwen::qwen4exp;
     static fn::Stages gguf_stages;
     e->stages_ = options.stages != nullptr ? options.stages : &gguf_stages;
-    e->lazy_rollback_ = e->default_stages_;
+    e->lazy_rollback_ = e->default_stages_ || (options.stages->Hooks() &
+                                               fn::kDefaultRecurrentState) != 0;
     if (e->halo_mtp_ && e->default_stages_ && model.has_mtp() &&
         c.vocab_size == 248320) {
       // GreedyMtpPredictions handles at most seven drafts per call.
