@@ -20,6 +20,7 @@ benchmark/tuning executables; Python tools run from this source tree.
 | `ci/` | Repository, dependency, and documentation checks |
 | `llama_parity/` | Regenerates the llama.cpp tool-grammar verdicts `json_constraint_test` replays |
 | `gufo/` | Shared Python helpers and model-specific reference implementations |
+| `i4r128/` | I4R128 quantizer: rotated 4-bit routed experts from BF16/F16/F32 weights, merged into a base GGUF |
 
 `gufo/gguf.py` reads metadata and decodes existing GGUF tensors for independent
 Qwen reference tests. `gufo/safetensors.py` validates source snapshots used by
