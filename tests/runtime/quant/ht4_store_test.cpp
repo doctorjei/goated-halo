@@ -4,6 +4,7 @@
 
 #include "src/runtime/quant/ht4_store.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +28,34 @@ std::uint16_t HalfBits(float v) {
   std::uint16_t bits = 0;
   std::memcpy(&bits, &h, sizeof(bits));
   return bits;
+}
+
+float HalfValue(std::uint16_t bits) {
+  _Float16 h;
+  std::memcpy(&h, &bits, sizeof(h));
+  return static_cast<float>(h);
+}
+
+// Q8_0 blocks of f16 values, spelled out as the engine's Q8_0 quantizers
+// round (device_model.cpp, HtDraftHeadQ8): d = amax / 127, q = lround(x / d)
+// through the f32 reciprocal.
+std::vector<std::uint8_t> Q8Blocks(const std::vector<std::uint16_t>& f16) {
+  std::vector<std::uint8_t> out(f16.size() / 32 * 34);
+  for (std::size_t b = 0; b < f16.size() / 32; ++b) {
+    float amax = 0.0f;
+    for (std::size_t j = 0; j < 32; ++j)
+      amax = std::max(amax, std::fabs(HalfValue(f16[b * 32 + j])));
+    const float scale = amax / 127.0f;
+    const float inverse = scale != 0.0f ? 1.0f / scale : 0.0f;
+    const std::uint16_t d = HalfBits(scale);
+    std::memcpy(out.data() + b * 34, &d, 2);
+    for (std::size_t j = 0; j < 32; ++j) {
+      const auto q = static_cast<std::int8_t>(
+          std::lround(HalfValue(f16[b * 32 + j]) * inverse));
+      std::memcpy(out.data() + b * 34 + 2 + j, &q, 1);
+    }
+  }
+  return out;
 }
 
 std::vector<std::uint8_t> GoldenWords(std::size_t n) {
@@ -146,6 +175,63 @@ int main() {
     Check(ran, "ht decode of row parts runs");
     Check(stacked == whole,
           "ht parts decoded at their row offsets equal the whole decode");
+  }
+
+  // Q8_0 blocks of f16 values: d = 1 (amax 127) makes x / d exact, so the
+  // halves show their rounding (away from zero); a zero block has d = 0.
+  {
+    std::vector<std::uint16_t> x(64, HalfBits(0.0f));
+    const float v[] = {127.0f, 2.5f, -2.5f, 0.5f, -0.5f, 1.5f, -126.75f, 3.0f};
+    for (std::size_t j = 0; j < 8; ++j)
+      x[j] = HalfBits(v[j]);
+    std::vector<std::uint8_t> got(2 * 34, 0xEE);
+    q::QuantizeHalfToQ8_0(x.data(), x.size(), got.data());
+    const std::int8_t codes[] = {127, 3, -3, 1, -1, 2, -127, 3};
+    bool ok = got[0] == 0x00 && got[1] == 0x3C;  // f16 1.0
+    for (std::size_t j = 0; j < 32; ++j)
+      ok = ok && static_cast<std::int8_t>(got[2 + j]) == (j < 8 ? codes[j] : 0);
+    for (std::size_t j = 34; j < 68; ++j)
+      ok = ok && got[j] == 0;
+    Check(ok,
+          "q8_0 blocks: f16 scale, codes rounded half away from zero, "
+          "zero block");
+  }
+
+  // The Q8_0 decode (the rows the GPU's wide passes run on the Q8_0 routes)
+  // is the f16 decode quantized per 32 values, bit for bit; parts decoded at
+  // their row offsets form the stacked matrix, as for f16.
+  {
+    constexpr std::size_t kCols = 256;
+    constexpr std::size_t kRows = 384;
+    constexpr std::size_t kRowBytes = kCols / 32 * 34;
+    const auto payload = GoldenWords(kCols * kRows / 8);
+    std::vector<std::uint16_t> su2(kCols), sv2(kRows);
+    for (std::size_t c = 0; c < kCols; ++c)
+      su2[c] = HalfBits((7 * c) % 3 == 1 ? -1.0f : 1.0f);
+    for (std::size_t r = 0; r < kRows; ++r)
+      sv2[r] = HalfBits(static_cast<float>(3 + r % 13) / 1024.0f *
+                        (r % 5 == 2 ? -1.0f : 1.0f));
+    std::vector<std::uint16_t> half(kRows * kCols);
+    std::vector<std::uint8_t> whole(kRows * kRowBytes, 0xEE);
+    std::vector<std::uint8_t> stacked(kRows * kRowBytes, 0xEE);
+    bool ran = q::DecodeHt4ToF16(payload.data(), kCols, kRows, su2.data(),
+                                 sv2.data(), half.data(), &error, 2) &&
+               q::DecodeHt4ToQ8_0(payload.data(), kCols, kRows, su2.data(),
+                                  sv2.data(), whole.data(), &error, 2);
+    const struct {
+      std::size_t row0, rows;
+    } parts[] = {{0, 128}, {128, 256}};
+    for (const auto& p : parts) {
+      ran = ran &&
+            q::DecodeHt4ToQ8_0(payload.data() + p.row0 * kCols / 2, kCols,
+                               p.rows, su2.data(), sv2.data() + p.row0,
+                               stacked.data() + p.row0 * kRowBytes, &error, 2);
+    }
+    Check(ran, "ht decode to q8_0 runs");
+    Check(whole == Q8Blocks(half),
+          "ht q8_0 decode equals the f16 decode quantized to q8_0");
+    Check(stacked == whole,
+          "ht q8_0 parts decoded at their row offsets equal the whole decode");
   }
 
   std::printf("%s\n", failures == 0 ? "ALL PASS" : "FAILURES");
