@@ -10,8 +10,10 @@
 // rotation fused into the shared-memory staging, the trellis decoded in
 // registers, and the cross-workgroup sum finished by the last workgroup of
 // each 128-row band, which also applies the output rotation and sv.
-// Wider passes decode the matrix to f16 with both rotations folded in
-// (HtDecodeRotatedF16) for an F16 GEMM.
+// Wider passes decode the matrix with both rotations folded in: to f16
+// (HtDecodeRotatedF16) for the HT stage's own F16 GEMM, or to Q8_0 blocks
+// (HtDecodeRotatedQ8) for the executor's Q8_0 routes, over the rows of a
+// mixer's input projections stacked in one matrix.
 
 #include <hip/hip_runtime.h>
 
@@ -64,6 +66,20 @@ inline std::size_t HtDenseCounters(int rows) {
 bool HtDecodeRotatedF16(const std::uint8_t* codes, const float* su,
                         const float* sv, int rows, int cols, void* out, int ld,
                         hipStream_t stream);
+
+/// Bytes of a Q8_0 block (GGUF block_q8_0: f16 scale, 32 int8 codes).
+inline constexpr std::size_t kHtQ8BlockBytes = 34;
+/// Bytes of `rows` x `cols` (a multiple of 32) as Q8_0 blocks.
+inline constexpr std::size_t HtQ8Bytes(std::size_t rows, std::size_t cols) {
+  return rows * (cols / 32) * kHtQ8BlockBytes;
+}
+/// The f16 values HtDecodeRotatedF16 computes, as row-major Q8_0 blocks
+/// (cols / 32 a row, rows packed) in the layout of an uploaded Q8_0 tensor,
+/// rounded exactly as gufo::quant::QuantizeHalfToQ8_0 rounds (f16 subnormals
+/// included). One workgroup per 128 x 128 block.
+bool HtDecodeRotatedQ8(const std::uint8_t* codes, const float* su,
+                       const float* sv, int rows, int cols, void* out,
+                       hipStream_t stream);
 
 /// The row stride (f16 values) of a wide pass's input rows for an m x k
 /// matrix: the output projections' 12 KiB rows are padded from 1,024 rows,
