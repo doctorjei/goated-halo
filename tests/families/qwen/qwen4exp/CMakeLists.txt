@@ -72,6 +72,13 @@ add_test(NAME qwen4exp.dflash2_metadata COMMAND qwen4exp_dflash2_metadata_test)
 set_tests_properties(qwen4exp.dflash2_metadata PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_dflash2_metadata_test)
+add_executable(qwen4exp_weights_slice_test weights_slice_test.cpp)
+target_include_directories(qwen4exp_weights_slice_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_weights_slice_test PRIVATE gufo_qwen_qwen4exp_model)
+add_test(NAME qwen4exp.weights_slice COMMAND qwen4exp_weights_slice_test)
+set_tests_properties(qwen4exp.weights_slice PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_weights_slice_test)
 
 add_executable(qwen4exp_screened_row_test screened_row_test.cpp)
 target_include_directories(qwen4exp_screened_row_test PRIVATE ${PROJECT_SOURCE_DIR})
@@ -199,6 +206,14 @@ add_test(NAME qwen4exp.i4r_experts_ops COMMAND qwen4exp_i4r_experts_ops_test)
 set_tests_properties(qwen4exp.i4r_experts_ops PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
 add_dependencies(qwen4exp_tests qwen4exp_i4r_experts_ops_test)
+
+add_executable(qwen4exp_ht_dense_ops_test ht_dense_ops_test.cpp)
+target_include_directories(qwen4exp_ht_dense_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_ht_dense_ops_test PRIVATE qwen4exp_test_hip gufo_core)
+add_test(NAME qwen4exp.ht_dense_ops COMMAND qwen4exp_ht_dense_ops_test)
+set_tests_properties(qwen4exp.ht_dense_ops PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
+add_dependencies(qwen4exp_tests qwen4exp_ht_dense_ops_test)
 
 add_executable(qwen4exp_blaslt_ops_test blaslt_ops_test.cpp)
 target_include_directories(qwen4exp_blaslt_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
@@ -337,6 +352,10 @@ set_tests_properties(qwen4exp.decode_graph PROPERTIES
 add_test(NAME qwen4exp.invalid_expert_routing
   COMMAND qwen4exp_wide_verification_test --invalid-router-only)
 set_tests_properties(qwen4exp.invalid_expert_routing PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;rdna35;qwen4exp-kernels")
+add_test(NAME qwen4exp.encoded_prompt
+  COMMAND qwen4exp_wide_verification_test --encoded-prompt-only)
+set_tests_properties(qwen4exp.encoded_prompt PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;rdna35;qwen4exp-kernels")
 # Expert rows with a down view (640, 512) and without: a Flash-Next TP=2 rank
 # holds 320; 256 only checks another width.

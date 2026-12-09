@@ -26,6 +26,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
+#include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
@@ -268,6 +269,40 @@ struct DeviceModelTestAccess {
     if (hipDeviceSynchronize() != hipSuccess)
       throw std::runtime_error("synthetic model upload failed");
     return m;
+  }
+
+  /// Replaces the trunk's Q8_0 projections by encoded ones over the same
+  /// bytes, unstacked as an extension format's are.
+  void EncodeProjections(const void* format_state) {
+    const auto part = [&](const DeviceTensor& w, std::uint32_t first,
+                          std::uint32_t rows) {
+      DeviceTensor t = w;
+      t.data = static_cast<std::uint8_t*>(w.data) +
+               std::size_t{first} * (w.cols / 32 * 34);
+      t.rows = rows;
+      t.format_state = format_state;
+      return t;
+    };
+    const auto& c = model.config_;
+    for (DeviceLayer& l : model.layers_) {
+      if (l.linear) {
+        l.ssm_qkv = part(l.ssm_in, 0, c.SsmConvChannels());
+        l.ssm_gate = part(l.ssm_in, c.SsmConvChannels(), c.SsmValueDim());
+        l.ssm_in = {};
+        l.ssm_out.format_state = format_state;
+      } else {
+        const std::uint32_t q = 2 * c.AttentionQDim();
+        const std::uint32_t kv = c.AttentionKvDim();
+        l.attn_q = part(l.attn_qkv, 0, q);
+        l.attn_k = part(l.attn_qkv, q, kv);
+        l.attn_v = part(l.attn_qkv, q + kv, kv);
+        l.attn_qkv = {};
+        l.attn_out.format_state = format_state;
+      }
+      l.shexp_gate.format_state = format_state;
+      l.shexp_up.format_state = format_state;
+      l.shexp_down.format_state = format_state;
+    }
   }
 };
 
@@ -1201,6 +1236,82 @@ void RankExpertChecks(const Executor& exec, bool fused) {
   }
 }
 
+/// Lends the bytes EncodeProjections split as the Q8_0 rows of their stage.
+class LendingStages final : public gufo::ext::qwen::qwen4exp::Stages {
+public:
+  using Tensor = gufo::ext::qwen::qwen4exp::Tensor;
+  using DenseSlot = gufo::ext::qwen::qwen4exp::DenseSlot;
+  using StageContext = gufo::ext::qwen::qwen4exp::StageContext;
+
+  /// Narrow passes (Create calibrates with one) read the bytes directly.
+  bool Linear(const StageContext& ctx, const Tensor& w,
+              const gufo::ext::qwen::qwen4exp::LinearInput& in,
+              float* out) override {
+    return ctx.defaults.Linear(
+        ctx, Tensor(w.data(), w.type(), w.cols(), w.rows(), w.experts()), in,
+        out);
+  }
+  [[nodiscard]] bool HasDenseQ8Rows(std::span<const Tensor> /*parts*/,
+                                    DenseSlot /*slot*/) const override {
+    return true;
+  }
+  const void* DenseQ8Rows(const StageContext& /*ctx*/,
+                          std::span<const Tensor> parts,
+                          DenseSlot /*slot*/) override {
+    ++lent;
+    return parts[0].data();
+  }
+  std::size_t lent{0};
+};
+
+/// A wide prompt pass over encoded projections runs the Q8_0 routes of the
+/// same weights stored as Q8_0: every logit is the same.
+void EncodedPromptChecks(rocm::DeviceModel& model, qfn::NgramTable* ngram) {
+  const auto& c = model.config();
+  LendingStages stages;
+  const auto run = [&] {
+    std::string error;
+    const auto exec = Executor::Create(
+        model, ngram,
+        {.ops = &gufo::models::qwen4exp::rocm::testing::OpsForHidden(
+             c.hidden_size),
+         .max_batch = 2048,
+         .max_logit_rows = 8,
+         .max_speculative = 8,
+         .stages = &stages},
+        &error);
+    if (!exec)
+      Throw("encoded prompt executor", error);
+    std::vector<std::vector<float>> logits;
+    for (const std::uint32_t n : {1024U, 1500U, 2048U}) {
+      auto session = exec->CreateSession(gufo::core::SessionMode::kSpeculative,
+                                         4096, &error);
+      if (!session)
+        Throw("encoded prompt session", error);
+      std::vector<std::int32_t> prompt(n);
+      for (std::uint32_t i = 0; i < n; ++i)
+        prompt[i] = static_cast<std::int32_t>((i * 40503U + 7) % c.vocab_size);
+      auto& rows = logits.emplace_back(std::size_t{8} * c.vocab_size);
+      if (!exec->Forward(*session, prompt, 8, rows.data(),
+                         Executor::ForwardMode::kPrefill, &error))
+        Throw("encoded prompt pass", error);
+    }
+    return logits;
+  };
+  const auto stored = run();
+  if (stages.lent != 0)
+    throw std::runtime_error("a Q8_0 projection reached its stage");
+  rocm::DeviceModelTestAccess{model, 0}.EncodeProjections(&stages);
+  const auto encoded = run();
+  if (stages.lent == 0)
+    throw std::runtime_error(
+        "encoded projections did not take the Q8_0 routes");
+  for (std::size_t i = 0; i < stored.size(); ++i)
+    RequireExact(stored[i], encoded[i],
+                 "encoded projections change prompt " + std::to_string(i));
+  std::cout << "encoded projections match Q8_0 on wide prompt passes\n";
+}
+
 int main(int argc, char** argv) {
   const bool graph_only =
       argc == 2 && std::string_view(argv[1]) == "--decode-graph-only";
@@ -1208,10 +1319,13 @@ int main(int argc, char** argv) {
       argc == 2 && std::string_view(argv[1]) == "--invalid-router-only";
   const bool cancel_only =
       argc == 2 && std::string_view(argv[1]) == "--cancelled-wide-only";
+  const bool encoded_only =
+      argc == 2 && std::string_view(argv[1]) == "--encoded-prompt-only";
   const std::string_view rank_experts = "--expert-rows=";
   const bool experts_only =
       argc == 2 && std::string_view(argv[1]).starts_with(rank_experts);
-  const bool focused = graph_only || router_only || cancel_only || experts_only;
+  const bool focused =
+      graph_only || router_only || cancel_only || experts_only || encoded_only;
   if (argc != 1 && !focused)
     return 2;
   try {
@@ -1253,6 +1367,10 @@ int main(int argc, char** argv) {
     gufo::platform::CloseFile(file);
     if (!ngram)
       Throw("n-gram table", error);
+    if (encoded_only) {
+      EncodedPromptChecks(*model, ngram.get());
+      return 0;
+    }
     // A whole 2,030-token prompt in one pass needs the wide scratch. The
     // focused graph regression needs only short prompts around a small budget.
     auto exec = Executor::Create(
