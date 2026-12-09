@@ -3,12 +3,14 @@
 // kernels at 1..8 token rows, split and unsplit inputs, grouped launches,
 // verify batches bit for bit equal to single tokens (each row in every slot),
 // the folded f16 decode of wide passes, and a corrupted payload as a negative
-// control. Then the F16 routes wide prompt passes take over those rows
-// (HtProjections::HalfRows, Executor::EncodedHalfRoute): parts decoded at
-// their row offsets of one stacked matrix, DenseF16Gemm and the fused SSM
+// control. Then the Q8_0 routes wide prompt passes take over those rows
+// (HtProjections::Q8Rows, Executor::EncodedQ8Route): the Q8_0 decode
+// against the f16 decode quantized on the host, parts decoded at their row
+// offsets of one stacked matrix, the routes Executor::Dense picks for a Q8_0
+// projection (DenseF16Gemm over Q8_0 weights, or W8A8Gemm) and the fused SSM
 // input projection against the HT stage's own wide GEMM (UnquantizedF16Gemm
-// over each part), and every output row independent of its batch position
-// and of the batch width.
+// over each part's f16 decode), and every output row independent of its
+// batch position and of the batch width.
 
 #include <hip/hip_runtime.h>
 
@@ -227,10 +229,10 @@ std::vector<float> RandomRows(int n, int cols, std::mt19937& rng) {
   return x;
 }
 
-// --- The F16 routes over decoded rows (wide prompt passes) ---
+// --- The Q8_0 routes over decoded rows (wide prompt passes) ---
 
 // Zeroed bytes after a decoded matrix, as HtProjections leaves them.
-constexpr std::size_t kHalfTail = 4096;
+constexpr std::size_t kTail = 4096;
 
 // `parts` (one width) decoded to f16 at their row offsets of one buffer.
 void* DecodeStacked(const std::vector<Mat*>& parts) {
@@ -239,8 +241,8 @@ void* DecodeStacked(const std::vector<Mat*>& parts) {
   for (const Mat* m : parts)
     rows += m->rows;
   void* d = nullptr;
-  HipOk(hipMalloc(&d, rows * cols * 2 + kHalfTail));
-  HipOk(hipMemset(d, 0, rows * cols * 2 + kHalfTail));
+  HipOk(hipMalloc(&d, rows * cols * 2 + kTail));
+  HipOk(hipMemset(d, 0, rows * cols * 2 + kTail));
   std::size_t row0 = 0;
   for (const Mat* m : parts) {
     if (!rocm::HtDecodeRotatedF16(
@@ -250,6 +252,30 @@ void* DecodeStacked(const std::vector<Mat*>& parts) {
       std::exit(2);
     }
     row0 += m->rows;
+  }
+  return d;
+}
+
+// `parts` (one width) decoded to Q8_0 blocks at their row offsets of one
+// buffer, as HtProjections::Q8Rows stacks them.
+void* DecodeStackedQ8(const std::vector<Mat*>& parts) {
+  const int cols = parts[0]->cols;
+  std::size_t rows = 0;
+  for (const Mat* m : parts)
+    rows += m->rows;
+  const std::size_t bytes = rocm::HtQ8Bytes(rows, cols);
+  void* d = nullptr;
+  HipOk(hipMalloc(&d, bytes + kTail));
+  HipOk(hipMemset(d, 0, bytes + kTail));
+  std::size_t offset = 0;
+  for (const Mat* m : parts) {
+    if (!rocm::HtDecodeRotatedQ8(m->d_codes, m->d_su, m->d_sv, m->rows, cols,
+                                 static_cast<std::uint8_t*>(d) + offset,
+                                 nullptr)) {
+      std::printf("stacked Q8_0 decode refused\n");
+      std::exit(2);
+    }
+    offset += rocm::HtQ8Bytes(m->rows, cols);
   }
   return d;
 }
@@ -265,6 +291,24 @@ std::vector<_Float16> HalfRows(int n, int cols, std::mt19937& rng) {
 const __half* AsHalf(const void* p) {
   return static_cast<const __half*>(p);
 }
+
+// One batch of input rows on the device: f16 for the F16 kernels, and the
+// same values in f32 for the W8A8 route's activation quantization.
+struct Input {
+  _Float16* half{nullptr};
+  float* f32{nullptr};
+  explicit Input(const std::vector<_Float16>& x) {
+    half = Up(x);
+    std::vector<float> wide(x.begin(), x.end());
+    f32 = Up(wide);
+  }
+  ~Input() {
+    (void)hipFree(half);
+    (void)hipFree(f32);
+  }
+  Input(const Input&) = delete;
+  Input& operator=(const Input&) = delete;
+};
 
 // The HT stage's own wide pass (HtProjections::Wide): each part decoded
 // alone and run through UnquantizedF16Gemm; the outputs interleaved as the
@@ -299,18 +343,40 @@ std::vector<float> StageRoute(const std::vector<Mat*>& parts, const void* dx,
   return y;
 }
 
-// The executor's F16 dense route over the stacked rows (Dense on an F16
-// view; `stride` > 0: padded input rows, as the SSM output projection reads
-// them from 1,024 rows).
-std::vector<float> HalfRoute(const void* w, std::size_t m, int cols,
-                             const void* dx, int n, std::size_t stride = 0) {
+// Whether Executor::Dense runs a wide Q8_0 projection of this shape on the
+// F16 GEMM (DenseF16Route: from kDenseF16MinRows rows, up to
+// kDenseF16MaxCols columns) rather than W8A8.
+bool HalfShape(std::size_t m, int cols) {
+  return m >= 2048 && cols <= 2560;
+}
+
+// Executor::Dense on a wide Q8_0 projection (its view of the stacked rows):
+// the F16 GEMM over Q8_0 weights for HalfShape, else the activations
+// quantized into the tiled layout and the W8A8 GEMM. `epilogue`: the SSM
+// output projection's call over the GDN epilogue's f16 rows (the F16 GEMM;
+// `stride` > 0 for its padded rows from 1,024 rows).
+std::vector<float> Q8Route(const void* w, std::size_t m, int cols,
+                           const void* dh, const float* df, int n,
+                           bool epilogue = false, std::size_t stride = 0) {
   float* out = nullptr;
   HipOk(hipMalloc(&out, static_cast<std::size_t>(n) * m * 4));
-  if (!rocm::DenseF16Gemm(rocm::DenseWeights::kF16, w, AsHalf(dx), out, n, m,
-                          cols, nullptr, stride)) {
-    std::printf("DenseF16Gemm refused %zux%d n=%d stride=%zu\n", m, cols, n,
-                stride);
-    std::exit(2);
+  if (epilogue || HalfShape(m, cols)) {
+    if (!rocm::DenseF16Gemm(rocm::DenseWeights::kQ8_0, w, AsHalf(dh), out, n, m,
+                            cols, nullptr, stride)) {
+      std::printf("DenseF16Gemm refused %zux%d n=%d stride=%zu\n", m, cols, n,
+                  stride);
+      std::exit(2);
+    }
+  } else {
+    void* tiled = nullptr;
+    HipOk(hipMalloc(&tiled, rocm::Q8TiledBytes(n, cols)));
+    rocm::QuantizeQ8Tiled(df, tiled, n, cols, nullptr);
+    if (!rocm::W8A8Gemm(w, tiled, out, n, m, cols, nullptr)) {
+      std::printf("W8A8Gemm refused %zux%d n=%d\n", m, cols, n);
+      std::exit(2);
+    }
+    HipOk(hipDeviceSynchronize());
+    (void)hipFree(tiled);
   }
   HipOk(hipDeviceSynchronize());
   auto y = Down(out, static_cast<std::size_t>(n) * m);
@@ -360,9 +426,8 @@ std::vector<float> Rotated(const std::vector<_Float16>& x, int n, int cols,
     std::memcpy(r.data() + static_cast<std::size_t>((t + shift) % n) * cols,
                 x.data() + static_cast<std::size_t>(t) * cols,
                 cols * sizeof(_Float16));
-  _Float16* dx = Up(r);
-  const auto y = route(dx, n);
-  (void)hipFree(dx);
+  const Input in(r);
+  const auto y = route(in, n);
   std::vector<float> back(y.size());
   for (int t = 0; t < n; ++t)
     std::memcpy(back.data() + t * width,
@@ -371,11 +436,86 @@ std::vector<float> Rotated(const std::vector<_Float16>& x, int n, int cols,
   return back;
 }
 
-// The route's tolerance against the stage's GEMM: the same f16 products
-// summed in f32 in another order.
-constexpr double kRouteGate = 1e-4;
+// The Q8_0 routes against the HT stage's f16 GEMM: Q8_0 rounding of the
+// weights and, on the W8A8 shapes, of the activations. A CPU model of
+// random rows put the worst token at 0.9e-2 (weights) and 1.3e-2 (W8A8) of
+// its peak output; a wrong block layout lands near 1.
+constexpr double kQ8RouteGate = 3e-2;
 // Batch widths across the tile plans: below 96, 96-1023, from 1,024.
 constexpr int kWidths[] = {33, 200, 1088};
+
+// The Q8_0 decode of `parts` (stacked) against the host's Q8_0 rounding of
+// their f16 decode (gufo::quant::QuantizeHalfToQ8_0). The device rounds in
+// the engine's fast-math build, so a code may land one step off where x / d
+// is within an ulp of a half; scales match to one f16 step.
+void Q8DecodeCase(const std::vector<Mat*>& parts, const char* role) {
+  const int cols = parts[0]->cols;
+  std::size_t rows = 0;
+  for (const Mat* m : parts)
+    rows += m->rows;
+  void* h = DecodeStacked(parts);
+  void* q = DecodeStackedQ8(parts);
+  HipOk(hipDeviceSynchronize());
+  const auto half =
+      Down(static_cast<const std::uint16_t*>(h), rows * std::size_t(cols));
+  const std::size_t bytes = rocm::HtQ8Bytes(rows, cols);
+  const auto got = Down(static_cast<const std::uint8_t*>(q), bytes + kTail);
+  std::vector<std::uint8_t> ref(bytes);
+  gufo::quant::QuantizeHalfToQ8_0(half.data(), half.size(), ref.data());
+  std::size_t scales_off = 0;
+  std::size_t codes_off = 0;
+  bool within = true;
+  for (std::size_t b = 0; b < bytes / 34; ++b) {
+    const std::uint8_t* g = got.data() + b * 34;
+    const std::uint8_t* r = ref.data() + b * 34;
+    std::uint16_t gd = 0;
+    std::uint16_t rd = 0;
+    std::memcpy(&gd, g, 2);
+    std::memcpy(&rd, r, 2);
+    if (gd != rd) {
+      ++scales_off;
+      within = within && (gd > rd ? gd - rd : rd - gd) <= 1;
+    }
+    for (int j = 2; j < 34; ++j) {
+      const int dq =
+          static_cast<std::int8_t>(g[j]) - static_cast<std::int8_t>(r[j]);
+      codes_off += dq != 0;
+      within = within && dq >= -1 && dq <= 1;
+    }
+  }
+  bool tail_zero = true;
+  for (std::size_t i = bytes; i < bytes + kTail; ++i)
+    tail_zero = tail_zero && got[i] == 0;
+  char what[200];
+  std::snprintf(what, sizeof(what),
+                "%s %zux%d: Q8_0 decode equals the host's Q8_0 rounding of the "
+                "f16 decode (codes off, %zu scales off)",
+                role, rows, cols, scales_off);
+  const double total = static_cast<double>(bytes / 34) * 32;
+  Check(within && tail_zero && codes_off <= total * 1e-4, what,
+        static_cast<double>(codes_off));
+  // Each part's blocks are the bytes of its decode alone.
+  if (parts.size() > 1) {
+    std::size_t offset = 0;
+    bool same = true;
+    for (Mat* m : parts) {
+      void* alone = DecodeStackedQ8({m});
+      HipOk(hipDeviceSynchronize());
+      const std::size_t part = rocm::HtQ8Bytes(m->rows, cols);
+      const auto a = Down(static_cast<const std::uint8_t*>(alone), part);
+      same = same && std::equal(a.begin(), a.end(), got.begin() + offset);
+      (void)hipFree(alone);
+      offset += part;
+    }
+    std::snprintf(what, sizeof(what),
+                  "%s: stacked Q8_0 decode equals each part decoded alone bit "
+                  "for bit",
+                  role);
+    Check(same, what);
+  }
+  (void)hipFree(h);
+  (void)hipFree(q);
+}
 
 // A dense projection of HT4 `part_rows` (stacked), every width of kWidths.
 void DenseRouteCase(const std::vector<int>& part_rows, int cols,
@@ -390,34 +530,38 @@ void DenseRouteCase(const std::vector<int>& part_rows, int cols,
     parts.push_back(&mat);
     m += mat.rows;
   }
-  void* w = DecodeStacked(parts);
+  Q8DecodeCase(parts, role);
+  void* w = DecodeStackedQ8(parts);
   const int widest = kWidths[2];
   const auto x = HalfRows(widest, cols, rng);
-  _Float16* dx = Up(x);
+  const Input in(x);
+  const char* kernel = HalfShape(m, cols) ? "F16 GEMM" : "W8A8";
   char what[200];
   std::vector<float> full;
   for (const int n : kWidths) {
-    const auto stage = StageRoute(parts, dx, n);
-    const auto half = HalfRoute(w, m, cols, dx, n);
-    const double e = Gap(stage, half, m, n);
+    const auto stage = StageRoute(parts, in.half, n);
+    const auto q8 = Q8Route(w, m, cols, in.half, in.f32, n);
+    const double e = Gap(stage, q8, m, n);
     std::snprintf(what, sizeof(what),
-                  "%s %zux%d n=%d: F16 route matches the HT stage's GEMM", role,
-                  m, cols, n);
-    Check(e < kRouteGate, what, e);
+                  "%s %zux%d n=%d: Q8_0 route (%s) matches the HT stage's GEMM",
+                  role, m, cols, n, kernel);
+    Check(e < kQ8RouteGate, what, e);
     if (n == widest)
-      full = half;
+      full = q8;
   }
   // Each row is the same bytes at every batch width and position.
   for (const int n : {kWidths[0], kWidths[1]}) {
-    const int differ = RowsDiffer(HalfRoute(w, m, cols, dx, n), full, m, n);
+    const int differ =
+        RowsDiffer(Q8Route(w, m, cols, in.half, in.f32, n), full, m, n);
     std::snprintf(what, sizeof(what),
                   "%s %zux%d: the first %d rows of %d equal a batch of %d",
                   role, m, cols, n, widest, n);
     Check(differ == 0, what, differ);
   }
-  const auto rotated = Rotated(
-      x, widest, cols, m, 77,
-      [&](const void* d, int n) { return HalfRoute(w, m, cols, d, n); });
+  const auto rotated =
+      Rotated(x, widest, cols, m, 77, [&](const Input& r, int n) {
+        return Q8Route(w, m, cols, r.half, r.f32, n);
+      });
   std::snprintf(what, sizeof(what),
                 "%s %zux%d: each row is the same at another batch position",
                 role, m, cols);
@@ -425,7 +569,6 @@ void DenseRouteCase(const std::vector<int>& part_rows, int cols,
     const int differ = RowsDiffer(rotated, full, m, widest);
     Check(differ == 0, what, differ);
   }
-  (void)hipFree(dx);
   (void)hipFree(w);
   for (Mat& mat : mats)
     Free(mat);
@@ -435,7 +578,7 @@ void DenseRouteCase(const std::vector<int>& part_rows, int cols,
 // unpadded rows below that: the same bytes per row.
 void PaddedOutputCase(int rows, int cols, std::mt19937& rng) {
   Mat mat = MakeMat(rows, cols, rng, false, false);
-  void* w = DecodeStacked({&mat});
+  void* w = DecodeStackedQ8({&mat});
   const int n = kWidths[2];
   const std::size_t stride = cols + 32;
   const auto x = HalfRows(n, cols, rng);
@@ -444,32 +587,32 @@ void PaddedOutputCase(int rows, int cols, std::mt19937& rng) {
     std::memcpy(padded.data() + t * stride,
                 x.data() + static_cast<std::size_t>(t) * cols,
                 cols * sizeof(_Float16));
-  _Float16* dx = Up(x);
+  const Input in(x);
   _Float16* dp = Up(padded);
-  const auto strided = HalfRoute(w, rows, cols, dp, n, stride);
+  const auto strided = Q8Route(w, rows, cols, dp, nullptr, n, true, stride);
   char what[200];
   std::snprintf(what, sizeof(what),
-                "ssm_out %dx%d n=%d padded rows: F16 route matches the HT "
+                "ssm_out %dx%d n=%d padded rows: Q8_0 route matches the HT "
                 "stage's GEMM",
                 rows, cols, n);
-  const double e = Gap(StageRoute({&mat}, dx, n), strided, rows, n);
-  Check(e < kRouteGate, what, e);
+  const double e = Gap(StageRoute({&mat}, in.half, n), strided, rows, n);
+  Check(e < kQ8RouteGate, what, e);
   const int narrow = kWidths[1];
   const int differ =
-      RowsDiffer(HalfRoute(w, rows, cols, dx, narrow), strided, rows, narrow);
+      RowsDiffer(Q8Route(w, rows, cols, in.half, nullptr, narrow, true),
+                 strided, rows, narrow);
   std::snprintf(
       what, sizeof(what),
       "ssm_out %dx%d: unpadded rows of a batch of %d equal the padded "
       "rows of %d",
       rows, cols, narrow, n);
   Check(differ == 0, what, differ);
-  (void)hipFree(dx);
   (void)hipFree(dp);
   (void)hipFree(w);
   Free(mat);
 }
 
-// The fused SSM input projection (DenseF16SsmGemm over F16 rows: convolved
+// The fused SSM input projection (DenseF16SsmGemm over Q8_0 rows: convolved
 // q|k|v rows, z rows passed through) on the stacked qkv + z decode, against
 // the HT stage's GEMM over each part and a CPU convolution of its qkv rows
 // (zero history). Qwen4-35B-A3B's geometry: 8192 + 4096 rows of 2048.
@@ -480,7 +623,7 @@ void SsmInputCase(std::mt19937& rng) {
   constexpr std::size_t kM = kChannels + kZ;
   Mat qkv = MakeMat(kChannels, kCols, rng, false, false);
   Mat z = MakeMat(kZ, kCols, rng, false, false);
-  void* w = DecodeStacked({&qkv, &z});
+  void* w = DecodeStackedQ8({&qkv, &z});
   std::vector<float> taps(std::size_t{kChannels} * 4);
   std::uniform_real_distribution<float> tap(-0.5F, 0.5F);
   for (auto& v : taps)
@@ -498,7 +641,7 @@ void SsmInputCase(std::mt19937& rng) {
     float* conv = nullptr;
     HipOk(hipMalloc(&qkvz, static_cast<std::size_t>(n) * kM * 4));
     HipOk(hipMalloc(&conv, static_cast<std::size_t>(n) * kChannels * 4));
-    if (!rocm::DenseF16SsmGemm(rocm::DenseWeights::kF16, w, AsHalf(d), d_taps,
+    if (!rocm::DenseF16SsmGemm(rocm::DenseWeights::kQ8_0, w, AsHalf(d), d_taps,
                                history, qkvz, conv, n, kM, kCols, kChannels, 4,
                                nullptr)) {
       std::printf("DenseF16SsmGemm refused n=%d\n", n);
@@ -519,9 +662,10 @@ void SsmInputCase(std::mt19937& rng) {
     const auto stage = StageRoute({&qkv, &z}, dx, n);
     const auto [raw, conv] = fused(dx, n);
     std::snprintf(what, sizeof(what),
-                  "ssm_in n=%d: fused z rows match the HT stage's GEMM", n);
+                  "ssm_in n=%d: fused z rows (Q8_0) match the HT stage's GEMM",
+                  n);
     const double ez = Gap(stage, raw, kM, n, kChannels, kM);
-    Check(ez < kRouteGate, what, ez);
+    Check(ez < kQ8RouteGate, what, ez);
     // silu(w0 x[t-3] + w1 x[t-2] + w2 x[t-1] + w3 x[t]) of the stage's rows.
     std::vector<float> ref(static_cast<std::size_t>(n) * kChannels);
     for (int t = 0; t < n; ++t) {
@@ -540,10 +684,10 @@ void SsmInputCase(std::mt19937& rng) {
     }
     const double e = Gap(ref, conv, kChannels, n);
     std::snprintf(what, sizeof(what),
-                  "ssm_in n=%d: fused convolved rows match the HT stage's GEMM "
-                  "and a CPU convolution",
+                  "ssm_in n=%d: fused convolved rows (Q8_0) match the HT "
+                  "stage's GEMM and a CPU convolution",
                   n);
-    Check(e < kRouteGate, what, e);
+    Check(e < kQ8RouteGate, what, e);
     if (n == widest) {
       full_z = raw;
       full_conv = conv;
@@ -742,7 +886,7 @@ int main() {
     Free(b);
   }
 
-  // The F16 routes at Qwen4-35B-A3B's projection shapes.
+  // The Q8_0 routes at Qwen4-35B-A3B's projection shapes.
   DenseRouteCase({2048}, 4096, rng, "ssm_out/attn_out");
   DenseRouteCase({512}, 2048, rng, "shexp gate/up, indexer_q");
   DenseRouteCase({128}, 2048, rng, "indexer_k");
