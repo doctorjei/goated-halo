@@ -236,15 +236,15 @@ public:
   [[nodiscard]] std::size_t max_half_cols() const noexcept {
     return max_half_cols_;
   }
-  /// Widest K of the F16 activation rows a wide pass stages: the BF16/F16
-  /// matrices, and the HT4 projections, whose stage decodes them to F16 rows
-  /// for those passes (Stages::DenseHalfRows).
-  [[nodiscard]] std::size_t half_input_cols() const noexcept {
-    return std::max(max_half_cols_, max_ht4_cols_);
-  }
   /// Widest K among the Q8_0 matrices (decode activation quantization).
   [[nodiscard]] std::size_t max_q8_cols() const noexcept {
     return max_q8_cols_;
+  }
+  /// Widest K of the activation rows a wide pass quantizes for the Q8_0
+  /// GEMMs: the Q8_0 matrices, and the HT4 projections, whose stage decodes
+  /// them to Q8_0 rows for those passes (Stages::DenseQ8Rows).
+  [[nodiscard]] std::size_t q8_input_cols() const noexcept {
+    return std::max(max_q8_cols_, max_ht4_cols_);
   }
 
 private:

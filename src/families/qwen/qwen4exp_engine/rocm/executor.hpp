@@ -814,21 +814,20 @@ private:
   /// Whether a wide dense Q8_0 projection takes the F16 WMMA GEMM.
   bool DenseF16Route(const DeviceTensor& w, std::uint32_t n_tokens) const;
   /// Whether the encoded projections `parts` (format_state; up to three,
-  /// stacked in order) take the F16 routes of a BF16 projection uploaded as
-  /// F16 in this pass, over the dense F16 rows their stage decodes into
-  /// `slot` (Stages::DenseHalfRows): wide prompt passes from
-  /// kEncodedHalfRows rows. Narrower and decode passes keep the stage's
-  /// Linear / LinearGroup.
-  bool EncodedHalfRoute(std::initializer_list<const DeviceTensor*> parts,
-                        std::uint32_t n_tokens,
-                        ext::qwen::qwen4exp::HalfSlot slot) const;
-  /// Those F16 rows as an F16 projection (f16_projection), queued on
-  /// stream_ and valid there until the next view of `slot`; empty, with
-  /// `error_msg` set, when the stage failed. Only after EncodedHalfRoute.
-  DeviceTensor EncodedHalfView(std::initializer_list<const DeviceTensor*> parts,
-                               std::uint32_t n_tokens,
-                               ext::qwen::qwen4exp::HalfSlot slot,
-                               std::string* error_msg) const;
+  /// stacked in order) take the routes of a Q8_0 projection in this pass,
+  /// over the Q8_0 rows their stage decodes into `slot`
+  /// (Stages::DenseQ8Rows): wide prompt passes from kEncodedQ8Rows rows.
+  /// Narrower and decode passes keep the stage's Linear / LinearGroup.
+  bool EncodedQ8Route(std::initializer_list<const DeviceTensor*> parts,
+                      std::uint32_t n_tokens,
+                      ext::qwen::qwen4exp::DenseSlot slot) const;
+  /// Those Q8_0 rows as a Q8_0 projection, queued on stream_ and valid
+  /// there until the next view of `slot`; empty, with `error_msg` set, when
+  /// the stage failed. Only after EncodedQ8Route.
+  DeviceTensor EncodedQ8View(std::initializer_list<const DeviceTensor*> parts,
+                             std::uint32_t n_tokens,
+                             ext::qwen::qwen4exp::DenseSlot slot,
+                             std::string* error_msg) const;
   void RoutedHints(const DeviceTensor& w, std::uint32_t n_tokens) const;
   /// Reads the routing of the current batch back and derives the tile
   /// hints for its expert GEMMs (tiled batches only).

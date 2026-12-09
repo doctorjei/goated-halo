@@ -60,16 +60,16 @@ std::size_t Align(std::size_t bytes) {
   return (bytes + 255) / 256 * 256;
 }
 
-// Zeroed bytes after each decoded f16 matrix, as after every uploaded tensor
-// (kTailMargin in device_model.cpp): the executor's F16 routes read these
-// rows as they read an uploaded F16 matrix.
-constexpr std::size_t kHalfTail = 4096;
+// Zeroed bytes after each decoded Q8_0 matrix, as after every uploaded
+// tensor (kTailMargin in device_model.cpp): the executor's Q8_0 routes read
+// these rows as they read an uploaded Q8_0 matrix.
+constexpr std::size_t kQ8Tail = 4096;
 
 bool IsHt4(const Tensor& t) {
   return t.format_state() != nullptr && State(t).type == core::GgmlType::kHT4;
 }
 
-// The stacked mixer inputs whose parts HalfRows may decode together.
+// The stacked mixer inputs whose parts Q8Rows may decode together.
 constexpr TensorId kSsmInput[] = {TensorId::kSsmQkv, TensorId::kSsmGate};
 constexpr TensorId kAttnInput[] = {TensorId::kAttnQ, TensorId::kAttnK,
                                    TensorId::kAttnV};
@@ -156,7 +156,7 @@ std::size_t HtProjections::ScratchBytes(const Limits& limits) {
   std::size_t counters = 0;
   std::size_t max_cols = 0;
   w16_elems_ = 0;
-  stack16_elems_ = 0;
+  stack_elems_ = 0;
   const auto add = [&](const Tensor& t, std::size_t& p, std::size_t& c) {
     if (t.empty() || t.format_state() == nullptr)
       return false;
@@ -188,7 +188,7 @@ std::size_t HtProjections::ScratchBytes(const Limits& limits) {
           return;
         rows += t.rows();
       }
-      stack16_elems_ = std::max(stack16_elems_, rows * first.cols());
+      stack_elems_ = std::max(stack_elems_, rows * first.cols());
     };
     stack(kSsmInput);
     stack(kAttnInput);
@@ -211,9 +211,14 @@ std::size_t HtProjections::ScratchBytes(const Limits& limits) {
   // Room for padded rows (HtInputStride).
   x16_elems_ = std::size_t{limits.max_batch} * (max_cols + 32);
   return Align(counters_ * sizeof(unsigned)) +
-         Align(partial_floats_ * sizeof(float)) +
-         Align(w16_elems_ * 2 + kHalfTail) + Align(x16_elems_ * 2) +
-         (stack16_elems_ != 0 ? Align(stack16_elems_ * 2 + kHalfTail) : 0);
+         Align(partial_floats_ * sizeof(float)) + Align(w16_elems_ * 2) +
+         Align(x16_elems_ * 2) + StackBytes();
+}
+
+std::size_t HtProjections::StackBytes() const noexcept {
+  return stack_elems_ != 0
+             ? Align(stack_elems_ / 32 * rocm::kHtQ8BlockBytes + kQ8Tail)
+             : 0;
 }
 
 void HtProjections::Attach(void* scratch) noexcept {
@@ -223,14 +228,14 @@ void HtProjections::Attach(void* scratch) noexcept {
   partials_ = reinterpret_cast<float*>(p);
   p += Align(partial_floats_ * sizeof(float));
   w16_ = p;
-  p += Align(w16_elems_ * 2 + kHalfTail);
+  p += Align(w16_elems_ * 2);
   x16_ = p;
   p += Align(x16_elems_ * 2);
-  stack16_ = stack16_elems_ != 0 ? p : nullptr;
+  stack_q8_ = stack_elems_ != 0 ? p : nullptr;
 }
 
-bool HtProjections::HasHalfRows(std::span<const Tensor> parts,
-                                HalfSlot slot) const {
+bool HtProjections::HasQ8Rows(std::span<const Tensor> parts,
+                              DenseSlot slot) const {
   if (parts.empty())
     return false;
   const std::uint32_t cols = parts[0].cols();
@@ -241,32 +246,41 @@ bool HtProjections::HasHalfRows(std::span<const Tensor> parts,
       return false;
     elems += std::size_t{t.rows()} * cols;
   }
-  return elems <= (slot == HalfSlot::kMixerInput ? stack16_elems_ : w16_elems_);
+  // kProjection shares Wide's f16 region, which a Q8_0 matrix and its tail
+  // fit with room to spare.
+  const std::size_t capacity =
+      slot == DenseSlot::kMixerInput ? StackBytes() : w16_elems_ * 2;
+  return elems / 32 * rocm::kHtQ8BlockBytes + kQ8Tail <= capacity;
 }
 
-const void* HtProjections::HalfRows(const StageContext& ctx,
-                                    std::span<const Tensor> parts,
-                                    HalfSlot slot) const {
-  void* base = slot == HalfSlot::kMixerInput ? stack16_ : w16_;
-  if (base == nullptr || !HasHalfRows(parts, slot)) {
+const void* HtProjections::Q8Rows(const StageContext& ctx,
+                                  std::span<const Tensor> parts,
+                                  DenseSlot slot) const {
+  auto* base = static_cast<std::uint8_t*>(
+      slot == DenseSlot::kMixerInput ? stack_q8_ : w16_);
+  if (base == nullptr || !HasQ8Rows(parts, slot)) {
     if (ctx.error != nullptr)
-      *ctx.error = "HT4 f16 rows do not fit their scratch";
+      *ctx.error = "HT4 Q8_0 rows do not fit their scratch";
     return nullptr;
   }
   const std::uint32_t cols = parts[0].cols();
-  std::size_t row0 = 0;
+  std::size_t offset = 0;
   for (const Tensor& t : parts) {
-    if (!rocm::HtDecodeRotatedF16(
+    if (!rocm::HtDecodeRotatedQ8(
             static_cast<const std::uint8_t*>(t.data()), State(t).su_device,
             State(t).sv_device, static_cast<int>(t.rows()),
-            static_cast<int>(cols),
-            static_cast<std::uint8_t*>(base) + row0 * cols * 2,
-            static_cast<int>(cols), ctx.stream)) {
+            static_cast<int>(cols), base + offset, ctx.stream)) {
       if (ctx.error != nullptr)
-        *ctx.error = "HT4 decode to f16 rows failed";
+        *ctx.error = "HT4 decode to Q8_0 rows failed";
       return nullptr;
     }
-    row0 += t.rows();
+    offset += rocm::HtQ8Bytes(t.rows(), cols);
+  }
+  // The region last held a larger matrix, or Wide's f16 rows.
+  if (hipMemsetAsync(base + offset, 0, kQ8Tail, ctx.stream) != hipSuccess) {
+    if (ctx.error != nullptr)
+      *ctx.error = "HT4 Q8_0 rows: clearing the tail failed";
+    return nullptr;
   }
   return base;
 }

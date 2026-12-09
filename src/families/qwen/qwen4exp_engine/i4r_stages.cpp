@@ -121,23 +121,23 @@ public:
     return true;
   }
 
-  // HT4 projections of wide prompt passes: their f16 rows for the
-  // executor's F16 routes.
-  bool HasDenseHalfRows(std::span<const Tensor> parts,
-                        HalfSlot slot) const override {
+  // HT4 projections of wide prompt passes: their Q8_0 rows for the
+  // executor's Q8_0 routes.
+  bool HasDenseQ8Rows(std::span<const Tensor> parts,
+                      DenseSlot slot) const override {
     for (const Tensor& t : parts) {
       if (Format(t) != core::GgmlType::kHT4)
         return false;
     }
-    return ht_.HasHalfRows(parts, slot);
+    return ht_.HasQ8Rows(parts, slot);
   }
 
-  const void* DenseHalfRows(const StageContext& ctx,
-                            std::span<const Tensor> parts,
-                            HalfSlot slot) override {
-    if (HasDenseHalfRows(parts, slot))
-      return ht_.HalfRows(ctx, parts, slot);
-    return Stages::DenseHalfRows(ctx, parts, slot);
+  const void* DenseQ8Rows(const StageContext& ctx,
+                          std::span<const Tensor> parts,
+                          DenseSlot slot) override {
+    if (HasDenseQ8Rows(parts, slot))
+      return ht_.Q8Rows(ctx, parts, slot);
+    return Stages::DenseQ8Rows(ctx, parts, slot);
   }
 
   // I4R128 layers leave the epilogue to the combine when their prompt down
