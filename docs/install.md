@@ -136,7 +136,7 @@ toolchain: GCC 16.2 and ROCm 10.1.0. Without Nix, install these first:
 | ROCm HIP, hipBLAS, hipBLASLt, rocBLAS, hipCUB, rocPRIM, rocWMMA | GPU execution |
 | XRT with the amdxdna plugin | NPU execution |
 | ICU, libwebp, OpenSSL (tests only) | Tokenization, images, test hash references |
-| Rust 1.88 or newer, libopus | PNG encoding; PNG, JPEG, WAV and audio decoding |
+| Rust 1.89 or newer, libopus | PNG encoding; PNG, JPEG, WAV and audio decoding |
 | FFmpeg libraries | EmbeddingGemma 2 only |
 | CMake 3.26+ (4.2+ on Windows), Python 3.12+, network access | Building the [Loom runtime](models/loom.md#platforms) from its pinned release |
 | `ffmpeg` and `ffprobe` | Video and audio output |
@@ -149,8 +149,8 @@ set up:
 sudo apt install build-essential cmake ninja-build pkg-config \
   libicu-dev libssl-dev libwebp-dev libopus-dev \
   libavformat-dev libavcodec-dev libavutil-dev libswscale-dev ffmpeg \
-  hipblas-dev hipblaslt-dev rocblas-dev \
-  hipcub-dev rocprim-dev rocwmma-dev
+  libhipblas-dev libhipblaslt-dev librocblas-dev \
+  libhipcub-dev librocprim-dev librocwmma-dev
 cmake --preset release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build --preset release --parallel 4
 cmake --install build/release
@@ -194,6 +194,7 @@ gufo model install loom-fun/<name>   # an extension resolves the repository
 gufo transcribe --model qwen3-asr --audio speech.wav
 gufo model update                 # move to the files extensions pin now
 gufo model remove qwen3-asr
+gufo model clean                  # list what no installed model needs
 ```
 
 `gufo model list --registry` adds the models of [registry](extensions.md)
@@ -234,10 +235,10 @@ Import `gufo.nixosModules.model-sync` from your Gufo flake input:
 
 Only the calendar timer starts sync; activation and boot do not start it or
 catch up missed runs. It installs missing models and calls `gufo model update`
-for installed ones, following the files pinned by their local extensions.
-It never installs extensions, deletes undeclared models or starts Gufo.
+for installed ones, following the files pinned by their local extensions. It
+never installs extensions or starts Gufo; `clean = true;` makes a fully
+successful run also [delete what `models` does not need](cli.md#cleaning-model-files).
 llama-swap can launch Gufo independently using `--model <ID>`.
-
 The default account is `gufo` and the model directory is `/var/lib/gufo/models`.
 Set `user`, `group` and `directory` to share readable files with your inference
 process; give that process the same `GUFO_MODELS_DIR`.
@@ -245,6 +246,5 @@ process; give that process the same `GUFO_MODELS_DIR`.
 Evaluation rejects IDs that no extension built into `package` offers. To sync
 an external extension's model, [compile it in](extensions.md#compiling-an-extension-in)
 and pass that package as `package`. Each run still checks `gufo model list --json`
-before downloading. For custom deployment hooks, `gufo.lib.mkModelSync {
-inherit pkgs; models = [ "qwen27-q4" ]; }` returns the same executable without
-configuring a service or timer.
+before downloading. For custom hooks, `gufo.lib.mkModelSync { inherit pkgs;
+models = [ "qwen27-q4" ]; }` returns the same executable without a service or timer.

@@ -993,6 +993,24 @@ does not stop a later request without the flag from persisting the same
 prefix. `null` keeps the default, `true`. Responses echo the applied value as
 a top-level `cache_persist`; see [the server guide](../server.md).
 
+`cache_capture: false` on the same endpoints makes a request read-only with
+respect to the cache: it still restores matching RAM or disk checkpoints when
+`cache_prompt` is `true`, but captures no prompt, grid, shared-prefix or
+frontier checkpoints in RAM or on disk, does not split prefill passes for
+intermediate checkpoints, and releases its session state on completion or
+cancellation without indexing a live frontier. Continuing another session's
+idle live frontier in place would discard it on release, so the request takes
+another slot and recomputes whatever no RAM or disk checkpoint covers. With
+shared session state it first reclaims, while that frontier stays pinned, only
+state no disk write reads: it never waits for or drops a write to fit beside
+it, though a race with another admission can leave that reclaim short after it
+freed idle frontiers. It still takes a slot, so it can evict the coldest idle
+frontier like any other request; when that is the frontier it matched, or that
+state cannot make room, it continues that frontier in place instead of
+recomputing it. It can still wait behind a capturing peer's shared-prefix
+checkpoint, which that peer captures, and restoring a checkpoint refreshes its
+recency. Decoded images are cached as usual. `null` keeps the default, `true`.
+
 ## Observing it
 
 | Log line | Meaning |
@@ -1001,7 +1019,7 @@ a top-level `cache_persist`; see [the server guide](../server.md).
 | `schema=component-cache-v1 event=backing_grown` | Flash-Next: a capture committed another segment of cache pages (about 1 GiB); reports `committed_bytes`, `segments` and the capture's `acquire_ms` |
 | `schema=component-cache-v1 event=ram_cache_refused` | Warning before a load refusal for RAM: the sessions leave the cache nothing above the host reserve. Reports `sessions`, `budget_bytes` when the slots could not allocate under the budget, and the host sample before they allocated: `host_available_bytes` (MemAvailable), `cma_free_bytes`, `cgroup_available_bytes` under a container limit, `outstanding_state_bytes`, `host_reserve_bytes` and `host_ceiling_bytes` |
 | `schema=component-cache-v1 event=host_pressure_release` | Warning: the idle scheduler found MemAvailable below the host reserve (another process took memory) and the RAM cache gave memory back. Reports `shortfall_bytes`, `wanted_bytes` (shortfall + 2 GiB), `released_bytes`, `evicted` checkpoints, `ms` and the host sample. Logged on each release, and once when nothing more can go |
-| `schema=component-cache-v1 event=ram_cache_trimmed` | Qwen3.8-27B, Flash-Next and DeepSeek V4: an explicit `--cache-ram-bytes` exceeds what the host keeps above its 4 GiB reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
+| `schema=component-cache-v1 event=ram_cache_trimmed` | Qwen3.8-27B and Flash-Next: an explicit `--cache-ram-bytes` exceeds what the host keeps above its 4 GiB reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
 | `schema=component-cache-v1 event=backing_limited reason=host_reserve` | Flash-Next: the cache stopped growing below its budget because the host would keep less than 4 GiB available |
 | `schema=component-cache-v1 event=backing_limited reason=device_heap_reserve` | Flash-Next: the cache stopped growing because registering a segment's pages took the device heap below its 4 GiB dispatch reserve, which would push session and scratch allocations onto managed memory. Hosts that do not charge registered pages to the heap log it only when other allocations shrink the heap during the registration |
 | `schema=component-cache-v1 event=option_ignored option=--cache-disk-staging-bytes` | Flash-Next: the staging option is ignored; disk transfers use the internal buffer |

@@ -16,6 +16,14 @@ set_tests_properties(qwen4exp.runner_options PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_runner_options_test)
 
+add_executable(qwen4exp_weight_source_test weight_source_test.cpp)
+target_include_directories(qwen4exp_weight_source_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_weight_source_test PRIVATE gufo_qwen_qwen4exp_engine_host)
+add_test(NAME qwen4exp.weight_source COMMAND qwen4exp_weight_source_test)
+set_tests_properties(qwen4exp.weight_source PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_weight_source_test)
+
 add_executable(qwen4exp_continuation_layout_test continuation_layout_test.cpp)
 target_include_directories(qwen4exp_continuation_layout_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_continuation_layout_test PRIVATE gufo_qwen_qwen4exp_engine_host)
@@ -285,6 +293,7 @@ if (TARGET gufo_qwen38_flash_next_hip)
   add_executable(qwen38_flash_next_gpu_probe EXCLUDE_FROM_ALL gpu_probe.cpp mtp_audit.cpp)
   target_compile_definitions(qwen38_flash_next_gpu_probe PRIVATE
     "QWEN4EXP_PROBE_MODEL_OPS=\"src/models/qwen38_flash_next/kernels/rocm/model_ops.hpp\""
+    "QWEN4EXP_PROBE_MODEL_TRAITS=\"src/models/qwen38_flash_next/traits.hpp\""
     "QWEN4EXP_PROBE_MODEL_NS=gufo::models::qwen38_flash_next")
   target_link_libraries(qwen38_flash_next_gpu_probe PRIVATE
     gufo_qwen_qwen4exp_reference gufo_qwen38_flash_next_hip qwen4exp_test_hip)
@@ -294,6 +303,7 @@ if (TARGET gufo_qwen4_35b_a3b_hip)
   add_executable(qwen4_35b_a3b_gpu_probe EXCLUDE_FROM_ALL gpu_probe.cpp mtp_audit.cpp)
   target_compile_definitions(qwen4_35b_a3b_gpu_probe PRIVATE
     "QWEN4EXP_PROBE_MODEL_OPS=\"src/models/qwen4_35b_a3b/kernels/rocm/model_ops.hpp\""
+    "QWEN4EXP_PROBE_MODEL_TRAITS=\"src/models/qwen4_35b_a3b/traits.hpp\""
     "QWEN4EXP_PROBE_MODEL_NS=gufo::models::qwen4_35b_a3b")
   target_link_libraries(qwen4_35b_a3b_gpu_probe PRIVATE
     gufo_qwen_qwen4exp_reference gufo_qwen4_35b_a3b_hip qwen4exp_test_hip)

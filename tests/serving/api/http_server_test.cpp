@@ -1,3 +1,5 @@
+#include <gufo/http_server.h>
+
 #include <atomic>
 #include <cassert>
 #include <cctype>
@@ -131,6 +133,40 @@ std::string ResponseRequestId(const std::string& response) {
   assert(header != std::string::npos);
   const auto begin = header + std::string("x-request-id: ").size();
   return response.substr(begin, response.find("\r\n", begin) - begin);
+}
+
+// One header's value from a raw response, matched case-insensitively over the
+// header block only; empty when the header is absent.
+std::string HeaderField(const std::string& response, std::string_view name) {
+  const auto lower = [](std::string_view text) {
+    std::string out(text);
+    for (char& character : out)
+      character = static_cast<char>(
+          std::tolower(static_cast<unsigned char>(character)));
+    return out;
+  };
+  const auto header_end = response.find("\r\n\r\n");
+  assert(header_end != std::string::npos);
+  auto line_start = response.find("\r\n");
+  assert(line_start != std::string::npos);
+  line_start += 2;  // past the status line
+  while (line_start < header_end) {
+    const auto next = response.find("\r\n", line_start);
+    const auto stop =
+        next == std::string::npos || next > header_end ? header_end : next;
+    const std::string_view line(response.data() + line_start,
+                                stop - line_start);
+    const auto colon = line.find(':');
+    if (colon != std::string_view::npos &&
+        lower(line.substr(0, colon)) == lower(name)) {
+      auto value = line.substr(colon + 1);
+      while (!value.empty() && value.front() == ' ')
+        value.remove_prefix(1);
+      return std::string(value);
+    }
+    line_start = stop + 2;
+  }
+  return {};
 }
 
 // The body of a chunked HTTP/1.1 response, as the client reassembles it.
@@ -2178,6 +2214,15 @@ void TestServedModelNames() {
     const auto unknown = post(endpoint, "other");
     ExpectStatus(unknown, 404);
     assert(unknown.find("model_not_found") != std::string::npos);
+    // A missing or empty name selects the primary name, as in llama-server.
+    for (const auto& response :
+         {post(endpoint, ""),
+          server.Post(endpoint.path,
+                      "{" + std::string(endpoint.fields) + "}")}) {
+      ExpectStatus(response, 200);
+      assert(!endpoint.echoes ||
+             body_of(response).member_str("model") == "test");
+    }
   }
   // Streamed events carry the additional name the request selected.
   const auto streamed = server.Post(
@@ -2556,6 +2601,46 @@ void TestListenAddresses() {
   assert(peer(dual, "127.0.0.1") == "127.0.0.1");
 }
 
+// A loopback peer is a local reverse proxy: the client is the rightmost
+// address in X-Forwarded-For that is not loopback. The decoder's unit tests
+// in src/protocol/http_server cover remote peers and malformed entries.
+void TestForwardedClient() {
+  RunningServer server;
+  const auto peer = [&](const std::string& headers) {
+    const auto response =
+        server.Send("GET /peer HTTP/1.1\r\n" + headers + "\r\n");
+    ExpectStatus(response, 200);
+    return response.substr(response.find("\r\n\r\n") + 4);
+  };
+  assert(peer("") == "127.0.0.1");
+  assert(peer("X-Forwarded-For: 198.51.100.1\r\n") == "198.51.100.1");
+  assert(peer("X-Forwarded-For: 1.2.3.4, 198.51.100.1, 127.0.0.1\r\n") ==
+         "198.51.100.1");
+  assert(peer("X-Forwarded-For: 198.51.100.1\r\n"
+              "X-Forwarded-For: ::1\r\n") == "198.51.100.1");
+  assert(peer("X-Forwarded-For: 198.51.100.1, unknown\r\n") == "127.0.0.1");
+
+  // The scheduler's client is the forwarded one.
+  const std::string chat =
+      R"({"model":"test","messages":[{"role":"user","content":"hi"}]})";
+  ExpectStatus(server.Send("POST /v1/chat/completions HTTP/1.1\r\n"
+                           "Content-Type: application/json\r\n"
+                           "X-Forwarded-For: 198.51.100.1\r\n"
+                           "Content-Length: " +
+                           std::to_string(chat.size()) + "\r\n\r\n" + chat),
+               200);
+  assert(server.backend->LastCall().client_id == "198.51.100.1");
+
+  if (HasIpv6Loopback()) {
+    RunningServer ipv6({}, false, "::1");
+    const auto response =
+        ipv6.Send("GET /peer HTTP/1.1\r\nX-Forwarded-For: 2001:db8::1\r\n\r\n",
+                  false, "::1");
+    ExpectStatus(response, 200);
+    assert(response.substr(response.find("\r\n\r\n") + 4) == "2001:db8::1");
+  }
+}
+
 // Binds port 0 to find a free port, then releases it for the code under test.
 int FreePort(const std::string& host = "127.0.0.1") {
   sockaddr_storage address{};
@@ -2914,6 +2999,140 @@ void TestConnectionLimitIgnoresClosingConnections() {
   std::clog.rdbuf(previous_sink);
 }
 
+// Books every request lane and keeps it booked: each fresh connection is
+// admitted as serving, then held mid-body by a head that promises 4096 bytes
+// while only 3 arrive, so the lane stays occupied until the socket closes - no
+// sleep, no handler, no timer. The caller closes `held` when done.
+void HoldEveryLane(RunningServer& server, std::vector<net::Socket>& held) {
+  const std::string in_flight =
+      "POST /echo HTTP/1.1\r\nContent-Length: 4096\r\n\r\npin";
+  for (std::size_t lane = 0; lane < 16; ++lane) {
+    const net::Socket socket = server.Connect();
+    assert(net::SendNoSignal(socket, in_flight.data(), in_flight.size()) ==
+           static_cast<ssize_t>(in_flight.size()));
+    held.push_back(socket);
+  }
+}
+
+// A supervisor's liveness poll must not be refused because the request pool
+// is full: a 503 on GET /health reads as "server down" and restarts a server
+// that was serving correctly. Saturate every lane with an in-flight request,
+// then show a business request is refused while /health still answers.
+void TestHealthAnswersWhileAllLanesAreHeld() {
+  RunningServer server;  // production default: 16 lanes
+  std::vector<net::Socket> held;
+  HoldEveryLane(server, held);
+  // Saturation is real at the probe instant: a complete business request on
+  // a fresh connection is refused. Without this proof, a change that simply
+  // lifted the connection limit would pass the health assert below.
+  ExpectStatus(
+      server.Send("POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nping"), 503);
+  // The device-free liveness route answers 200 on its own fresh connection.
+  const auto health = server.Send("GET /health HTTP/1.1\r\n\r\n");
+  ExpectStatus(health, 200);
+  assert(health.ends_with(R"({"status":"ok"})"));
+  for (const net::Socket socket : held) {
+    net::CloseSocket(socket);
+  }
+}
+
+// The parity the single answer function is for: with every lane held, the
+// reply a poller gets must carry the same headers as the reply it gets when
+// the server is idle. Compared as a named set rather than byte-for-byte, and
+// not on the status line or `Connection`: the pipeline answers an HTTP/1.0
+// probe in kind while the out-of-pipeline answer states HTTP/1.1, and an
+// answer on a kept-alive connection says nothing about closing. The compared
+// set is exactly what the shared header builder composes - `Content-Type`
+// plus the three `Access-Control-*` - because that is the header set whose
+// single home this refactor creates. Two headers the idle answer carries are
+// absent from the held-lane answer by design, not by oversight: `Date` and
+// `X-Request-Id` are composed by the request pipeline (hyper stamps the
+// date; the dispatcher appends the id), and the liveness answer is written
+// outside that pipeline on purpose. Both exclusions are stated in
+// docs/internal/server.md. The bodies are already pinned against the same
+// literal here and in `TestHealthReturnsJson`.
+void TestSaturatedHealthAnswerMatchesIdle() {
+  // The shipped configuration: `gufo serve` turns keep-alive on, so the idle
+  // answer compared here is the one that says nothing about closing. The short
+  // idle timeout keeps this test's read-to-EOF off the five-second default.
+  RunningServer server(
+      {.keep_alive = true,
+       .keep_alive_idle_timeout = std::chrono::milliseconds(50)});
+  const std::string idle = server.Send("GET /health HTTP/1.1\r\n\r\n");
+  ExpectStatus(idle, 200);
+
+  std::vector<net::Socket> held;
+  HoldEveryLane(server, held);
+
+  const std::string busy = server.Send("GET /health HTTP/1.1\r\n\r\n");
+  ExpectStatus(busy, 200);
+  // Exactly the BuildResponseHeaders set; `Date` and `X-Request-Id` are out
+  // because the pipeline composes them and this answer bypasses it.
+  for (std::string_view field :
+       {"Content-Type", "Access-Control-Allow-Origin",
+        "Access-Control-Allow-Methods", "Access-Control-Allow-Headers"}) {
+    const std::string value = HeaderField(idle, field);
+    assert(!value.empty());
+    assert(HeaderField(busy, field) == value);
+  }
+  // The busy answer closes because nothing downstream would reuse the socket.
+  assert(HeaderField(busy, "Connection") == "close");
+
+  for (const net::Socket socket : held) {
+    net::CloseSocket(socket);
+  }
+}
+
+// The transport's `LIVENESS_PATHS` (connection.rs) restates the dispatcher's
+// health alias list, and its `LIVENESS_REPLY_MAX` restates
+// `GUFO_HTTP_LIVENESS_REPLY_MAX`. There is no shared header between a Rust
+// const and a C++ route table, so both duplications are pinned by behavior
+// instead: with every lane held, each alias the dispatcher answers must answer
+// 200 off the liveness lane and each path it does not must keep the refusal, so
+// a list that drifts fails here; and every answer the lane can produce must fit
+// the cap the transport sizes its buffer with, which is the byte account no
+// hand-counted arithmetic can keep honest.
+void TestSaturatedLivenessMatchesTheAliasListAndReplyCap() {
+  RunningServer server;
+  std::vector<net::Socket> held;
+  HoldEveryLane(server, held);
+  // The four aliases of the dispatcher's health branch (api_routes.cpp).
+  for (const std::string path : {"/", "/health", "/v1/health", "/healthz"}) {
+    const auto response = server.Send("GET " + path + " HTTP/1.1\r\n\r\n");
+    ExpectStatus(response, 200);
+    assert(response.ends_with(R"({"status":"ok"})"));
+    assert(response.size() < GUFO_HTTP_LIVENESS_REPLY_MAX);
+  }
+  // Readiness is not liveness: it reads service state only the handler can
+  // see, so it stays on the refusal even though it is a health-shaped GET.
+  ExpectStatus(server.Send("GET /ready HTTP/1.1\r\n\r\n"), 503);
+  for (const net::Socket socket : held) {
+    net::CloseSocket(socket);
+  }
+  held.clear();  // so the second round closes only its own sockets
+
+  // The device-lost 503 is the other answer this lane can produce, and the
+  // larger of the two; it has to fit the same cap. It runs on a fresh server:
+  // the lanes closed above are released only once the transport sees each
+  // close, so a request sent right after can still be refused as overloaded,
+  // never reach the backend, and leave the device healthy.
+  RunningServer lost_server;
+  lost_server.backend->failure = 7;
+  const auto stream = lost_server.Post("/v1/completions",
+                                       R"({"prompt":"hello","stream":true})");
+  ExpectStatus(stream, 200);
+  assert(stream.find("\"code\":\"device_lost\"") != std::string::npos);
+  lost_server.backend->failure = 0;
+  HoldEveryLane(lost_server, held);
+  const auto lost = lost_server.Send("GET /health HTTP/1.1\r\n\r\n");
+  ExpectStatus(lost, 503);
+  assert(lost.find("\"status\":\"device_lost\"") != std::string::npos);
+  assert(lost.size() < GUFO_HTTP_LIVENESS_REPLY_MAX);
+  for (const net::Socket socket : held) {
+    net::CloseSocket(socket);
+  }
+}
+
 void TestKeepAlive() {
   RunningServer server(
       {.keep_alive = true,
@@ -3002,6 +3221,25 @@ bool ReadsToClose(int fd, std::string& received) {
 // A parked keep-alive connection holds no request, so it never refuses a new
 // client: at the limit the listener closes it to admit the new connection.
 // The idle timeout is long, so only that eviction can close it in time.
+// A proxy reuses one upstream connection for many clients, so the client is
+// chosen per request, not per connection.
+void TestForwardedClientPerRequest() {
+  RunningServer server({.keep_alive = true});
+  const int fd = server.Connect();
+  std::string buffered;
+  for (const char* client : {"198.51.100.1", "198.51.100.2"}) {
+    const std::string request =
+        "GET /peer HTTP/1.1\r\nX-Forwarded-For: " + std::string(client) +
+        "\r\n\r\n";
+    assert(net::SendNoSignal(fd, request.data(), request.size()) ==
+           static_cast<ssize_t>(request.size()));
+    const auto response = ReadFramedResponse(fd, buffered);
+    ExpectStatus(response, 200);
+    assert(response.substr(response.find("\r\n\r\n") + 4) == client);
+  }
+  net::CloseSocket(fd);
+}
+
 void TestKeepAliveParkedConnectionYieldsSlot() {
   RunningServer server({.max_connections = 1,
                         .keep_alive = true,
@@ -3103,9 +3341,10 @@ void TestKeepAlivePipelinedConnectionCounts() {
   std::string buffered;
   ExpectStatus(ReadFramedResponse(fd, buffered), 200);
   const int next = server.Connect();
-  const std::string health = "GET /health HTTP/1.1\r\n\r\n";
-  assert(net::SendNoSignal(next, health.data(), health.size()) ==
-         static_cast<ssize_t>(health.size()));
+  const std::string busy =
+      "POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nping";
+  assert(net::SendNoSignal(next, busy.data(), busy.size()) ==
+         static_cast<ssize_t>(busy.size()));
   ExpectStatus(ReadFramedResponse(next), 503);
   net::CloseSocket(next);
   const std::string rest = "lth HTTP/1.1\r\nConnection: close\r\n\r\n";
@@ -3139,9 +3378,10 @@ void TestKeepAliveStreamingConnectionCounts() {
   ExpectStatus(streamed, 200);
 
   const int next = server.Connect();
-  const std::string health = "GET /health HTTP/1.1\r\n\r\n";
-  assert(net::SendNoSignal(next, health.data(), health.size()) ==
-         static_cast<ssize_t>(health.size()));
+  const std::string busy =
+      "POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nping";
+  assert(net::SendNoSignal(next, busy.data(), busy.size()) ==
+         static_cast<ssize_t>(busy.size()));
   ExpectStatus(ReadFramedResponse(next), 503);
   net::CloseSocket(next);
 
@@ -3356,9 +3596,14 @@ void TestCompatibilityThinkingDefaults() {
 void TestResponseSamplingDefaults() {
   RunningServer server;
   using gufo::sampling::TextModelPreset;
-  for (const auto model :
-       {TextModelPreset::kQwen38, TextModelPreset::kDeepSeekV4Flash}) {
-    server.backend->defaults.provider = gufo::sampling::PresetDefaults(model);
+  // A provider whose defaults do not depend on thinking, beside Qwen's.
+  gufo::sampling::TextSamplingValues same;
+  same.temperature = 1.0F;
+  same.top_p = 0.95F;
+  for (const bool qwen : {true, false}) {
+    server.backend->defaults.provider =
+        qwen ? gufo::sampling::PresetDefaults(TextModelPreset::kQwen38)
+             : gufo::sampling::TextSamplingDefaults{same, same, same};
     for (const bool server_thinking : {false, true}) {
       server.backend->reasoning.enabled = server_thinking;
       for (const char* effort :
@@ -3370,7 +3615,7 @@ void TestResponseSamplingDefaults() {
         const bool thinking = std::string_view(effort) == "null"
                                   ? server_thinking
                                   : std::string_view(effort) != "\"none\"";
-        const bool qwen_off = model == TextModelPreset::kQwen38 && !thinking;
+        const bool qwen_off = qwen && !thinking;
         server.backend->defaults.supplied = {};
         ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
         auto call = server.backend->LastCall();
@@ -3379,8 +3624,7 @@ void TestResponseSamplingDefaults() {
         assert(call.sampling.temperature == (qwen_off ? 0.7F : 1.0F));
         assert(call.sampling.top_p == (qwen_off ? 0.8F : 0.95F));
         assert(call.sampling.presence_penalty == (qwen_off ? 1.5F : 0.0F));
-        assert(call.sampling.top_k ==
-               (model == TextModelPreset::kQwen38 ? 20 : 0));
+        assert(call.sampling.top_k == (qwen ? 20 : 0));
         // Explicit CLI values survive reasoning changes and SDK nulls.
         server.backend->defaults.sampling.temperature = 0.25F;
         server.backend->defaults.sampling.top_k = 0;
@@ -3447,6 +3691,30 @@ void TestResponseSamplingDefaults() {
     ExpectStatus(rejected, 400);
     assert(rejected.find("'cache_persist' must be a boolean") !=
            std::string::npos);
+    assert(server.backend->calls == calls);
+  }
+  body["cache_persist"] = gufo::json::Value();
+  ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
+  assert(server.backend->LastCall().chat.cache_capture);
+  for (const bool capture : {false, true}) {
+    body["cache_capture"] = capture;
+    ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
+    assert(server.backend->LastCall().chat.cache_capture == capture);
+    assert(server.backend->LastCall().chat.cache_prompt);
+  }
+  body["cache_capture"] = false;
+  ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
+  body["cache_capture"] = gufo::json::Value();
+  ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
+  assert(server.backend->LastCall().chat.cache_capture);
+  for (const char* invalid : {"0", "\"false\""}) {
+    body["cache_capture"] = gufo::json::parse(invalid);
+    const int calls = server.backend->calls;
+    const auto rejected = server.Post("/v1/responses", body.dump());
+    ExpectStatus(rejected, 400);
+    assert(rejected.find("'cache_capture' must be a boolean") !=
+           std::string::npos);
+    assert(rejected.find("invalid_cache_capture") != std::string::npos);
     assert(server.backend->calls == calls);
   }
 }
@@ -3825,6 +4093,28 @@ void TestRawCompletionCachePersist() {
              std::string::npos);
     }
     assert(server.backend->calls == before);
+    ExpectStatus(
+        server.Post(path, R"({"prompt":"hello","cache_capture":false})"), 200);
+    assert(!server.backend->last_cache_capture);
+    assert(server.backend->last_cache_prompt);
+    assert(server.backend->last_cache_persist);
+    ExpectStatus(server.Post(path, R"({"prompt":"hello"})"), 200);
+    assert(server.backend->last_cache_capture);
+    ExpectStatus(
+        server.Post(path, R"({"prompt":"hello","cache_capture":false})"), 200);
+    ExpectStatus(
+        server.Post(path, R"({"prompt":"hello","cache_capture":null})"), 200);
+    assert(server.backend->last_cache_capture);
+    const auto before_capture = server.backend->calls.load();
+    for (const auto* value : {"\"false\"", "0"}) {
+      const auto rejected = server.Post(
+          path,
+          std::string(R"({"prompt":"hello","cache_capture":)") + value + "}");
+      ExpectStatus(rejected, 400);
+      assert(rejected.find("'cache_capture' must be a boolean") !=
+             std::string::npos);
+    }
+    assert(server.backend->calls == before_capture);
   }
 }
 
@@ -4007,6 +4297,12 @@ void TestRerankService() {
     assert(tei.find("\r\n\r\n[{\"index\":1,\"score\":3,\"text\":\"abc\"},"
                     "{\"index\":0,\"score\":1,\"text\":\"a\"}]") !=
            std::string::npos);
+    // An empty name selects the loaded model, as in llama-server.
+    const auto empty_model =
+        EmbeddingPost(port, R"({"model":"","query":"q","documents":["a"]})", {},
+                      "/v1/rerank");
+    ExpectStatus(empty_model, 200);
+    assert(empty_model.find("\"model\":\"rerank-test\"") != std::string::npos);
     const auto missing_model = EmbeddingPost(
         port, R"({"model":"other","query":"q","documents":["a"]})", {},
         "/v1/rerank");
@@ -4170,6 +4466,11 @@ void TestEmbeddingService() {
     ExpectStatus(native, 200);
     assert(native.find("\r\n\r\n[{\"index\":0,\"embedding\":[[1,0]]}]") !=
            std::string::npos);
+    const auto empty_model =
+        EmbeddingPost(port, R"({"model":"","input":"hi"})");
+    ExpectStatus(empty_model, 200);
+    assert(empty_model.find("\"model\":\"embedding-test\"") !=
+           std::string::npos);
     const auto missing_model =
         EmbeddingPost(port, R"({"model":"other","input":"hi"})");
     ExpectStatus(missing_model, 404);
@@ -4303,6 +4604,8 @@ int main() {
   TestLogLevelNames();
   TestInvalidBindSettings();
   TestListenAddresses();
+  TestForwardedClient();
+  TestForwardedClientPerRequest();
   TestLoadingResponder();
   TestQueryParameters();
   TestFramingAndMetrics();
@@ -4336,6 +4639,9 @@ int main() {
   TestCompatibilityUtf8();
   TestPeerDisconnect();
   TestConnectionLimitIgnoresClosingConnections();
+  TestHealthAnswersWhileAllLanesAreHeld();
+  TestSaturatedHealthAnswerMatchesIdle();
+  TestSaturatedLivenessMatchesTheAliasListAndReplyCap();
   TestKeepAlive();
   TestKeepAliveParkedConnectionYieldsSlot();
   TestKeepAliveIdleTimeoutCloses();
