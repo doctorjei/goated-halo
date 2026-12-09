@@ -283,15 +283,15 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "bind failed: %s\n", error.c_str());
     return 1;
   }
-  // I4R128 experts load as the engine loads them: tagged by the GGUF weight
-  // source and run by the I4R stages.
+  // Encoded weights (I4R128 experts, HT4 dense projections) load
+  // as the engine loads them: tagged by the GGUF weight source and run by the
+  // I4R stages.
   namespace ext = gufo::ext::qwen::qwen4exp;
   std::unique_ptr<ext::WeightSource> source;
   std::unique_ptr<ext::Stages> stages;
-  if (std::any_of(weights->layers.begin(), weights->layers.end(),
-                  [](const auto& l) { return l.rotation.rotated; })) {
+  if (q::HasEncodedWeights(*weights)) {
     if (!mtp_path.empty()) {
-      std::fprintf(stderr, "--mtp is not supported with I4R128 experts\n");
+      std::fprintf(stderr, "--mtp is not supported with encoded weights\n");
       return 2;
     }
     source = ext::CreateGgufWeightSource("probe");

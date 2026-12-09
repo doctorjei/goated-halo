@@ -226,14 +226,11 @@ std::shared_ptr<Model> Model::Load(
     }
   }
   // The default stages unless a layer (the MTP draft block too) has I4R128
-  // experts: the executor keeps its deferred rollback only for those.
+  // experts or encoded dense projections are kept in place: the executor keeps
+  // its deferred rollback only for those.
   if (!m->stages_) {
-    const auto& layers = m->weights_->layers;
-    const bool rotated =
-        std::any_of(layers.begin(), layers.end(),
-                    [](const auto& l) { return l.rotation.rotated; }) ||
-        (m->mtp_weights_ && m->mtp_weights_->block.rotation.rotated);
-    m->stages_ = rotated ? ext::qwen::qwen4exp::CreateI4rStages()
+    const bool encoded = HasEncodedWeights(*m->weights_, m->mtp_weights_.get());
+    m->stages_ = encoded ? ext::qwen::qwen4exp::CreateI4rStages()
                          : std::make_unique<ext::qwen::qwen4exp::Stages>();
   }
   const bool dflash = !options.dflash_model_path.empty();

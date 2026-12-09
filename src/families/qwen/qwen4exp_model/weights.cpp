@@ -1,8 +1,11 @@
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 
+#include <algorithm>
 #include <initializer_list>
 #include <string>
 #include <utility>
+
+#include "src/runtime/quant/ht4_store.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -37,6 +40,8 @@ struct Format {
       return {256, 210};
     case GgmlType::kI4R128:
       return {128, 66};
+    case GgmlType::kHT4:
+      return {128, 64};
     default:
       return {0, 0};
   }
@@ -46,12 +51,109 @@ struct Binder {
   const core::GgufReader& reader;
   std::string* error;
   bool ok{true};
+  /// Where encoded tensors kept in place keep their state (null: refused).
+  std::deque<EncodedDense>* encoded{nullptr};
+  /// Where HT4 tensors are decoded to f16 (null: refused).
+  std::deque<std::vector<std::uint16_t>>* host{nullptr};
 
   void Fail(const std::string& message) {
     if (ok && error != nullptr) {
       *error = message;
     }
     ok = false;
+  }
+
+  /// The rotation of HT4 tensor `name` (cols x rows), or null on failure.
+  const EncodedDense* BindHt4State(const std::string& name, std::uint64_t cols,
+                                   std::uint64_t rows) {
+    if (reader.GetMetadataString(kDenseRotationMarkerKey) !=
+        kRotationMarkerValue) {
+      Fail("HT4 tensors need " + std::string(kDenseRotationMarkerKey) + " = " +
+           std::string(kRotationMarkerValue));
+      return nullptr;
+    }
+    constexpr std::string_view kSuffix = ".weight";
+    const std::string base = name.ends_with(kSuffix)
+                                 ? name.substr(0, name.size() - kSuffix.size())
+                                 : name;
+    const auto f16 = {GgmlType::kF16};
+    EncodedDense r{.type = GgmlType::kHT4,
+                   .su = Get(base + "_rot.su", cols, 1, 1, f16),
+                   .sv = Get(base + "_rot.sv", rows, 1, 1, f16)};
+    if (!ok || encoded == nullptr)
+      return nullptr;
+    return &encoded->emplace_back(r);
+  }
+
+  /// An HT4 tensor decoded on the host, for roles that do not run
+  /// it in place: f16 rows, or f32 where the role takes no f16.
+  TensorRef DecodeAtLoad(const core::GgufTensorInfo& info,
+                         const std::string& name, std::uint64_t cols,
+                         std::uint64_t rows, std::uint64_t experts,
+                         std::initializer_list<GgmlType> types) {
+    TensorRef t;
+    const std::string store(core::ToString(info.type));
+    // F16 where the role takes it, else F32 (the HC inject weights).
+    bool f16 = false;
+    bool f32 = false;
+    for (auto type : types) {
+      f16 = f16 || type == GgmlType::kF16;
+      f32 = f32 || type == GgmlType::kF32;
+    }
+    if ((!f16 && !f32) || experts != 1 || host == nullptr) {
+      Fail("tensor " + name + " is " + store +
+           ", which this role does not take");
+      return t;
+    }
+    // Two 16-bit words per F32 value; the allocation is aligned for float.
+    std::vector<std::uint16_t> out(cols * rows * (f16 ? 1 : 2));
+    auto* out32 = reinterpret_cast<float*>(out.data());
+    std::string why;
+    bool decoded = false;
+    if (info.type == GgmlType::kHT4) {
+      if (reader.GetMetadataString(kDenseRotationMarkerKey) !=
+          kRotationMarkerValue) {
+        Fail("HT4 tensors need " + std::string(kDenseRotationMarkerKey) +
+             " = " + std::string(kRotationMarkerValue));
+        return t;
+      }
+      constexpr std::string_view kSuffix = ".weight";
+      const std::string base =
+          name.ends_with(kSuffix) ? name.substr(0, name.size() - kSuffix.size())
+                                  : name;
+      const auto* su = reader.FindTensor(base + "_rot.su");
+      const auto* sv = reader.FindTensor(base + "_rot.sv");
+      const auto vector_ok = [](const core::GgufTensorInfo* v,
+                                std::uint64_t n) {
+        return v != nullptr && v->type == GgmlType::kF16 &&
+               v->dimensions.size() == 1 && v->dimensions[0] == n;
+      };
+      if (!vector_ok(su, cols) || !vector_ok(sv, rows)) {
+        Fail("HT4 tensor " + name + " needs f16 " + base + "_rot.su [" +
+             std::to_string(cols) + "] and " + base + "_rot.sv [" +
+             std::to_string(rows) + "]");
+        return t;
+      }
+      const auto* su16 = static_cast<const std::uint16_t*>(su->data);
+      const auto* sv16 = static_cast<const std::uint16_t*>(sv->data);
+      decoded = f16 ? quant::DecodeHt4ToF16(info.data, cols, rows, su16, sv16,
+                                            out.data(), &why)
+                    : quant::DecodeHt4(info.data, cols, rows, su16, sv16, out32,
+                                       &why);
+    }
+    if (!decoded) {
+      Fail("tensor " + name + " (" + store + "): " + why);
+      return t;
+    }
+    host->push_back(std::move(out));
+    t.data = host->back().data();
+    t.type = f16 ? GgmlType::kF16 : GgmlType::kF32;
+    t.cols = cols;
+    t.rows = rows;
+    t.experts = 1;
+    t.name = info.name;
+    t.shard = kHostShard;
+    return t;
   }
 
   /// Binds the sign vectors of layer `il` when its experts are I4R128.
@@ -105,6 +207,10 @@ struct Binder {
     for (auto type : types) {
       type_ok = type_ok || info->type == type;
     }
+    // HT4 stays in place where the role runs it (a stage-run projection);
+    // elsewhere it is decoded here.
+    if (info->type == GgmlType::kHT4 && !type_ok)
+      return DecodeAtLoad(*info, name, cols, rows, experts, types);
     const Format format = FormatOf(info->type);
     if (!type_ok || format.block == 0 || cols % format.block != 0) {
       Fail("tensor " + name + " has unsupported format " +
@@ -136,21 +242,21 @@ struct Binder {
       Fail("tensor " + name + " is truncated");
       return TensorRef{};
     }
+    if (t.type == GgmlType::kHT4)
+      t.format_state = BindHt4State(name, cols, rows);
     return t;
   }
 
-  /// Rows [row0, row0 + n) of a bound two-dimensional tensor. Rows of every
-  /// format here are independent blocks, so any row boundary is a valid view.
-  static TensorRef Slice(const TensorRef& whole, std::uint64_t row0,
-                         std::uint64_t n) {
-    TensorRef t = whole;
+  /// Rows [row0, row0 + n) of a bound two-dimensional tensor (SliceRows).
+  TensorRef Slice(const TensorRef& whole, std::uint64_t row0, std::uint64_t n) {
     if (whole.empty()) {
-      return t;
+      return whole;
     }
-    const std::uint64_t offset = whole.RowBytes() * row0;
-    t.data = static_cast<const std::uint8_t*>(whole.data) + offset;
-    t.file_offset = whole.file_offset + offset;
-    t.rows = n;
+    const TensorRef t = SliceRows(whole, row0, n, encoded);
+    if (t.empty()) {
+      Fail("tensor " + std::string(whole.name) + " cannot be split at rows [" +
+           std::to_string(row0) + ", " + std::to_string(row0 + n) + ")");
+    }
     return t;
   }
 
@@ -193,6 +299,10 @@ struct Binder {
     const std::uint64_t hc_dim = c.HcDim();
     const auto dense = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
                         GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
+    // Projections the stages run also take HT4 in place.
+    const auto staged = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
+                         GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32,
+                         GgmlType::kHT4};
     // BF16 routed experts (UD-Q8_K_XL ships them in its MTP block) are
     // re-encoded as Q8_0 at upload, in any layer.
     const auto experts = {GgmlType::kQ4_K,  GgmlType::kQ5_K, GgmlType::kQ6_K,
@@ -206,16 +316,16 @@ struct Binder {
       // Newer converters write [qkv | gate] and [beta | alpha] as one weight
       // each, since both halves read the same hidden state.
       if (reader.FindTensor(p + "attn_qkv_gate.weight") != nullptr) {
-        const TensorRef fused =
-            Get(p + "attn_qkv_gate.weight", hidden,
-                std::uint64_t{c.SsmConvChannels()} + c.SsmValueDim(), 1, dense);
+        const TensorRef fused = Get(
+            p + "attn_qkv_gate.weight", hidden,
+            std::uint64_t{c.SsmConvChannels()} + c.SsmValueDim(), 1, staged);
         l.ssm_qkv = Slice(fused, 0, c.SsmConvChannels());
         l.ssm_gate = Slice(fused, c.SsmConvChannels(), c.SsmValueDim());
       } else {
         l.ssm_qkv =
-            Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
+            Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, staged);
         l.ssm_gate =
-            Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+            Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, staged);
       }
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
@@ -238,22 +348,24 @@ struct Binder {
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_norm =
           Get(p + "ssm_norm.weight", c.ssm_head_dim, 1, 1, {GgmlType::kF32});
-      l.ssm_out = Get(p + "ssm_out.weight", c.SsmValueDim(), hidden, 1, dense);
+      l.ssm_out = Get(p + "ssm_out.weight", c.SsmValueDim(), hidden, 1, staged);
     } else {
       l.attn_q =
-          Get(p + "attn_q.weight", hidden, 2 * c.AttentionQDim(), 1, dense);
-      l.attn_k = Get(p + "attn_k.weight", hidden, c.AttentionKvDim(), 1, dense);
-      l.attn_v = Get(p + "attn_v.weight", hidden, c.AttentionKvDim(), 1, dense);
+          Get(p + "attn_q.weight", hidden, 2 * c.AttentionQDim(), 1, staged);
+      l.attn_k =
+          Get(p + "attn_k.weight", hidden, c.AttentionKvDim(), 1, staged);
+      l.attn_v =
+          Get(p + "attn_v.weight", hidden, c.AttentionKvDim(), 1, staged);
       l.attn_out =
-          Get(p + "attn_output.weight", c.AttentionQDim(), hidden, 1, dense);
+          Get(p + "attn_output.weight", c.AttentionQDim(), hidden, 1, staged);
       l.attn_q_norm =
           Get(p + "attn_q_norm.weight", c.head_dim, 1, 1, {GgmlType::kF32});
       l.attn_k_norm =
           Get(p + "attn_k_norm.weight", c.head_dim, 1, 1, {GgmlType::kF32});
       l.indexer_q = Get(p + "indexer.q_proj.weight", hidden,
-                        c.indexer_heads * c.indexer_head_dim, 1, dense);
+                        c.indexer_heads * c.indexer_head_dim, 1, staged);
       l.indexer_k = Get(p + "indexer.k_proj.weight", hidden, c.indexer_head_dim,
-                        1, dense);
+                        1, staged);
       l.indexer_q_norm = Get(p + "indexer.q_norm.weight", c.indexer_head_dim, 1,
                              1, {GgmlType::kF32});
       l.indexer_k_norm = Get(p + "indexer.k_norm.weight", c.indexer_head_dim, 1,
@@ -286,11 +398,11 @@ struct Binder {
     l.shexp_gate_inp =
         Get(p + "ffn_gate_inp_shexp.weight", hidden, 1, 1, {GgmlType::kF32});
     l.shexp_gate =
-        Get(p + "ffn_gate_shexp.weight", hidden, c.shared_expert_ff, 1, dense);
+        Get(p + "ffn_gate_shexp.weight", hidden, c.shared_expert_ff, 1, staged);
     l.shexp_up =
-        Get(p + "ffn_up_shexp.weight", hidden, c.shared_expert_ff, 1, dense);
+        Get(p + "ffn_up_shexp.weight", hidden, c.shared_expert_ff, 1, staged);
     l.shexp_down =
-        Get(p + "ffn_down_shexp.weight", c.shared_expert_ff, hidden, 1, dense);
+        Get(p + "ffn_down_shexp.weight", c.shared_expert_ff, hidden, 1, staged);
 
     if (nextn) {
       l.nextn_enorm =
@@ -315,6 +427,34 @@ bool BindExpertRotation(const core::GgufReader& reader, std::uint32_t il,
   return b.ok;
 }
 
+TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0, std::uint64_t n,
+                    std::deque<EncodedDense>* states) {
+  constexpr std::uint64_t kHt4Band = 128;
+  const bool ht4 = whole.type == GgmlType::kHT4;
+  if (whole.experts != 1 || row0 > whole.rows || n > whole.rows - row0 ||
+      (ht4 && (row0 % kHt4Band != 0 || n % kHt4Band != 0)))
+    return TensorRef{};
+  TensorRef t = whole;
+  const std::uint64_t offset = whole.RowBytes() * row0;
+  t.data = static_cast<const std::uint8_t*>(whole.data) + offset;
+  t.file_offset = whole.file_offset + offset;
+  t.rows = n;
+  if (ht4 && whole.format_state != nullptr) {
+    if (states == nullptr)
+      return TensorRef{};
+    // The rows' own rotation: their sv entries, uploaded with the view.
+    EncodedDense s = *static_cast<const EncodedDense*>(whole.format_state);
+    const std::uint64_t sv_offset = 2 * row0;  // f16 entries
+    s.sv.data = static_cast<const std::uint8_t*>(s.sv.data) + sv_offset;
+    s.sv.file_offset += sv_offset;
+    s.sv.cols = n;
+    s.su_device = nullptr;
+    s.sv_device = nullptr;
+    t.format_state = &states->emplace_back(s);
+  }
+  return t;
+}
+
 std::size_t TensorRef::RowBytes() const noexcept {
   const Format f = FormatOf(type);
   if (f.block == 0 || cols % f.block != 0) {
@@ -331,6 +471,10 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   }
   Binder b{reader, error_msg};
   ModelWeights w;
+  w.host_payloads = std::make_shared<std::deque<std::vector<std::uint16_t>>>();
+  b.host = w.host_payloads.get();
+  w.encoded_dense = std::make_shared<std::deque<EncodedDense>>();
+  b.encoded = w.encoded_dense.get();
   w.config = *config;
   const Config& c = w.config;
   const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
@@ -348,8 +492,10 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   w.token_embd = b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1,
                        {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ6_K,
                         GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
-  w.output =
-      b.Get("output.weight", c.hidden_size, c.vocab_size, 1, dense, false);
+  w.output = b.Get("output.weight", c.hidden_size, c.vocab_size, 1,
+                   {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
+                    GgmlType::kF16, GgmlType::kF32, GgmlType::kHT4},
+                   false);
   if (w.output.empty()) {
     w.output = w.token_embd;
   }
@@ -403,6 +549,13 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
     return std::nullopt;
   }
   return m;
+}
+
+bool HasEncodedWeights(const ModelWeights& w, const MtpWeights* mtp) noexcept {
+  return std::any_of(w.layers.begin(), w.layers.end(),
+                     [](const auto& l) { return l.rotation.rotated; }) ||
+         (mtp != nullptr && mtp->block.rotation.rotated) ||
+         (w.encoded_dense != nullptr && !w.encoded_dense->empty());
 }
 
 std::size_t ExpandedQ8_0Tensors(const LayerWeights& layer) noexcept {
