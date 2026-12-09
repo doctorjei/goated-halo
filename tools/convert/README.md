@@ -77,6 +77,11 @@ Built-in formats:
   from a BF16 source onto a base:
   `output\.weight  q6_k  from=src` before `.* copy`.
 
+- `q8_0`: GGML Q8_0 with the qwen4exp loader's upload arithmetic
+  (amax / 127, f16 scale, `lround`), so a BF16 tensor the loader would
+  re-encode at upload (the HC mixers) gets the same bytes; no options. A row
+  (ne0) must be a multiple of 32. `--check` fails above 0.02.
+
 - `ht4patch`: a tensor already encoded as HT4
   (`src/runtime/quant/ht4_store.hpp`), taken from a patch input such as
   `tools/ht4/quantize.py` writes; needs `from=PATCH` and no worker. The
