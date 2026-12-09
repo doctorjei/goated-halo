@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -726,8 +727,10 @@ public:
   /// state promised to sessions. It never evicts the RAM cache or waits.
   /// True when wide passes may run.
   [[nodiscard]] bool AcquireWidePasses() const;
-  /// Returns the wide scratch to the driver. Waits for in-flight GPU work;
-  /// call it between passes. A no-op while a wide pass runs.
+  /// Returns the wide scratch to the driver unless WideKeepMargin() stays
+  /// free with it mapped (it then stays mapped for the next prompt). Waits for
+  /// in-flight GPU work; call it between passes. A no-op while a wide pass
+  /// runs.
   void ReleaseWidePasses() const;
   [[nodiscard]] std::uint32_t max_speculative() const noexcept {
     return options_.max_speculative;
@@ -1234,6 +1237,17 @@ private:
   mutable std::uint32_t scratch_rows_{1};
   /// Set while a pass wider than narrow_batch_ is in flight.
   mutable bool wide_pass_running_{false};
+  /// When ReleaseWidePasses() last asked whether the kept wide set still
+  /// leaves WideKeepMargin() free.
+  mutable std::chrono::steady_clock::time_point wide_keep_checked_{};
+  /// The minimum buffer: bytes that must stay free (device) and available
+  /// above the host floor while the wide set is kept between prompts.
+  [[nodiscard]] static std::size_t WideKeepMargin();
+  [[nodiscard]] bool HasRoomFor(std::size_t bytes) const;
+  /// Runs `map`; if it fails while a kept wide set is mapped (and no wide
+  /// pass runs), returns the set and runs `map` once more.
+  [[nodiscard]] bool KeepWideOr(const std::function<bool()>& map,
+                                std::string* error) const;
   [[nodiscard]] Scratch RowScratch(const Scratch& base,
                                    std::uint32_t offset) const;
   /// The same view for rows whose GDN and attention activations have the
