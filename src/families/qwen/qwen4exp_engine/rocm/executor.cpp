@@ -776,9 +776,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Keep score/selection traffic near the device cache size. Captured
   // verification still needs all its rows at the maximum context.
   const std::size_t score_stride = std::size_t{e->mask_words_} * 32;
-  e->select_score_floats_ =
-      std::max(kVecBatch * score_stride,
-               std::min(std::size_t{5 * 1024 * 1024}, 512 * score_stride));
+  // SCRATCH (A/B only): GUFO_SCRATCH_SELECT_FLOATS overrides the 5M-float cap.
+  std::size_t select_cap = std::size_t{5 * 1024 * 1024};
+  if (const char* v = std::getenv("GUFO_SCRATCH_SELECT_FLOATS"))
+    select_cap = std::strtoull(v, nullptr, 10);
+  e->select_score_floats_ = std::max(kVecBatch * score_stride,
+                                     std::min(select_cap, 512 * score_stride));
   s.scores = f32(e->select_score_floats_);
   s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
                         kAttnSplits * (c.head_dim + 2));
