@@ -1440,6 +1440,10 @@ bool Executor::DefaultAttention(
     StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_);
     StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
   }
+  if (const auto kvp = KvPreviewFromEnv(); kvp.bits != 0) [[unlikely]] {
+    KvPreview(s.k_cache, n_tokens, kv_row, pos, kvp.bits, kvp.rotate, stream_);
+    KvPreview(s.v_cache, n_tokens, kv_row, pos, kvp.bits, kvp.rotate, stream_);
+  }
 
   // A sparse decode pass runs its whole indexer in one launch (see
   // IndexerDecodeFusedKernel); other passes take the separate launches.

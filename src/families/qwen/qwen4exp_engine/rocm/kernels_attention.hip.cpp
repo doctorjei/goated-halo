@@ -183,6 +183,55 @@ __global__ void StoreKvKernel(const float* src, __half* cache,
   }
 }
 
+// Quality preview of a quantized KV cache (GUFO_KV_PREVIEW, not a storage
+// format): rounds each stored row's 256-value heads through `bits`-bit codes
+// with an f16 scale per 32 values, optionally in a fixed signed Hadamard basis
+// (rotate), and writes the result back as f16, so attention reads what a
+// quantized cache would hold. grid (n_tokens, row_dim / 256), 256 threads.
+__global__ void KvPreviewKernel(__half* cache, std::uint32_t row_dim,
+                                const std::uint32_t* start_pos, int bits,
+                                int rotate) {
+  constexpr int kD = 256;
+  __shared__ float v[kD];
+  __shared__ unsigned amax[kD / 32];
+  const int i = threadIdx.x;
+  const std::size_t base =
+      (static_cast<std::size_t>(*start_pos) + blockIdx.x) * row_dim +
+      static_cast<std::size_t>(blockIdx.y) * kD;
+  const float sign =
+      ((static_cast<unsigned>(i) * 2654435761U) >> 13) & 1U ? -1.0F : 1.0F;
+  v[i] = __half2float(cache[base + i]) * (rotate ? sign : 1.0F);
+  if (i < kD / 32)
+    amax[i] = 0;
+  __syncthreads();
+  const auto fwht = [&] {
+    for (int h = 1; h < kD; h <<= 1) {
+      if ((i & h) == 0) {
+        const float a = v[i];
+        const float b = v[i + h];
+        v[i] = a + b;
+        v[i + h] = a - b;
+      }
+      __syncthreads();
+    }
+    v[i] *= 0.0625F;  // 1 / sqrt(256): orthonormal, its own inverse
+    __syncthreads();
+  };
+  if (rotate)
+    fwht();
+  atomicMax(&amax[i / 32], __float_as_uint(fabsf(v[i])));
+  __syncthreads();
+  const float qmax = static_cast<float>((1 << (bits - 1)) - 1);
+  const float scale =
+      __half2float(__float2half(__uint_as_float(amax[i / 32]) / qmax));
+  v[i] = scale > 0.0F ? fminf(fmaxf(rintf(v[i] / scale), -qmax), qmax) * scale
+                      : 0.0F;
+  __syncthreads();
+  if (rotate)
+    fwht();
+  cache[base + i] = __float2half(v[i] * (rotate ? sign : 1.0F));
+}
+
 __global__ void StoreRowsKernel(const float* src, float* dst,
                                 std::uint32_t row_dim,
                                 const std::uint32_t* start_pos,
@@ -2125,6 +2174,14 @@ void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
              hipStream_t stream) {
   hipLaunchKernelGGL(StoreKvKernel, dim3(n_tokens), dim3(kThreads), 0, stream,
                      src, cache, row_dim, start_pos);
+}
+
+void KvPreview(__half* cache, std::uint32_t n_tokens, std::uint32_t row_dim,
+               const std::uint32_t* start_pos, int bits, bool rotate,
+               hipStream_t stream) {
+  hipLaunchKernelGGL(KvPreviewKernel, dim3(n_tokens, row_dim / 256), dim3(256),
+                     0, stream, cache, row_dim, start_pos, bits,
+                     rotate ? 1 : 0);
 }
 
 void StoreRows(const float* src, float* dst, std::uint32_t n_tokens,

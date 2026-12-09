@@ -633,6 +633,29 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
 
 /// Stores f32 rows into the f16 cache at positions start_pos + t:
 /// cache[(start_pos + t)][row_dim].
+/// GUFO_KV_PREVIEW=q8|q4|q4r|q3r|...: bits (and r = rotated) for the KV
+/// cache quality preview (KvPreview); 0 bits when unset. Read once.
+struct KvPreviewMode {
+  int bits{0};
+  bool rotate{false};
+};
+inline KvPreviewMode KvPreviewFromEnv() {
+  static const KvPreviewMode mode = [] {
+    KvPreviewMode m;
+    const char* v = std::getenv("GUFO_KV_PREVIEW");
+    if (v != nullptr && v[0] == 'q' && v[1] >= '2' && v[1] <= '8') {
+      m.bits = v[1] - '0';
+      m.rotate = v[2] == 'r';
+    }
+    return m;
+  }();
+  return mode;
+}
+/// Rounds rows [*start_pos, *start_pos + n_tokens) of a KV cache through the
+/// preview's codes in place (quality preview only; see KvPreviewKernel).
+void KvPreview(__half* cache, std::uint32_t n_tokens, std::uint32_t row_dim,
+               const std::uint32_t* start_pos, int bits, bool rotate,
+               hipStream_t stream);
 void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
              std::uint32_t row_dim, const std::uint32_t* start_pos,
              hipStream_t stream);
