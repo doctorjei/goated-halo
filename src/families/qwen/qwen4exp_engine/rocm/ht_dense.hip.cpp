@@ -472,9 +472,10 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     if constexpr (kQ8) {
       // Rounded as the engine's Q8_0 quantizers: d = amax / 127 (stored as
       // f16), q = round(x / d) computed as x * (1 / d), halves away from 0.
-      // The f16 values widen through WidenExact: the hardware conversion
-      // flushes f16 subnormals under this file's denormal mode, which moved
-      // about 1 code in 10,000 against the host's quantizer.
+      // The f16 values widen through WidenExact (the hardware conversion
+      // flushes f16 subnormals under this file's denormal mode), and exact
+      // ties are decided exactly: fast-math division tipped about 1 code in
+      // 10,000 (x = amax / 2, so x / d = 63.5) the wrong way.
       const float v[4] = {WidenExact(a0[0]), WidenExact(a0[1]),
                           WidenExact(a1[0]), WidenExact(a1[1])};
       float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])),
@@ -486,9 +487,19 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
       const float id = d != 0.0f ? 1.0f / d : 0.0f;
       std::uint32_t q[4];
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        q[j] = static_cast<std::uint32_t>(static_cast<int>(roundf(v[j] * id))) &
-               0xFFu;
+      for (int j = 0; j < 4; ++j) {
+        // round(x / d) with d = amax / 127, ties away from zero, decided
+        // exactly: t = 127 x and k * amax are exact in f32 (f16 operands,
+        // |k| <= 127), so the tie test needs no division.
+        int k = static_cast<int>(roundf(v[j] * id));
+        const float t = v[j] * 127.0f;
+        const float twice = 2.0f * (t - static_cast<float>(k) * amax);
+        if (twice > amax || (twice == amax && t > 0.0f))
+          ++k;
+        else if (twice < -amax || (twice == -amax && t < 0.0f))
+          --k;
+        q[j] = static_cast<std::uint32_t>(k) & 0xFFu;
+      }
       // Blocks are 34 bytes: 2-byte stores.
       std::uint8_t* blk =
           static_cast<std::uint8_t*>(out) +
