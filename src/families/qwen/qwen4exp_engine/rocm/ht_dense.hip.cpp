@@ -377,14 +377,17 @@ Plan PlanFor(int rows, int cols) {
 // sv[r] * su[c] scales the result before the f16 store. The tile is 32 KiB
 // (several workgroups per compute unit) and XOR-swizzled (column ^ row % 32
 // on 2-byte elements, in pairs) against bank conflicts on both passes.
+// kQ8 stores those f16 values as Q8_0 blocks instead: the eight lanes of a
+// row's 32 columns share their largest magnitude, and each writes its four
+// codes (the block's scale from its first lane).
 __device__ __forceinline__ int Sw(int r, int c) {
   return r * 128 + (c ^ ((r & 31) << 1));
 }
 
+template<bool kQ8>
 __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     const std::uint32_t* __restrict__ words, const float* __restrict__ su,
-    const float* __restrict__ sv, int cols, _Float16* __restrict__ out,
-    int ld) {
+    const float* __restrict__ sv, int cols, void* __restrict__ out, int ld) {
   __shared__ _Float16 tile[128 * 128];  // 32 KiB
   const int nblk = cols / 128;
   const int band = blockIdx.x / nblk;
@@ -456,10 +459,42 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
         *reinterpret_cast<const half2_t*>(&tile[Sw(r, 4 * lane)]);
     const half2_t a1 =
         *reinterpret_cast<const half2_t*>(&tile[Sw(r, 4 * lane + 2)]);
-    _Float16* dst = out + static_cast<std::size_t>(band * 128 + r) * ld +
-                    cb * 128 + 4 * lane;
-    *reinterpret_cast<half2_t*>(dst) = a0;
-    *reinterpret_cast<half2_t*>(dst + 2) = a1;
+    if constexpr (kQ8) {
+      // Rounded as the engine's Q8_0 quantizers: d = amax / 127 (stored as
+      // f16), q = round(x / d) computed as x * (1 / d), halves away from 0.
+      const float v[4] = {static_cast<float>(a0[0]), static_cast<float>(a0[1]),
+                          static_cast<float>(a1[0]), static_cast<float>(a1[1])};
+      float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])),
+                         fmaxf(fabsf(v[2]), fabsf(v[3])));
+      amax = fmaxf(amax, __shfl_xor(amax, 1, kWave));
+      amax = fmaxf(amax, __shfl_xor(amax, 2, kWave));
+      amax = fmaxf(amax, __shfl_xor(amax, 4, kWave));
+      const float d = amax / 127.0f;
+      const float id = d != 0.0f ? 1.0f / d : 0.0f;
+      std::uint32_t q[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        q[j] = static_cast<std::uint32_t>(static_cast<int>(roundf(v[j] * id))) &
+               0xFFu;
+      // Blocks are 34 bytes: 2-byte stores.
+      std::uint8_t* blk =
+          static_cast<std::uint8_t*>(out) +
+          static_cast<std::size_t>(band * 128 + r) * (cols / 32) *
+              kHtQ8BlockBytes +
+          static_cast<std::size_t>(cb * 4 + lane / 8) * kHtQ8BlockBytes;
+      if ((lane & 7) == 0)
+        *reinterpret_cast<std::uint16_t*>(blk) =
+            __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(d));
+      auto* codes = reinterpret_cast<std::uint16_t*>(blk + 2 + 4 * (lane & 7));
+      codes[0] = static_cast<std::uint16_t>(q[0] | (q[1] << 8));
+      codes[1] = static_cast<std::uint16_t>(q[2] | (q[3] << 8));
+    } else {
+      _Float16* dst = static_cast<_Float16*>(out) +
+                      static_cast<std::size_t>(band * 128 + r) * ld + cb * 128 +
+                      4 * lane;
+      *reinterpret_cast<half2_t*>(dst) = a0;
+      *reinterpret_cast<half2_t*>(dst + 2) = a1;
+    }
   }
 }
 
@@ -571,9 +606,20 @@ bool HtDecodeRotatedF16(const std::uint8_t* codes, const float* su,
     return false;
   const unsigned grid =
       static_cast<unsigned>(rows / 128) * static_cast<unsigned>(cols / 128);
-  HtDecodeRotatedKernel<<<grid, 256, 0, stream>>>(
-      reinterpret_cast<const std::uint32_t*>(codes), su, sv, cols,
-      static_cast<_Float16*>(out), ld);
+  HtDecodeRotatedKernel<false><<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const std::uint32_t*>(codes), su, sv, cols, out, ld);
+  return hipGetLastError() == hipSuccess;
+}
+
+bool HtDecodeRotatedQ8(const std::uint8_t* codes, const float* su,
+                       const float* sv, int rows, int cols, void* out,
+                       hipStream_t stream) {
+  if (rows <= 0 || cols <= 0 || rows % 128 != 0 || cols % 128 != 0)
+    return false;
+  const unsigned grid =
+      static_cast<unsigned>(rows / 128) * static_cast<unsigned>(cols / 128);
+  HtDecodeRotatedKernel<true><<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const std::uint32_t*>(codes), su, sv, cols, out, 0);
   return hipGetLastError() == hipSuccess;
 }
 
