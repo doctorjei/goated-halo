@@ -30,6 +30,7 @@ endif()
 set(QWEN4EXP_ENGINE_HIP_SOURCES
   rocm/dflash2.hip
   rocm/draft_head.hip.cpp
+  rocm/i4r_experts.hip.cpp
   rocm/kernels.hip.cpp
   rocm/kernels_attention.hip.cpp
   rocm/kernels_select.hip.cpp
@@ -48,6 +49,7 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   engine_lora.cpp
   engine_plan.cpp
   engine_text.cpp
+  i4r_stages.cpp
   rocm/batch.cpp
   rocm/blaslt.cpp
   rocm/device_model.cpp

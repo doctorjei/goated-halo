@@ -972,6 +972,20 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     return Moe(l, x, out, rows, error);
   const auto& c = config();
   const Scratch base = s_;
+  // Experts in a format of their own run in the MoeFfn stage, kDecodeRows
+  // rows at a time (the scratch holds that many).
+  if (l.ffn_gate_exps.format_state != nullptr) {
+    for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
+      UseScratch(RowScratch(base, r));
+      const bool ok = Moe(l, x + std::size_t{r} * c.hidden_size,
+                          out + std::size_t{r} * c.hidden_size,
+                          std::min(kDecodeRows, rows - r), error);
+      UseScratch(base);
+      if (!ok)
+        return false;
+    }
+    return true;
+  }
   // The router, its selection and the routed kernels' groupings in one
   // launch (RouterBatch) when the experts take the vector route below.
   const bool vec_experts = (l.ffn_gate_exps.type == core::GgmlType::kQ4_K ||

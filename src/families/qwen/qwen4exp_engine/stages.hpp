@@ -163,6 +163,9 @@ enum StageHook : std::uint32_t {
   /// use its default, SharedExpert or AddAdapter for all shared projections.
   /// Routed expert adapters and steering require the built-in traversal.
   kTextAdapters = 1U << 4,
+  /// The recurrent state is left to the defaults (LinearAttention is not
+  /// overridden), so the executor may defer its rollback.
+  kDefaultRecurrentState = 1U << 5,
 };
 
 /// Which trunk sub-block produced the output buffer passed to ReduceOutput().
