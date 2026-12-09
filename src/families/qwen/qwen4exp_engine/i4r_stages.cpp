@@ -121,6 +121,25 @@ public:
     return true;
   }
 
+  // HT4 projections of wide prompt passes: their Q8_0 rows for the
+  // executor's Q8_0 routes.
+  bool HasDenseQ8Rows(std::span<const Tensor> parts,
+                      DenseSlot slot) const override {
+    for (const Tensor& t : parts) {
+      if (Format(t) != core::GgmlType::kHT4)
+        return false;
+    }
+    return ht_.HasQ8Rows(parts, slot);
+  }
+
+  const void* DenseQ8Rows(const StageContext& ctx,
+                          std::span<const Tensor> parts,
+                          DenseSlot slot) override {
+    if (HasDenseQ8Rows(parts, slot))
+      return ht_.Q8Rows(ctx, parts, slot);
+    return Stages::DenseQ8Rows(ctx, parts, slot);
+  }
+
   // I4R128 layers leave the epilogue to the combine when their prompt down
   // writes rotated f16 slot rows (rocm::I4rRotatedSlots).
   bool MoeDefersEpilogue(const StageContext& ctx) override {

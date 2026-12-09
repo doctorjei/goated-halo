@@ -26,6 +26,9 @@
 // - Linear and LinearGroup are called only for tensors that carry a
 //   format_state() (see Tensor), and for groups with such a tensor; GGUF
 //   projections keep their inline routes and add no host call.
+// - HasDenseQ8Rows and DenseQ8Rows are called only in prompt passes,
+//   which are never captured, and likewise only for tensors with a
+//   format_state().
 
 #include <hip/hip_runtime.h>
 
@@ -88,6 +91,11 @@ struct LinearJob {
   Tensor w;
   float* out;  ///< [rows * slots][w.rows()] F32
 };
+
+/// The scratch region a stage decodes dense Q8_0 rows into
+/// (Stages::DenseQ8Rows): the stacked projections of a mixer's input (GDN
+/// qkv + z, attention q + k + v), or one projection.
+enum class DenseSlot : std::uint8_t { kMixerInput, kProjection };
 
 /// Scratch the MoE FFN writes, sized for the pass: rows are
 /// n_tokens * used slots (routed) or n_tokens (shared).
@@ -260,6 +268,31 @@ public:
         return false;
     }
     return true;
+  }
+  /// Whether DenseQ8Rows serves `parts` (dense tensors with a
+  /// format_state, of one width) in `slot`: a host check of their formats
+  /// and shapes against the scratch, the same answer at every call.
+  [[nodiscard]] virtual bool HasDenseQ8Rows(std::span<const Tensor> parts,
+                                            DenseSlot slot) const {
+    (void)parts;
+    (void)slot;
+    return false;
+  }
+  /// The matrices `parts` represent as Q8_0, stacked in order ([sum of
+  /// rows][cols / 32] GGUF block_q8_0, row-major, as a Q8_0 tensor is
+  /// uploaded, then 4,096 zeroed bytes), queued on ctx.stream into the
+  /// scratch region of `slot`. Wide prompt passes then run the projections
+  /// on the executor's Q8_0 routes. The rows stay valid on ctx.stream until
+  /// the next call for the same slot. Called only when HasDenseQ8Rows(parts,
+  /// slot); null on failure (ctx.error says why).
+  virtual const void* DenseQ8Rows(const StageContext& ctx,
+                                  std::span<const Tensor> parts,
+                                  DenseSlot slot) {
+    (void)parts;
+    (void)slot;
+    if (ctx.error != nullptr)
+      *ctx.error = "no stage decodes these tensors to Q8_0 rows";
+    return nullptr;
   }
   virtual bool Attention(const StageContext& ctx, const AttentionArgs& args,
                          const float* x, float* out) {

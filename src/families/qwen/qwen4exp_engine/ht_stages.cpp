@@ -60,6 +60,20 @@ std::size_t Align(std::size_t bytes) {
   return (bytes + 255) / 256 * 256;
 }
 
+// Zeroed bytes after each decoded Q8_0 matrix, as after every uploaded
+// tensor (kTailMargin in device_model.cpp): the executor's Q8_0 routes read
+// these rows as they read an uploaded Q8_0 matrix.
+constexpr std::size_t kQ8Tail = 4096;
+
+bool IsHt4(const Tensor& t) {
+  return t.format_state() != nullptr && State(t).type == core::GgmlType::kHT4;
+}
+
+// The stacked mixer inputs whose parts Q8Rows may decode together.
+constexpr TensorId kSsmInput[] = {TensorId::kSsmQkv, TensorId::kSsmGate};
+constexpr TensorId kAttnInput[] = {TensorId::kAttnQ, TensorId::kAttnK,
+                                   TensorId::kAttnV};
+
 }  // namespace
 
 Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
@@ -142,6 +156,7 @@ std::size_t HtProjections::ScratchBytes(const Limits& limits) {
   std::size_t counters = 0;
   std::size_t max_cols = 0;
   w16_elems_ = 0;
+  stack_elems_ = 0;
   const auto add = [&](const Tensor& t, std::size_t& p, std::size_t& c) {
     if (t.empty() || t.format_state() == nullptr)
       return false;
@@ -163,6 +178,20 @@ std::size_t HtProjections::ScratchBytes(const Limits& limits) {
     }
     partials = std::max(partials, p);
     counters = std::max(counters, c);
+    // A mixer input whose parts are all HT4 of one width, stacked.
+    const auto stack = [&](std::span<const TensorId> ids) {
+      std::size_t rows = 0;
+      const Tensor first = l.tensor(ids[0]);
+      for (const TensorId id : ids) {
+        const Tensor t = l.tensor(id);
+        if (t.empty() || !IsHt4(t) || t.cols() != first.cols())
+          return;
+        rows += t.rows();
+      }
+      stack_elems_ = std::max(stack_elems_, rows * first.cols());
+    };
+    stack(kSsmInput);
+    stack(kAttnInput);
   };
   for (const Layer& l : limits.layers)
     layer(l);
@@ -183,7 +212,13 @@ std::size_t HtProjections::ScratchBytes(const Limits& limits) {
   x16_elems_ = std::size_t{limits.max_batch} * (max_cols + 32);
   return Align(counters_ * sizeof(unsigned)) +
          Align(partial_floats_ * sizeof(float)) + Align(w16_elems_ * 2) +
-         Align(x16_elems_ * 2);
+         Align(x16_elems_ * 2) + StackBytes();
+}
+
+std::size_t HtProjections::StackBytes() const noexcept {
+  return stack_elems_ != 0
+             ? Align(stack_elems_ / 32 * rocm::kHtQ8BlockBytes + kQ8Tail)
+             : 0;
 }
 
 void HtProjections::Attach(void* scratch) noexcept {
@@ -195,6 +230,59 @@ void HtProjections::Attach(void* scratch) noexcept {
   w16_ = p;
   p += Align(w16_elems_ * 2);
   x16_ = p;
+  p += Align(x16_elems_ * 2);
+  stack_q8_ = stack_elems_ != 0 ? p : nullptr;
+}
+
+bool HtProjections::HasQ8Rows(std::span<const Tensor> parts,
+                              DenseSlot slot) const {
+  if (parts.empty())
+    return false;
+  const std::uint32_t cols = parts[0].cols();
+  std::size_t elems = 0;
+  for (const Tensor& t : parts) {
+    if (t.empty() || !IsHt4(t) || t.experts() != 1 || t.cols() != cols ||
+        t.rows() % 128 != 0 || cols % 128 != 0)
+      return false;
+    elems += std::size_t{t.rows()} * cols;
+  }
+  // kProjection shares Wide's f16 region, which a Q8_0 matrix and its tail
+  // fit with room to spare.
+  const std::size_t capacity =
+      slot == DenseSlot::kMixerInput ? StackBytes() : w16_elems_ * 2;
+  return elems / 32 * rocm::kHtQ8BlockBytes + kQ8Tail <= capacity;
+}
+
+const void* HtProjections::Q8Rows(const StageContext& ctx,
+                                  std::span<const Tensor> parts,
+                                  DenseSlot slot) const {
+  auto* base = static_cast<std::uint8_t*>(
+      slot == DenseSlot::kMixerInput ? stack_q8_ : w16_);
+  if (base == nullptr || !HasQ8Rows(parts, slot)) {
+    if (ctx.error != nullptr)
+      *ctx.error = "HT4 Q8_0 rows do not fit their scratch";
+    return nullptr;
+  }
+  const std::uint32_t cols = parts[0].cols();
+  std::size_t offset = 0;
+  for (const Tensor& t : parts) {
+    if (!rocm::HtDecodeRotatedQ8(
+            static_cast<const std::uint8_t*>(t.data()), State(t).su_device,
+            State(t).sv_device, static_cast<int>(t.rows()),
+            static_cast<int>(cols), base + offset, ctx.stream)) {
+      if (ctx.error != nullptr)
+        *ctx.error = "HT4 decode to Q8_0 rows failed";
+      return nullptr;
+    }
+    offset += rocm::HtQ8Bytes(t.rows(), cols);
+  }
+  // The region last held a larger matrix, or Wide's f16 rows.
+  if (hipMemsetAsync(base + offset, 0, kQ8Tail, ctx.stream) != hipSuccess) {
+    if (ctx.error != nullptr)
+      *ctx.error = "HT4 Q8_0 rows: clearing the tail failed";
+    return nullptr;
+  }
+  return base;
 }
 
 bool HtProjections::Run(const StageContext& ctx,

@@ -1081,7 +1081,7 @@ bool Executor::CarveRowScratch(
   };
   s.tokens = i32(T);
   s.x_half = bytes(T * model.max_half_cols() * sizeof(std::uint16_t));
-  s.x_q8t = bytes(Q8TiledBytes(T, model.max_q8_cols()));
+  s.x_q8t = bytes(Q8TiledBytes(T, model.q8_input_cols()));
   s.res = f32(T * hc_dim);
   s.xn = f32(T * hc_dim);
   s.xn_half = static_cast<__half*>(bytes(T * hc_dim * sizeof(__half)));

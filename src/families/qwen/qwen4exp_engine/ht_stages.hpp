@@ -29,7 +29,9 @@ bool HtDraftHeadQ8(const void* codes, const EncodedDense& state,
 /// kHT4). Up to
 /// kWideRows - 1 token rows run on the matrix-vector kernels, 8 rows a
 /// launch; wider passes decode each matrix to f16, rotations folded in, for
-/// the F16 GEMM.
+/// the F16 GEMM. Wide prompt passes take Q8Rows instead wherever it serves
+/// the tensors (HasQ8Rows): those f16 rows as Q8_0 blocks, stacked per mixer
+/// input, run on the executor's Q8_0 routes.
 class HtProjections {
 public:
   /// From this many rows a matrix is decoded for a GEMM: below it the
@@ -45,21 +47,35 @@ public:
   /// The jobs, which all read `in`; every tensor must be HT4.
   bool Run(const StageContext& ctx, std::span<const LinearJob> jobs,
            const LinearInput& in) const;
+  /// Whether Q8Rows serves `parts` (HT4 tensors) in `slot`: one width,
+  /// whole 128-row bands, and room in the slot's region.
+  [[nodiscard]] bool HasQ8Rows(std::span<const Tensor> parts,
+                               DenseSlot slot) const;
+  /// Stages::DenseQ8Rows for HT4 tensors: each part decoded to Q8_0 blocks
+  /// with both rotations folded in (rocm::HtDecodeRotatedQ8), at its row
+  /// offset of one stacked matrix. kMixerInput has its own region;
+  /// kProjection shares Wide's.
+  const void* Q8Rows(const StageContext& ctx, std::span<const Tensor> parts,
+                     DenseSlot slot) const;
 
 private:
   bool Narrow(const StageContext& ctx, std::span<const LinearJob> jobs,
               const LinearInput& in) const;
   bool Wide(const StageContext& ctx, std::span<const LinearJob> jobs,
             const LinearInput& in) const;
+  /// The kMixerInput region: the largest stack as Q8_0 and its tail.
+  [[nodiscard]] std::size_t StackBytes() const noexcept;
 
   std::size_t partial_floats_{0};
   std::size_t counters_{0};
   std::size_t w16_elems_{0};
   std::size_t x16_elems_{0};
+  std::size_t stack_elems_{0};
   float* partials_{nullptr};
   unsigned* counter_words_{nullptr};
   void* w16_{nullptr};
   void* x16_{nullptr};
+  void* stack_q8_{nullptr};
 };
 
 }  // namespace gufo::ext::qwen::qwen4exp
