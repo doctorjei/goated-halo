@@ -932,6 +932,10 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           " MTP decoding requires --mtp-model or a GGUF with its MTP block";
     return nullptr;
   }
+  const bool* long_context_option =
+      ext::FindOption<bool>(options.provider_options, "--long-context-memory");
+  const bool long_context_memory =
+      long_context_option != nullptr && *long_context_option;
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
@@ -944,6 +948,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),
           .rope_scaling = rope_scaling,
+          .long_context_memory = long_context_memory,
           .traits = &traits,
           .ops = &ops,
       },
@@ -953,6 +958,10 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       *error = "Failed to load " + name + " model: " + load_error;
     return nullptr;
   }
+  server::Logger::Info("loader", "event=indexer_selection_buffer bytes=" +
+                                     std::to_string(model->SelectScoreBytes()) +
+                                     " long_context_memory=" +
+                                     (long_context_memory ? "on" : "off"));
   // The context and YaRN above were sized from native_context.
   if (native_context != 0 && model->config().context_length != native_context) {
     if (error)

@@ -164,6 +164,17 @@
         "qwen4-35b-a3b-q4"
       ],
       "help": "MTP draft model path for speculative decoding"
+    },
+    {
+      "name": "--long-context-memory",
+      "type": "boolean",
+      "commands": [
+        "serve"
+      ],
+      "providers": [
+        "qwen4-35b-a3b-q4"
+      ],
+      "help": "Spend extra memory for speed at very long contexts: an indexer selection buffer of up to 512 MiB instead of 128 MiB"
     }
   ],
   "targets": {
