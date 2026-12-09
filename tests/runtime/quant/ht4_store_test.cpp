@@ -46,12 +46,15 @@ std::vector<std::uint8_t> Q8Blocks(const std::vector<std::uint16_t>& f16) {
     for (std::size_t j = 0; j < 32; ++j)
       amax = std::max(amax, std::fabs(HalfValue(f16[b * 32 + j])));
     const float scale = amax / 127.0f;
-    const float inverse = scale != 0.0f ? 1.0f / scale : 0.0f;
     const std::uint16_t d = HalfBits(scale);
     std::memcpy(out.data() + b * 34, &d, 2);
     for (std::size_t j = 0; j < 32; ++j) {
+      // round(127 x / amax), ties away from zero, in double: exact for f16
+      // values (an independent statement of the quantizer's rounding).
+      const double r = 127.0 * HalfValue(f16[b * 32 + j]) / amax;
       const auto q = static_cast<std::int8_t>(
-          std::lround(HalfValue(f16[b * 32 + j]) * inverse));
+          amax != 0.0f ? (r >= 0 ? std::floor(r + 0.5) : std::ceil(r - 0.5))
+                       : 0.0);
       std::memcpy(out.data() + b * 34 + 2 + j, &q, 1);
     }
   }
