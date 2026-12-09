@@ -406,7 +406,6 @@ __global__ __launch_bounds__(256) void SelectScoreWmmaKernel(
            (sub % 4U)) *
               kSelectDim;
   v16h qh[kSelectDim / 16];
-  v16h ql[kSelectDim / 16];
 #pragma unroll
   for (std::uint32_t ks = 0; ks < kSelectDim / 16; ++ks) {
 #pragma unroll
@@ -417,9 +416,7 @@ __global__ __launch_bounds__(256) void SelectScoreWmmaKernel(
       const float f[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
       for (std::uint32_t u = 0; u < 4; ++u) {
-        const auto h = static_cast<_Float16>(f[u]);
-        qh[ks][j + u] = h;
-        ql[ks][j + u] = static_cast<_Float16>(f[u] - static_cast<float>(h));
+        qh[ks][j + u] = static_cast<_Float16>(f[u]);
       }
     }
   }
@@ -450,7 +447,6 @@ __global__ __launch_bounds__(256) void SelectScoreWmmaKernel(
       for (std::uint32_t ks = 0; ks < kSelectDim / 16; ++ks) {
         const v16h kf = LoadFrag(kr + (ks * 16));
         acc = Wmma(qh[ks], kf, acc);
-        acc = Wmma(ql[ks], kf, acc);
       }
       // D fragment: acc[i] is row 2i + half_id, column sub. Token t holds
       // rows 4t..4t+3 (its four heads): two in each half of the wave.
