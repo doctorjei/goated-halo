@@ -31,10 +31,10 @@ constexpr std::uint32_t kDim = 128;
 constexpr std::uint32_t kRatio = 4;
 constexpr std::uint32_t kBudget = 2048 / kRatio;
 
-// --wmma: prompt rows (more than 8) score on the matrix cores, close to the
-// F32 sums but not bit-identical, so scores are held to the F64 tolerance and
-// a split prompt may swap a few blocks at the top-k boundary. Without it the
-// exact SelectScoreKernel contract is checked.
+// --wmma: prompt rows (more than 8) score on the matrix cores from one f16
+// query product, within about 5e-3 of the F32 sums, so scores are held to a
+// looser F64 tolerance and a split prompt may swap a few blocks at the top-k
+// boundary. Without it the exact SelectScoreKernel contract is checked.
 bool g_wmma = false;
 
 void CheckHip(hipError_t error, const char* operation) {
@@ -248,7 +248,7 @@ bool Run(std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t seed,
   (void)hipFree(d_mask);
   (void)hipFree(d_scores);
   // F32 queries against the stored F16 keys, independently scored in F64.
-  return worst_score < 1e-5 && mismatches == 0;
+  return worst_score < (g_wmma ? 5e-3 : 1e-5) && mismatches == 0;
 }
 
 void CheckQueryPrecisionBoundary() {
