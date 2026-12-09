@@ -445,9 +445,8 @@ constexpr double kQ8RouteGate = 3e-2;
 constexpr int kWidths[] = {33, 200, 1088};
 
 // The Q8_0 decode of `parts` (stacked) against the host's Q8_0 rounding of
-// their f16 decode (gufo::quant::QuantizeHalfToQ8_0). The device rounds in
-// the engine's fast-math build, so a code may land one step off where x / d
-// is within an ulp of a half; scales match to one f16 step.
+// their f16 decode (gufo::quant::QuantizeHalfToQ8_0): every code and scale
+// must be equal.
 void Q8DecodeCase(const std::vector<Mat*>& parts, const char* role) {
   const int cols = parts[0]->cols;
   std::size_t rows = 0;
@@ -491,8 +490,7 @@ void Q8DecodeCase(const std::vector<Mat*>& parts, const char* role) {
                 "%s %zux%d: Q8_0 decode equals the host's Q8_0 rounding of the "
                 "f16 decode (codes off, %zu scales off)",
                 role, rows, cols, scales_off);
-  const double total = static_cast<double>(bytes / 34) * 32;
-  Check(within && tail_zero && codes_off <= total * 1e-4, what,
+  Check(within && tail_zero && codes_off == 0 && scales_off == 0, what,
         static_cast<double>(codes_off));
   // Each part's blocks are the bytes of its decode alone.
   if (parts.size() > 1) {

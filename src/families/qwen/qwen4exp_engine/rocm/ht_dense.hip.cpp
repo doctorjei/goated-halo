@@ -460,8 +460,12 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     const half2_t a1 =
         *reinterpret_cast<const half2_t*>(&tile[Sw(r, 4 * lane + 2)]);
     if constexpr (kQ8) {
+#pragma float_control(precise, on)
       // Rounded as the engine's Q8_0 quantizers: d = amax / 127 (stored as
       // f16), q = round(x / d) computed as x * (1 / d), halves away from 0.
+      // Precise arithmetic in this block: the file builds with fast-math,
+      // whose approximate division moved about 1 code in 10,000 by one step
+      // against the host's rounding.
       const float v[4] = {static_cast<float>(a0[0]), static_cast<float>(a0[1]),
                           static_cast<float>(a1[0]), static_cast<float>(a1[1])};
       float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])),
