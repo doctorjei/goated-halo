@@ -284,8 +284,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   // Encoded weights (I4R128 experts, HT4 dense projections) load
-  // as the engine loads them: tagged by the GGUF weight source and run by the
-  // I4R stages.
+  // as the engine loads them: tagged and uploaded by the wrapping weight
+  // source (WithI4rExperts) and run by the I4R stages.
   namespace ext = gufo::ext::qwen::qwen4exp;
   std::unique_ptr<ext::WeightSource> source;
   std::unique_ptr<ext::Stages> stages;
@@ -294,7 +294,7 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "--mtp is not supported with encoded weights\n");
       return 2;
     }
-    source = ext::CreateGgufWeightSource("probe");
+    source = ext::WithI4rExperts(ext::CreateGgufWeightSource("probe"));
     if (!source->Open(model_path, "", &error) ||
         !source->BindTrunk(&*weights, &error)) {
       std::fprintf(stderr, "weight source failed: %s\n", error.c_str());
