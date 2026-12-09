@@ -494,6 +494,9 @@ void TestIntegerRoutingTensor() {
              gufo::core::GgmlType::kI32,
              std::numeric_limits<std::size_t>::max() / 4 + 1) == 0,
          "integer routing extent overflow is rejected");
+  Expect(gufo::core::EncodedSizeBytes(gufo::core::GgmlType::kFP8G, 160 * 3) ==
+             512 + sizeof(float),
+         "FP8G codes pad to 64 bytes before their f32 scale");
 }
 
 // A layout core cannot size opens only on request, with each such tensor

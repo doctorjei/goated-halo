@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <gufo/ext/gguf_reader.hpp>
 #include <memory>
 #include <optional>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_model/config.hpp"
+#include "src/families/qwen/qwen4exp_model/ngram.hpp"
 
 namespace gufo::models::qwen4exp {
 
@@ -108,6 +110,13 @@ inline constexpr std::string_view kRotationMarkerValue = "hadamard128";
 /// (rows).
 inline constexpr std::string_view kDenseRotationMarkerKey =
     "qwen4exp.dense.rotation";
+/// Names the GGUF file, beside the model, that holds the n-gram table
+/// (per_layer_token_embd.weight) instead of the model; the converter's
+/// `fp8g file=GROUP` writes it (tools/convert). The value is a plain file
+/// name: no directory part, not "." or "..". It resolves in the directory of
+/// the model's first shard; the side file's general.architecture equals the
+/// model's.
+inline constexpr std::string_view kPleTableFileKey = "qwen4exp.ple.table_file";
 
 struct LayerWeights {
   bool linear{false};
@@ -194,6 +203,9 @@ struct ModelWeights {
   TensorRef output;      ///< [hidden -> vocab]
   HcMixer hc_head;       ///< Final mixer, doubles as the output norm.
   TensorRef ple_table;   ///< [ple_head_dim, ple_rows], read from disk only.
+  /// The side file holding ple_table (kPleTableFileKey), whose regions its
+  /// shard indexes; null when the table is in the trunk.
+  std::shared_ptr<const core::GgufReader> ple_file;
   std::vector<LayerWeights> layers;
   /// f16 rows of the HT4 tensors decoded on the host while binding
   /// (their TensorRef::shard is kHostShard) so the f16 kernels run them.
@@ -207,7 +219,37 @@ struct ModelWeights {
   /// f16 or f32 (host_payloads).
   [[nodiscard]] static std::optional<ModelWeights> Bind(
       const core::GgufReader& reader, std::string* error_msg = nullptr);
+
+  /// The regions ple_table.shard indexes: the side file's, else `trunk`
+  /// (the trunk reader's or weight source's regions).
+  [[nodiscard]] std::span<const core::GgufMappedRegion> PleTableRegions(
+      std::span<const core::GgufMappedRegion> trunk) const noexcept {
+    return ple_file ? ple_file->GetMappedRegions() : trunk;
+  }
 };
+
+/// The file `trunk`'s kPleTableFileKey names, resolved beside its first
+/// shard, or an empty path when the key is absent. False when the value is
+/// not a plain file name or `trunk` was not opened from a file.
+[[nodiscard]] bool PleTableFilePath(const core::GgufReader& trunk,
+                                    std::filesystem::path* path,
+                                    std::string* error_msg = nullptr);
+
+/// Binds per_layer_token_embd.weight ([cols, rows >= min_rows]) from `trunk`,
+/// or from the side file its kPleTableFileKey names, which `*file` then
+/// holds (null otherwise). Refuses a side file that cannot be opened, has
+/// another architecture or lacks the tensor, and a tensor in both files.
+[[nodiscard]] bool BindPleTable(const core::GgufReader& trunk,
+                                std::uint64_t cols, std::uint64_t min_rows,
+                                TensorRef* table,
+                                std::shared_ptr<const core::GgufReader>* file,
+                                std::string* error_msg = nullptr);
+
+/// Opens the n-gram reader over `w.ple_table` (FP8G or a GGUF row format),
+/// whose shard indexes w.PleTableRegions(trunk).
+[[nodiscard]] std::unique_ptr<NgramTable> OpenPleTable(
+    const ModelWeights& w, std::span<const core::GgufMappedRegion> trunk,
+    std::string* error_msg = nullptr);
 
 /// Binds the sign vectors of layer `il` when its expert tensors are I4R128.
 [[nodiscard]] bool BindExpertRotation(const core::GgufReader& reader,

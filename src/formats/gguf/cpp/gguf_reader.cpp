@@ -770,6 +770,11 @@ std::size_t EncodedSizeBytes(GgmlType type, std::size_t elements) noexcept {
         return 0;
       }
       return elements * sizeof(std::uint16_t);
+    case GgmlType::kFP8G:
+      if (elements > std::numeric_limits<std::size_t>::max() - 64 - 4) {
+        return 0;
+      }
+      return (elements + 63) / 64 * 64 + sizeof(float);
     default:
       return QuantizedRowBytes(type, elements);
   }

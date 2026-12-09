@@ -1,6 +1,8 @@
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <initializer_list>
 #include <string>
 #include <utility>
@@ -42,6 +44,8 @@ struct Format {
       return {128, 66};
     case GgmlType::kHT4:
       return {128, 64};
+    case GgmlType::kFP8G:
+      return {1, 1};
     default:
       return {0, 0};
   }
@@ -427,6 +431,125 @@ bool BindExpertRotation(const core::GgufReader& reader, std::uint32_t il,
   return b.ok;
 }
 
+bool PleTableFilePath(const core::GgufReader& trunk,
+                      std::filesystem::path* path, std::string* error_msg) {
+  path->clear();
+  const auto fail = [&](const std::string& message) {
+    if (error_msg != nullptr)
+      *error_msg = message;
+    return false;
+  };
+  const std::string key(kPleTableFileKey);
+  if (trunk.FindMetadata(key) == nullptr)
+    return true;
+  const auto value = trunk.GetMetadataString(key);
+  if (!value.has_value())
+    return fail(key + " must be a string");
+  const std::string name(*value);
+  // A plain name of a file beside the model: no directory part, so the
+  // model cannot point the loader elsewhere.
+  if (name.empty() || name == "." || name == ".." ||
+      name.find_first_of(std::string_view("/\\\0", 3)) != std::string::npos ||
+      std::filesystem::path(name).has_root_path())
+    return fail(key + " must be a plain file name beside the model, not '" +
+                name + "'");
+  const auto regions = trunk.GetMappedRegions();
+  if (regions.empty() || regions[0].source_path.empty())
+    return fail(key + " names " + name +
+                ", but the model was not opened from a file");
+  *path = regions[0].source_path.parent_path() / name;
+  return true;
+}
+
+bool BindPleTable(const core::GgufReader& trunk, std::uint64_t cols,
+                  std::uint64_t min_rows, TensorRef* table,
+                  std::shared_ptr<const core::GgufReader>* file,
+                  std::string* error_msg) {
+  constexpr std::string_view kName = "per_layer_token_embd.weight";
+  *table = TensorRef{};
+  file->reset();
+  const auto fail = [&](const std::string& message) {
+    if (error_msg != nullptr)
+      *error_msg = message;
+    return false;
+  };
+  std::filesystem::path path;
+  if (!PleTableFilePath(trunk, &path, error_msg))
+    return false;
+  const core::GgufReader* source = &trunk;
+  std::shared_ptr<const core::GgufReader> side;
+  std::string where;
+  if (!path.empty()) {
+    where = " in the n-gram table file " + path.string();
+    std::string open_error;
+    side = core::GgufReader::OpenFile(path, &open_error);
+    if (!side)
+      return fail("cannot open the n-gram table file " + path.string() + " (" +
+                  std::string(kPleTableFileKey) + "): " + open_error);
+    const auto arch = trunk.GetMetadataString("general.architecture");
+    const auto side_arch = side->GetMetadataString("general.architecture");
+    if (side_arch != arch)
+      return fail("the n-gram table file " + path.string() +
+                  " has architecture '" + std::string(side_arch.value_or("")) +
+                  "', the model '" + std::string(arch.value_or("")) + "'");
+    if (trunk.FindTensor(kName) != nullptr)
+      return fail(std::string(kName) + " is in both the model and" + where);
+    if (side->FindTensor(kName) == nullptr)
+      return fail(std::string(kName) + " is missing" + where);
+    source = side.get();
+  }
+  // The converter may pad the table beyond the hashed range, so take the
+  // row count from the file and only check that it covers every head.
+  const auto* info = source->FindTensor(kName);
+  const std::uint64_t rows =
+      info != nullptr && info->dimensions.size() == 2 ? info->dimensions[1] : 0;
+  if (rows < min_rows)
+    return fail(std::string(kName) + " is missing or too short" + where);
+  Binder b{*source, error_msg};
+  *table = b.Get(
+      std::string(kName), cols, rows, 1,
+      {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kFP8G});
+  if (!b.ok) {
+    if (error_msg != nullptr)
+      *error_msg += where;
+    *table = TensorRef{};
+    return false;
+  }
+  *file = std::move(side);
+  return true;
+}
+
+std::unique_ptr<NgramTable> OpenPleTable(
+    const ModelWeights& w, std::span<const core::GgufMappedRegion> trunk,
+    std::string* error_msg) {
+  const auto& t = w.ple_table;
+  const auto regions = w.PleTableRegions(trunk);
+  if (t.shard >= regions.size()) {
+    if (error_msg != nullptr)
+      *error_msg = "per_layer_token_embd.weight is not in a mapped file";
+    return nullptr;
+  }
+  const auto file = regions[t.shard].file_descriptor;
+  const std::uint32_t dim = w.config.ple_head_dim;
+  if (t.type == GgmlType::kFP8G) {
+    // The scale follows the codes, padded to 64 bytes; the reader sized the
+    // tensor to include it.
+    float scale = 0.0F;
+    std::memcpy(&scale,
+                static_cast<const std::uint8_t*>(t.data) +
+                    (t.SizeBytes() + 63) / 64 * 64,
+                sizeof(scale));
+    if (!std::isfinite(scale)) {
+      if (error_msg != nullptr)
+        *error_msg = "per_layer_token_embd.weight has a non-finite FP8G scale";
+      return nullptr;
+    }
+    return NgramTable::OpenEncoded(file, t.file_offset, t.rows, dim, dim,
+                                   Fp8gRowDecoder(dim, scale), error_msg);
+  }
+  return NgramTable::Open(file, t.file_offset, t.rows, dim, t.type, error_msg);
+}
+
 TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0, std::uint64_t n,
                     std::deque<EncodedDense>* states) {
   constexpr std::uint64_t kHt4Band = 128;
@@ -501,19 +624,10 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   }
   w.hc_head = b.Mixer("output_hc", c, false);
   if (c.ple_layer >= 0) {
-    // The converter may pad the table beyond the hashed range, so take the
-    // row count from the file and only check that it covers every head.
-    const auto* info = reader.FindTensor("per_layer_token_embd.weight");
-    const std::uint64_t rows = info != nullptr && info->dimensions.size() == 2
-                                   ? info->dimensions[1]
-                                   : 0;
-    if (rows < c.ple_rows) {
-      b.Fail("per_layer_token_embd.weight is missing or too short");
-    } else {
-      w.ple_table =
-          b.Get("per_layer_token_embd.weight", c.ple_head_dim, rows, 1,
-                {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kBF16});
-    }
+    std::string ple_error;
+    if (!BindPleTable(reader, c.ple_head_dim, c.ple_rows, &w.ple_table,
+                      &w.ple_file, &ple_error))
+      b.Fail(ple_error);
   }
   w.layers.reserve(c.num_layers);
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {

@@ -82,6 +82,11 @@ struct NgramGatherOwner {
 using NgramRowDecoder =
     std::function<void(const std::uint8_t* src, std::uint32_t row, float* dst)>;
 
+/// A decoder for kFP8G rows: `row_dim` one-byte floats per row, each times
+/// the tensor's single `scale`.
+[[nodiscard]] NgramRowDecoder Fp8gRowDecoder(std::uint32_t row_dim,
+                                             float scale);
+
 /// Reads RowBytes() encoded bytes of table row `row` from `file`, the
 /// table's own handle, into `dst`, for rows that are not stored contiguously
 /// (split or sharded across the file). Returns false on a failed read.

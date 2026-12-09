@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -465,6 +466,67 @@ void TestQ8Rows() {
   std::filesystem::remove(path);
 }
 
+// kFP8G rows: one byte per value, times the tensor's single scale. The spec's
+// fixed points (0x38 = 1, 0x7F = 480, 0x01 = 2^-9, 0xC0 = -2) are checked
+// directly, every code against the formula in double.
+void TestFp8gRows() {
+  const auto path =
+      std::filesystem::temp_directory_path() / "qwen4_ngram_fp8g.bin";
+  constexpr std::uint32_t dim = 160;
+  constexpr std::uint32_t rows = 9;
+  constexpr std::uint64_t offset = 4096 + 64;
+  constexpr float scale = 0.25F;
+  const auto code = [](std::uint32_t row, std::uint32_t col) {
+    return static_cast<std::uint8_t>((row * 37 + col) % 256);
+  };
+  {
+    std::ofstream file(path, std::ios::binary);
+    file.seekp(offset);
+    for (std::uint32_t row = 0; row < rows; ++row)
+      for (std::uint32_t col = 0; col < dim; ++col)
+        file.put(static_cast<char>(code(row, col)));
+    Check(file.good(), "FP8G fixture written");
+  }
+  const auto decode = q::Fp8gRowDecoder(dim, scale);
+  std::array<std::uint8_t, dim> fixed{};
+  fixed[0] = 0x38;
+  fixed[1] = 0x7F;
+  fixed[2] = 0x01;
+  fixed[3] = 0xC0;
+  fixed[4] = 0x80;
+  std::array<float, dim> got{};
+  decode(fixed.data(), 0, got.data());
+  Check(got[0] == 0.25F && got[1] == 120.0F && got[2] == 0x1p-11F &&
+            got[3] == -0.5F && got[4] == 0.0F,
+        "FP8G fixed points");
+  const auto file = gufo::platform::OpenReadFile(path);
+  std::string error;
+  auto table =
+      q::NgramTable::OpenEncoded(file, offset, rows, dim, dim, decode, &error);
+  gufo::platform::CloseFile(file);
+  Check(table != nullptr, error.c_str());
+  if (table) {
+    const std::array<std::uint32_t, 4> ids{8, 0, 3, 8};
+    std::vector<float> out(ids.size() * dim);
+    Check(table->Read(ids, out), "FP8G gather completes");
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      for (std::uint32_t col = 0; col < dim; ++col) {
+        const unsigned c = code(ids[i], col);
+        const unsigned e = (c >> 3) & 15;
+        const unsigned m = c & 7;
+        double v = e == 0 ? m * std::pow(2.0, -9)
+                          : (1 + m / 8.0) * std::pow(2.0, int(e) - 7);
+        if ((c & 0x80) != 0)
+          v = -v;
+        Check(out[i * dim + col] == static_cast<float>(v * scale),
+              "FP8G exact decoded value");
+      }
+    }
+  }
+  table.reset();
+  std::filesystem::remove(path);
+}
+
 // Widely spaced rows exercise cache eviction, including simultaneous readers
 // whose compressed rows map to the same bounded-cache slot.
 void TestDistantRows() {
@@ -763,6 +825,7 @@ int main() {
   TestTable();
   TestQuantizedRows();
   TestQ8Rows();
+  TestFp8gRows();
   TestDistantRows();
   TestCounters();
   TestReaderRows();
