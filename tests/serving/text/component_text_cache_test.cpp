@@ -3108,6 +3108,173 @@ void UnpersistedOverRamCaptureIsRefused() {
   assert(ManagedBytes(directory) == 0);
   std::filesystem::remove_all(directory);
 }
+void UncapturedRequestReusesWithoutCapturing() {
+  const TemporaryDirectory temp("gufo-component-uncaptured-test");
+  const std::filesystem::path directory = temp.path();
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 20,
+                                        .min_checkpoint_step_tokens = 1};
+  const std::vector<TextRunnerToken> prefix{10, 11, 12, 13, 14, 15, 16, 17, 18};
+  const std::vector<TextRunnerToken> turn_a{10, 11, 12, 13, 14, 15,
+                                            16, 17, 18, 19, 20, 21};
+  const std::vector<TextRunnerToken> turn_b{10, 11, 12, 13, 14, 15,
+                                            16, 17, 18, 30, 31, 32};
+  const std::vector<TextRunnerToken> unseen{40, 41, 42, 43, 44, 45, 46, 47, 48};
+  const auto acquire = [](TextRunnerPool& pool,
+                          const std::vector<TextRunnerToken>& prompt,
+                          bool capture) {
+    return pool.Acquire(prompt, {}, {}, {}, true, 0, true, true, nullptr, {}, 0,
+                        capture);
+  };
+  {
+    auto runner = std::make_shared<Runner>();
+    TextRunnerPool pool(runner, 1, disk);
+    auto cold = acquire(pool, prefix, false);
+    assert(!cold.cache_hit());
+    Prefill(cold);
+    (void)Generate(cold);
+    const auto cold_commit = cold.Commit();
+    assert(cold_commit.snapshot_bytes == 0 &&
+           cold_commit.disk_queued_bytes == 0);
+    assert(pool.CachedPrefixTokens(prefix, nullptr) == 0);
+    // Nothing was retained in RAM or as an idle live frontier.
+    auto again = acquire(pool, prefix, false);
+    assert(!again.cache_hit() && again.cached_prompt_tokens() == 0);
+    again.Invalidate();
+  }
+  assert(ManagedBytes(directory) == 0);
+  {
+    auto runner = std::make_shared<Runner>();
+    TextRunnerPool pool(runner, 1, disk);
+    // Seed a shared prefix normally (RAM + disk).
+    auto seed = acquire(pool, prefix, true);
+    Prefill(seed);
+    (void)Generate(seed);
+    assert(seed.Commit().disk_queued_bytes > 0);
+    assert(pool.CachedPrefixTokens(prefix, nullptr) == prefix.size());
+
+    // Read-only turns reuse the prefix without capturing their own tails.
+    auto ro_a = acquire(pool, turn_a, false);
+    assert(ro_a.cache_hit() && !ro_a.cache_disk_hit());
+    assert(ro_a.cached_prompt_tokens() == prefix.size());
+    assert(ro_a.ShareCheckpoint(turn_a.size() - 1) == 0);
+    Prefill(ro_a);
+    (void)Generate(ro_a);
+    const auto ro_commit = ro_a.Commit();
+    assert(ro_commit.snapshot_bytes == 0 && ro_commit.disk_queued_bytes == 0);
+    assert(pool.CachedPrefixTokens(turn_a, nullptr) == prefix.size());
+
+    // Subsequent read-only turn still hits the untouched shared prefix.
+    auto ro_b = acquire(pool, turn_b, false);
+    assert(ro_b.cache_hit() && ro_b.cached_prompt_tokens() == prefix.size());
+    ro_b.Invalidate();
+
+    // Cancelling a read-only request also retains nothing.
+    auto cancelled = acquire(pool, unseen, false);
+    Prefill(cancelled);
+    const auto cancel_commit = cancelled.Cancel();
+    assert(cancel_commit.snapshot_bytes == 0 &&
+           cancel_commit.disk_queued_bytes == 0 &&
+           cancel_commit.component_cache);
+    assert(pool.CachedPrefixTokens(unseen, nullptr) == 0);
+  }
+  const auto persisted_bytes = ManagedBytes(directory);
+  assert(persisted_bytes > 0);
+  {
+    // After restart, read-only requests can still restore from disk without
+    // capturing into RAM or queueing new disk writes.
+    auto runner = std::make_shared<Runner>();
+    TextRunnerPool pool(runner, 1, disk);
+    auto disk_reader = acquire(pool, turn_a, false);
+    assert(disk_reader.cache_disk_hit());
+    assert(disk_reader.cached_prompt_tokens() == prefix.size());
+    Prefill(disk_reader);
+    (void)Generate(disk_reader);
+    const auto commit = disk_reader.Commit();
+    assert(commit.snapshot_bytes == 0 && commit.disk_queued_bytes == 0);
+    // The response still reports what the read-only request reused.
+    assert(commit.component_cache &&
+           commit.component_cache->selected == prefix.size() &&
+           commit.component_cache->restored_bytes > 0 &&
+           commit.component_cache->captures == 0);
+    assert(pool.CachedPrefixTokens(turn_a, nullptr) == prefix.size());
+    // Neither the restored prefix nor the new suffix was captured into RAM.
+    auto disk_reader_again = acquire(pool, turn_a, false);
+    assert(disk_reader_again.cache_disk_hit());
+    assert(disk_reader_again.cached_prompt_tokens() == prefix.size());
+    disk_reader_again.Invalidate();
+  }
+  assert(ManagedBytes(directory) == persisted_bytes);
+  std::filesystem::remove_all(directory);
+}
+void UncapturedRequestSkipsPromptCheckpoints() {
+  // The stable boundary plans a prompt checkpoint: a capturing request ends a
+  // prefill pass there and keeps it in RAM and on disk; a read-only one
+  // prefills in one pass and keeps neither.
+  std::vector<TextRunnerToken> prompt(40);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  auto branch = prompt;
+  branch.back() = 999;
+  for (const bool capture : {true, false}) {
+    const TemporaryDirectory temp("gufo-component-uncaptured-prompt-test");
+    const std::filesystem::path directory = temp.path();
+    const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                          .capacity_bytes = 1 << 20,
+                                          .min_checkpoint_step_tokens = 1};
+    {
+      auto runner = std::make_shared<Runner>();
+      TextRunnerPool pool(runner, 2, disk);
+      auto request = pool.Acquire(prompt, {}, {}, {}, true, 35, true, true,
+                                  nullptr, {}, 0, capture);
+      while (!request.prefill_complete())
+        (void)request.Prefill(64);
+      assert(runner->pass_ends == (capture ? std::vector<std::size_t>{35, 40}
+                                           : std::vector<std::size_t>{40}));
+      (void)Generate(request);
+      const auto commit = request.Commit();
+      assert(capture ||
+             (commit.snapshot_bytes == 0 && commit.disk_queued_bytes == 0));
+      assert(pool.CachedPrefixTokens(branch, nullptr) == (capture ? 35 : 0));
+    }
+    assert(capture == (ManagedBytes(directory) > 0));
+    std::filesystem::remove_all(directory);
+  }
+}
+void UncapturedRequestKeepsAnotherConversationsLiveFrontier() {
+  // A read-only side request that replays a conversation must not consume
+  // that conversation's idle live frontier: it would end with no frontier,
+  // and the conversation's next turn would lose its live continuation.
+  auto runner = std::make_shared<Runner>();
+  ComponentTextCache cache(runner, 2, 1 << 22, {});
+  const auto turn = [&](const std::vector<TextRunnerToken>& tokens,
+                        bool capture, ComponentTextCache* in = nullptr) {
+    auto lease = (in ? *in : cache)
+                     .Acquire(tokens, {}, {}, true, 0, true, true, 0, nullptr,
+                              {}, 0, nullptr, capture);
+    const auto live = lease->cache_hit() && !lease->restored_snapshot_bytes();
+    const auto cached = lease->cached_tokens();
+    auto& state = dynamic_cast<State&>(lease->state());
+    const auto tail = std::span(tokens).subspan(cached);
+    runner->adapter->Append(state.slot, tail, tail);
+    (void)lease->Commit({}, {}, tokens);
+    return live ? cached : 0;
+  };
+  std::vector<TextRunnerToken> conversation(12, 7);
+  (void)turn(conversation, true);
+  auto side = conversation;
+  side.push_back(9);
+  (void)turn(side, false);
+  const auto frontier = conversation.size();
+  conversation.push_back(8);
+  assert(turn(conversation, true) == frontier);
+  // With one slot the read-only request takes that frontier cold anyway, so
+  // it continues it in place instead of recomputing it.
+  ComponentTextCache single(runner, 1, 1 << 22, {});
+  (void)turn(conversation, true, &single);
+  side = conversation;
+  side.push_back(9);
+  assert(turn(side, false, &single) == conversation.size());
+}
 void DiskMetadataAllowanceRetiresOlderConversations() {
   // Over the allowance, each publication retires older disk checkpoints
   // instead of filling the ledger, and never itself (#1329).
@@ -4788,6 +4955,59 @@ void RetokenizedAnswerMovesLaterImages() {
     assert(resumed->cached_tokens() == trimmed.size());
     resumed->Invalidate();
   }
+  // Prefill stopped before the request's first image, as a cancel retaining
+  // partial prefill does: the frontier ran no image, so a text-only follow-up
+  // resumes it as it would without the image (#1725).
+  for (const bool image : {false, true}) {
+    ComponentTextCache cache(runner, 1, 0, {}, false, 0, false);
+    const Tokens prefix{1, 2, 20, 21, 50};
+    Tokens full = prefix;
+    full.insert(full.end(), {6, 60, 60, 7});
+    auto lease = cache.Acquire(
+        full, {}, image ? MovableImages::Make({{6, 2, 9}}) : nullptr, true, 0,
+        true);
+    auto& state = dynamic_cast<State&>(lease->state());
+    lease->PreparePrefill(prefix.size());
+    runner->adapter->Append(state.slot, prefix, prefix);
+    (void)lease->Commit({}, {}, prefix);
+    Tokens follow = prefix;
+    follow.push_back(8);
+    auto resumed = cache.Acquire(follow, {}, nullptr, true, 0, true);
+    assert(resumed->cached_tokens() == prefix.size());
+    resumed->Invalidate();
+  }
+  // A re-tokenized prompt ending inside a live frontier, where the frontier's
+  // later image turn began: the retry checkpoint there serves it, whatever
+  // image the frontier ran after it (#1725).
+  for (const bool image : {false, true}) {
+    ComponentTextCache cache(runner, 1, 1 << 22, {});
+    const Tokens split{1, 2, 20, 21, 50, 6}, rest{60, 60, 7};
+    Tokens extended = split;
+    extended.insert(extended.end(), rest.begin(), rest.end());
+    auto lease = cache.Acquire(
+        extended, {}, image ? MovableImages::Make({{6, 2, 9}}) : nullptr, true,
+        0, true);
+    auto& state = dynamic_cast<State&>(lease->state());
+    lease->PreparePrefill(split.size());
+    runner->adapter->Append(state.slot, split, split);
+    assert(lease->TryReserveSnapshot(lease->CaptureBytes(), split.size(), false,
+                                     SnapshotPurpose::kRetry, split));
+    assert(lease->PublishSnapshot(split, lease->Capture(), false));
+    lease->PreparePrefill(extended.size());
+    runner->adapter->Append(state.slot, rest, rest);
+    runner->adapter->Append(state.slot, Tokens{8}, Tokens{8});
+    extended.push_back(8);
+    (void)lease->Commit({}, {}, extended);
+    assert(cache.CachedPrefixTokens(split, nullptr) == split.size());
+    Tokens retry{1, 2, 22, 50, 6};
+    Context context;
+    std::size_t stable = 0;
+    assert(cache.AlignToLiveFrontier(retry, context, stable, 4096, true));
+    assert(retry == split);
+    auto resumed = cache.Acquire(retry, {}, context, true, 0, true);
+    assert(resumed->cached_tokens() == split.size());
+    resumed->Invalidate();
+  }
 }
 // Disk metadata admission is independent of the RAM and disk budgets.
 // Account for a fully committed disk-capture pool without allocating its bytes.
@@ -5353,6 +5573,14 @@ void SharedStateReclaimWaitsForDiskWrites() {
     }
     assert(account->mapped_bytes() == 5 * kPage);
     assert(ledger.ChargeableBytes() == 2 * kPage);
+    assert(cache.PendingPublication(prompt, {}, pending->checkpoint_id));
+    // A lossless reclaim (a read-only request fitting beside a frontier)
+    // skips that frontier even with no wait at all, instead of dropping it
+    // with its write.
+    assert(!cache.ReclaimState(7 * kPage, other, nullptr, {}, true,
+                               static_cast<std::size_t>(-1),
+                               /*lossless=*/true));
+    assert(account->mapped_bytes() == 5 * kPage);
     assert(cache.PendingPublication(prompt, {}, pending->checkpoint_id));
 
     // Once the write has published, the frontier goes too when the whole
@@ -6726,6 +6954,186 @@ void RamBudgetBelowContextWarns() {
         std::to_string(per_token) + " needed_bytes=" + std::to_string(needed)));
   }
 }
+// Continuing a live frontier that already holds over half of the shared state
+// cap reserves only the incremental growth, pins that slot against reclaim and
+// cold assignment until Acquire takes it, releases the pin if cancelled before
+// Acquire, and reclaims the frontier when reuse is disabled (#1673). A
+// read-only request keeps the frontier when anything else can be reclaimed.
+void SharedStateReserveCreditsContinuedFrontier() {
+  constexpr std::size_t kPage = mem::kPageBytes;
+  static constexpr mem::RegionShape kShape{.row_bytes = kPage / 1000,
+                                           .rows = 8000};
+  class SharedRunner final : public Runner {
+  public:
+    mutable std::mutex mutex;
+    mutable std::map<const cache::Slot*, std::shared_ptr<mem::StateAccount>>
+        accounts;
+    TextRunnerDescriptor Descriptor() const override {
+      auto descriptor = Runner::Descriptor();
+      descriptor.max_context = 8000;
+      return descriptor;
+    }
+    std::unique_ptr<TextRunnerState> BindComponentState(
+        cache::Adapter& adapter, cache::Slot& slot) const override {
+      auto state = Runner::BindComponentState(adapter, slot);
+      const std::lock_guard lock(mutex);
+      auto& account = accounts[&slot];
+      if (!account) {
+        account = std::make_shared<mem::StateAccount>();
+        account->AddRegion(kShape, 1, [raw = account.get()](std::size_t rows) {
+          const auto keep = mem::RegionPageBytes(kShape, rows);
+          if (raw->mapped_bytes() > keep)
+            raw->OnUnmap(raw->mapped_bytes() - keep);
+        });
+      }
+      dynamic_cast<State&>(*state).account = account;
+      return state;
+    }
+  };
+
+  auto& ledger = mem::StateLedger::Process();
+  assert(ledger.ChargedBytes() == 0 && ledger.PromiseCap() == 0);
+  ledger.SetPromiseCap(8 * kPage);
+  {
+    auto runner = std::make_shared<SharedRunner>();
+    ComponentTextCache cache(runner, 2, 0, std::nullopt, false, 0, false);
+    assert(cache.shared_state());
+
+    std::vector<TextRunnerToken> turn1(5000);
+    std::iota(turn1.begin(), turn1.end(), 100);
+    {
+      auto claim1 = cache.ReserveState(5 * kPage, turn1, nullptr);
+      assert(claim1);
+      auto lease1 =
+          cache.Acquire(turn1, {}, {}, true, 0, true, false, turn1.size(),
+                        &claim1->reservation, {}, 0, &claim1->pinned_slot);
+      assert(lease1);
+      auto& state1 = dynamic_cast<State&>(lease1->state());
+      runner->adapter->Append(state1.slot, turn1, turn1);
+      assert(state1.account->OnMap(5 * kPage));
+      (void)lease1->Commit(turn1, {}, turn1);
+    }
+    // Idle live frontier holds 5 pages; only 3 pages remain chargeable.
+    assert(ledger.ChargeableBytes() == 3 * kPage);
+
+    std::vector<TextRunnerToken> turn2 = turn1;
+    for (int i = 0; i < 1500; ++i)
+      turn2.push_back(10000 + i);
+    // 7 pages needed total, with 5 already on the frontier, reserves 2 pages.
+    {
+      auto cancelled_claim = cache.ReserveState(7 * kPage, turn2, nullptr);
+      assert(cancelled_claim && cancelled_claim->pinned_slot);
+      assert(cancelled_claim->reservation.bytes() == 2 * kPage);
+      assert(ledger.ChargeableBytes() == kPage);
+      // While pinned, neither ReclaimableStateBytes nor ReclaimState for
+      // another prompt may touch the frontier.
+      std::vector<TextRunnerToken> cold(4000, 99);
+      assert(cache.ReclaimableStateBytes() == 0);
+      assert(!cache.ReclaimState(4 * kPage, cold, nullptr));
+      // Dropping the ticket (as on pre-Acquire cancellation) unpins the slot
+      // and returns the incremental 2 pages.
+    }
+    assert(ledger.ChargeableBytes() == 3 * kPage);
+    assert(cache.ReclaimableStateBytes() == 5 * kPage);
+
+    // Admitting turn2 reuses the 5,000-token live frontier without reclaiming.
+    auto claim2 = cache.ReserveState(7 * kPage, turn2, nullptr);
+    assert(claim2 && claim2->pinned_slot);
+    // A concurrent short cold acquire while turn2's ticket is pinned takes the
+    // second slot instead of stealing slot 0.
+    {
+      std::vector<TextRunnerToken> short_cold{777, 778};
+      auto side_claim = cache.ReserveState(kPage, short_cold, nullptr);
+      assert(side_claim && !side_claim->pinned_slot);
+      auto side_lease = cache.Acquire(
+          short_cold, {}, {}, true, 0, true, false, short_cold.size(),
+          &side_claim->reservation, {}, 0, &side_claim->pinned_slot);
+      assert(side_lease && side_lease->cached_tokens() == 0);
+      (void)side_lease->Commit(short_cold, {}, short_cold);
+    }
+    auto lease2 =
+        cache.Acquire(turn2, {}, {}, true, 0, true, false, 7000,
+                      &claim2->reservation, {}, 0, &claim2->pinned_slot);
+    assert(lease2 && lease2->cached_tokens() == turn1.size());
+    auto& state2 = dynamic_cast<State&>(lease2->state());
+    assert(state2.account->charged_bytes() == 7 * kPage);
+    const std::span<const TextRunnerToken> tail(turn2.data() + turn1.size(),
+                                                turn2.size() - turn1.size());
+    runner->adapter->Append(state2.slot, tail, turn2);
+    assert(state2.account->OnMap(2 * kPage));
+    (void)lease2->Commit(turn2, {}, turn2);
+    lease2.reset();
+
+    // With reuse=false on the same prefix, ReserveState does not protect the
+    // unused frontier and reclaims it so the 7-page uncached request fits.
+    auto uncached_claim =
+        cache.ReserveState(7 * kPage, turn2, nullptr, {}, /*reuse=*/false);
+    assert(uncached_claim && !uncached_claim->pinned_slot);
+    auto uncached_lease = cache.Acquire(
+        turn2, {}, {}, /*reuse=*/false, 0, true, false, 7000,
+        &uncached_claim->reservation, {}, 0, &uncached_claim->pinned_slot);
+    assert(uncached_lease && uncached_lease->cached_tokens() == 0);
+  }
+  assert(ledger.ChargedBytes() == 0);
+  // A read-only request keeps no frontier when it ends. It first fits beside
+  // the frontier it matches by reclaiming another idle session, so that
+  // frontier survives. With nothing else to reclaim it is credited with the
+  // pinned frontier instead of waiting for state that never frees.
+  {
+    auto runner = std::make_shared<SharedRunner>();
+    ComponentTextCache cache(runner, 2, 0, std::nullopt, false, 0, false);
+    const auto commit = [&](const std::vector<TextRunnerToken>& tokens,
+                            std::size_t pages) {
+      auto claim = cache.ReserveState(pages * kPage, tokens, nullptr);
+      assert(claim && !claim->pinned_slot);
+      auto lease =
+          cache.Acquire(tokens, {}, {}, true, 0, true, false, tokens.size(),
+                        &claim->reservation, {}, 0, &claim->pinned_slot);
+      assert(lease && lease->cached_tokens() == 0);
+      auto& state = dynamic_cast<State&>(lease->state());
+      runner->adapter->Append(state.slot, tokens, tokens);
+      assert(state.account->OnMap(pages * kPage));
+      (void)lease->Commit(tokens, {}, tokens);
+    };
+    // The other session is older, so cold selection takes its slot.
+    commit(std::vector<TextRunnerToken>(2000, 55), 4);
+    std::vector<TextRunnerToken> conversation(2000);
+    std::iota(conversation.begin(), conversation.end(), 100);
+    commit(conversation, 2);
+    assert(ledger.ChargeableBytes() == 2 * kPage);
+
+    auto side = conversation;
+    side.push_back(42);
+    constexpr auto kAllStable = static_cast<std::size_t>(-1);
+    {
+      auto claim = cache.ReserveState(3 * kPage, side, nullptr, {}, true,
+                                      kAllStable, /*capture=*/false);
+      assert(claim && !claim->pinned_slot);
+      assert(claim->reservation.bytes() == 3 * kPage);
+      auto lease = cache.Acquire(side, {}, {}, true, 0, true, false,
+                                 side.size(), &claim->reservation, {}, 0,
+                                 &claim->pinned_slot, /*capture=*/false);
+      assert(lease && lease->cached_tokens() == 0);
+      (void)lease->Commit(side, {}, side);
+    }
+    {
+      auto claim = cache.ReserveState(7 * kPage, side, nullptr, {}, true,
+                                      kAllStable, /*capture=*/false);
+      assert(claim && claim->pinned_slot);
+      assert(claim->reservation.bytes() == 5 * kPage);
+    }
+    // The conversation's next turn still continues its live frontier.
+    auto next = conversation;
+    next.push_back(43);
+    auto claim = cache.ReserveState(3 * kPage, next, nullptr);
+    assert(claim);
+    auto lease = cache.Acquire(next, {}, {}, true, 0, true, false, next.size(),
+                               &claim->reservation, {}, 0, &claim->pinned_slot);
+    assert(lease && lease->cached_tokens() == conversation.size());
+  }
+  assert(ledger.ChargedBytes() == 0);
+  ledger.SetPromiseCap(0);
+}
 int main() {
   TransferProviderCompatibility();
   SharedStateReclaimWaitsForDiskWrites();
@@ -6796,6 +7204,9 @@ int main() {
   LoweredDiskBudgetEvictsOldestAtStartup();
   UnpersistedRequestStaysOffDisk();
   UnpersistedOverRamCaptureIsRefused();
+  UncapturedRequestReusesWithoutCapturing();
+  UncapturedRequestSkipsPromptCheckpoints();
+  UncapturedRequestKeepsAnotherConversationsLiveFrontier();
   OrphansLeaveBeforeCheckpoints();
   StagingIsInternal();
   WarmDiskReadsOnlyDiskCheckpoints();
@@ -6831,4 +7242,5 @@ int main() {
   HostBelowReserveRefusesUnlessRamCacheOff();
   TrimmedRamBudgetIsReported();
   RamCacheOffRefusesCapturesWithinTheDiskStep();
+  SharedStateReserveCreditsContinuedFrontier();
 }

@@ -110,7 +110,7 @@ the same distribution.
   [Qwen3.8 Flash-Next](models/qwen3.8-flash-next.md),
   [Inkling 2 Mini](models/inkling-2-mini.md)), `mtp`
   ([Qwen3.8 Flash-Next](models/qwen3.8-flash-next.md); DFlash2 is faster), `dspark`
-  ([DeepSeek V4 Flash](models/deepseek-v4-flash.md)).
+  ([DeepSeek V4.1 Flash](models/deepseek-v4.1-flash.md)).
 - `--dflash-model`, `--mtp-model`, `--dspark-model`: the draft file. Without
   `--speculative`, `--dspark-model` selects `dspark`, else `--dflash-model`
   selects `dflash2`.
@@ -123,7 +123,7 @@ the same distribution.
 | --- | --- | --- |
 | `--prefill-chunk` | ignored | Deprecated and ignored; it will be removed. A prompt beside decoding requests is split by layers, so they keep decoding. |
 | `--max-pending` | 16 | Requests waiting for a session. `0` turns the queue off: when every session is busy, a request gets `429` at once, so a router can fail over. |
-| `--max-pending-per-client` | `--max-pending` | Waiting requests per client IP. At most `--max-pending`; `0` lets a client run only on a free session. |
+| `--max-pending-per-client` | `--max-pending` | Waiting requests per client IP. At most `--max-pending`; `0` lets a client run only on a free session. Behind a reverse proxy on the same host, the client is the address the proxy appends to `X-Forwarded-For`; a local forwarder that passes the header through unchanged, such as `ssh -L` or socat, lets clients choose it. |
 | `--request-timeout-ms` | off | Cancel a request after this long, waiting included. |
 | `--stall-timeout-ms` | off | Exit as `device_lost` when generation stops progressing, so a supervisor restarts the server. At least 60000. |
 | `--max-output-bytes` | 1 MiB | Largest response. |
@@ -185,6 +185,29 @@ to one of: `request_timeout`, `invalid_request`, `resolve_failed`,
 
 `gufo eval` uses [proxies and certificates](#proxies-and-certificates) as the
 other commands do.
+
+## Cleaning model files
+
+`gufo model clean` lists what in the [model directory](install.md#model-files)
+no installed model needs: unused files, partial downloads and leftovers of
+interrupted installs. It deletes nothing until you add `--delete`, and even then
+it leaves to you any entry `gufo model` did not write, such as weights you
+copied there. Hidden entries are neither listed nor deleted.
+
+```sh
+gufo model clean                               # list
+gufo model clean --keep qwen3-asr              # also list every other installed model
+gufo model clean --keep qwen3-asr --delete     # delete what that lists
+```
+
+`--keep ID` takes an installed model or one an extension offers; repeat it for
+each model. An ID that is neither makes the command fail without deleting
+anything.
+
+> **Warning:** `--delete` with `--keep` removes every installed model you did
+> not name. The [scheduled NixOS sync](install.md#scheduled-models-on-nixos)
+> does the same with `clean = true;`. Give it its own model directory if people
+> or other tools install models there.
 
 ## Proxies and certificates
 
