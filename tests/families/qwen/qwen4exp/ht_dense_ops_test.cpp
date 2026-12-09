@@ -478,6 +478,25 @@ void Q8DecodeCase(const std::vector<Mat*>& parts, const char* role) {
     for (int j = 2; j < 34; ++j) {
       const int dq =
           static_cast<std::int8_t>(g[j]) - static_cast<std::int8_t>(r[j]);
+      if (dq != 0 && codes_off < 6) {
+        // The first mismatches in full, to tell the two roundings apart.
+        float amax = 0.0F;
+        for (int k = 0; k < 32; ++k) {
+          _Float16 hk;
+          std::memcpy(&hk, &half[b * 32 + k], 2);
+          amax = std::max(amax, std::fabs(static_cast<float>(hk)));
+        }
+        _Float16 hx;
+        std::memcpy(&hx, &half[b * 32 + (j - 2)], 2);
+        const float x = static_cast<float>(hx);
+        const float d = amax / 127.0F;
+        std::printf(
+            "MISMATCH %s block %zu j %d: x %.9g (bits %04x) amax %.9g "
+            "d %.9g x/d %.9g x*(1/d) %.9g gpu %d host %d\n",
+            role, b, j - 2, x, half[b * 32 + (j - 2)], amax, d, x / d,
+            x * (1.0F / d), static_cast<std::int8_t>(g[j]),
+            static_cast<std::int8_t>(r[j]));
+      }
       codes_off += dq != 0;
       within = within && dq >= -1 && dq <= 1;
     }
