@@ -1,3 +1,6 @@
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 
@@ -1987,6 +1990,44 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                         ? " (MTP layer)"
                         : " (layer " + std::to_string(index) + ")";
     return false;
+  }
+  // Measurement only (GUFO_MOE_DUMP=file, GUFO_MOE_DUMP_LAYERS=a,b,..):
+  // appends each listed layer's routed-expert input rows and their expert
+  // ids: int32 layer, n_tokens, hidden, used; f32 x[n_tokens][hidden];
+  // int32 ids[n_tokens][used].
+  if (static const char* dump = std::getenv("GUFO_MOE_DUMP"); dump != nullptr)
+      [[unlikely]] {
+    const auto index = static_cast<std::int32_t>(LayerHandle(l).index());
+    const char* layers = std::getenv("GUFO_MOE_DUMP_LAYERS");
+    bool wanted = layers == nullptr;
+    for (const char* p = layers; p != nullptr && *p != '\0';) {
+      char* end = nullptr;
+      if (std::strtol(p, &end, 10) == index && end != p)
+        wanted = true;
+      p = *end == ',' ? end + 1 : end;
+      if (end == p && *p != '\0')
+        break;
+    }
+    if (wanted && hipStreamSynchronize(stream_) == hipSuccess) {
+      std::vector<float> rows(static_cast<std::size_t>(n_tokens) *
+                              c.hidden_size);
+      std::vector<std::int32_t> ids(slots);
+      if (hipMemcpy(rows.data(), x, rows.size() * sizeof(float),
+                    hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(ids.data(), s_.ids, ids.size() * sizeof(std::int32_t),
+                    hipMemcpyDeviceToHost) == hipSuccess) {
+        if (std::FILE* f = std::fopen(dump, "ab")) {
+          const std::int32_t head[4] = {
+              index, static_cast<std::int32_t>(n_tokens),
+              static_cast<std::int32_t>(c.hidden_size),
+              static_cast<std::int32_t>(used)};
+          std::fwrite(head, sizeof(head), 1, f);
+          std::fwrite(rows.data(), sizeof(float), rows.size(), f);
+          std::fwrite(ids.data(), sizeof(std::int32_t), ids.size(), f);
+          std::fclose(f);
+        }
+      }
+    }
   }
   // Tiled batches take the WMMA route: assignments compacted by expert
   // into 16-row padded buckets, token rows narrowed to F16 once, then the
