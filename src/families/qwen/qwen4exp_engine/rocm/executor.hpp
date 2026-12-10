@@ -731,6 +731,15 @@ public:
   [[nodiscard]] std::size_t WidePassBytes() const noexcept {
     return scratch_arena_ ? scratch_arena_->transient_bytes() : 0;
   }
+  /// Bytes of the wide scratch kept mapped between prompts (not while a wide
+  /// pass runs). Session capacity counts them as free: a session's K/V
+  /// mapping returns them when it needs the pages (KeepWideOr).
+  [[nodiscard]] std::size_t KeptWideBytes() const noexcept {
+    return scratch_arena_ && scratch_arena_->transient_mapped() &&
+                   !wide_pass_running_
+               ? scratch_arena_->transient_bytes()
+               : 0;
+  }
   /// Maps the wide pass scratch when the host can spare it: free 2 MiB
   /// blocks above the host floor and room in the device heap after the
   /// state promised to sessions. It never evicts the RAM cache or waits.

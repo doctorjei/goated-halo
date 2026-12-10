@@ -519,6 +519,10 @@ std::size_t Model::DeferredScratchBytes() const {
   return executor_->DeferredScratchBytes();
 }
 
+std::size_t Model::KeptWideBytes() const {
+  return executor_->KeptWideBytes();
+}
+
 std::size_t Model::SelectScoreBytes() const {
   return executor_->SelectScoreBytes();
 }
