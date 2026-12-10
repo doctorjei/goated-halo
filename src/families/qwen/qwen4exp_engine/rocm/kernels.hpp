@@ -26,13 +26,9 @@ namespace gufo::models::qwen4exp::rocm {
 
 /// GUFO_PRECISION=exact selects the exact kernels instead of the default
 /// (`fp16`) faster ones whose results differ within tolerance: indexer scoring
-/// on the matrix cores (SelectBlocks), the chunked gated delta rule for prompt
-/// passes (GatedDeltaNet), whose bytes also depend on how a prompt is split
-/// on the matrix cores (SelectBlocks), the chunked gated delta rule for prompt
-/// passes (GatedDeltaNet), whose bytes also depend on how a prompt is split
-/// into passes, and the f16 outputs of the I4R128 prompt down projection
-/// (I4rDown), which also rotate each slot's output so the combine runs the MoE
-/// epilogue. Read once.
+/// on the matrix cores (SelectBlocks) and the f16 outputs of the I4R128 prompt
+/// down projection (I4rDown), which also rotate each slot's output so the
+/// combine runs the MoE epilogue. Read once.
 inline bool ExactNumerics() {
   static const bool exact = [] {
     const char* v = std::getenv("GUFO_PRECISION");
