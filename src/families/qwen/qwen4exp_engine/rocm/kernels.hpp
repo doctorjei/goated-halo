@@ -639,7 +639,8 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
 /// override it), for the KV cache quality preview (KvPreview); 0 bits when
 /// unset. Read once. q<bits>: uniform codes, n = IQ4_NL's nonlinear levels
 /// (4 bits only), r = rotated. tq<bits> (2..4): TurboQuant-style, rotated,
-/// one scale per 256 values (their RMS) and Gaussian Lloyd-Max levels.
+/// one scale per 256 values (their RMS) and Gaussian Lloyd-Max levels; tq8
+/// is rotated with one scale per 256 values and uniform levels (q8r,g256).
 /// id: no rounding (idr: rotation only). Options: b32|b64|b128|b256 rotation
 /// block; g32|g64|g128|g256 values per scale; f = all 2^bits levels (q4_0
 /// style, the extreme on -2^(bits-1)); s<N> sign seed (0 = the fixed
@@ -669,9 +670,10 @@ inline KvPreviewMode ParseKvPreview(const char* v) {
     m.bits = 16;
     m.rotate = head.size() == 3;
   } else if (head.size() == 3 && head[0] == 't' && head[1] == 'q' &&
-             head[2] >= '2' && head[2] <= '4') {
+             ((head[2] >= '2' && head[2] <= '4') || head[2] == '8')) {
     m.bits = head[2] - '0';
-    m.rotate = m.gaussian = true;
+    m.rotate = true;
+    m.gaussian = m.bits <= 4;  // tq8: uniform levels, per-vector scale
     m.group = 256;
   } else if (head.size() >= 2 && head[0] == 'q' && head[1] >= '2' &&
              head[1] <= '8') {
