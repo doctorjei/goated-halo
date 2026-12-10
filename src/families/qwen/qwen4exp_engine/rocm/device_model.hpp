@@ -206,6 +206,12 @@ public:
       return draft_source_bytes_ / draft_source_.rows;
     return output_.rows == 0 ? 0 : output_bytes_ / output_.rows;
   }
+  /// A Q8_0 copy of `src` (BF16, F16 or F32 rows, cols a multiple of 32),
+  /// owned by this model: ggml's quantize_row_q8_0 per 32 values. For drafters
+  /// that read the trunk's tables as Q8_0 (DFlash2) when the GGUF stores them
+  /// otherwise. Costs the copy's size in device memory.
+  [[nodiscard]] bool Q8_0Copy(const DeviceTensor& src, DeviceTensor* out,
+                              std::string* error_msg);
   /// Drafts copy rows of `head` (a GGUF matrix equal to output(), owned by
   /// the caller) instead of output(). Before SetDraftVocab.
   [[nodiscard]] bool UseDraftSource(const DeviceTensor& head,

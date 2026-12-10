@@ -997,6 +997,112 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
   return true;
 }
 
+namespace {
+
+// IEEE half from float, round to nearest even (host side).
+std::uint16_t FloatToHalfBits(float f) noexcept {
+  std::uint32_t x = 0;
+  std::memcpy(&x, &f, sizeof(x));
+  const std::uint32_t sign = (x >> 16) & 0x8000U;
+  std::uint32_t mag = x & 0x7FFFFFFFU;
+  if (mag >= 0x7F800000U)  // inf or nan
+    return static_cast<std::uint16_t>(sign | 0x7C00U |
+                                      (mag > 0x7F800000U ? 0x200U : 0U));
+  if (mag >= 0x477FF000U)  // rounds past the largest half
+    return static_cast<std::uint16_t>(sign | 0x7C00U);
+  if (mag < 0x38800000U) {  // subnormal or zero
+    float a = 0.0F;
+    std::memcpy(&a, &mag, sizeof(a));
+    return static_cast<std::uint16_t>(
+        sign | static_cast<std::uint32_t>(std::nearbyint(a * 0x1p24F)));
+  }
+  const std::uint32_t round = 0xFFFU + ((mag >> 13) & 1U);
+  return static_cast<std::uint16_t>(sign | ((mag + round - 0x38000000U) >> 13));
+}
+
+}  // namespace
+
+bool DeviceModel::Q8_0Copy(const DeviceTensor& src, DeviceTensor* out,
+                           std::string* error_msg) {
+  const auto fail = [&](const char* what) {
+    if (error_msg != nullptr)
+      *error_msg = what;
+    return false;
+  };
+  std::size_t elem = 0;
+  switch (src.type) {
+    case core::GgmlType::kBF16:
+    case core::GgmlType::kF16:
+      elem = 2;
+      break;
+    case core::GgmlType::kF32:
+      elem = 4;
+      break;
+    default:
+      return fail("Q8_0 copy needs BF16, F16 or F32 rows");
+  }
+  if (src.empty() || src.experts != 1 || src.cols % 32 != 0)
+    return fail("Q8_0 copy needs a row matrix with 32-value blocks");
+  const std::size_t q8_row = std::size_t{src.cols} / 32 * 34;
+  const std::size_t bytes = q8_row * src.rows;
+  void* dst = nullptr;
+  if (hipMalloc(&dst, bytes) != hipSuccess)
+    return fail("device allocation failed for the Q8_0 copy");
+  allocations_.push_back(dst);
+  bytes_ += bytes;
+  constexpr std::size_t kRowsPerChunk = 4096;
+  std::vector<std::uint8_t> in(kRowsPerChunk * src.cols * elem);
+  std::vector<std::uint8_t> q8(kRowsPerChunk * q8_row);
+  std::vector<float> row(src.cols);
+  for (std::size_t r0 = 0; r0 < src.rows; r0 += kRowsPerChunk) {
+    const std::size_t n = std::min<std::size_t>(kRowsPerChunk, src.rows - r0);
+    if (hipMemcpy(in.data(),
+                  static_cast<const std::uint8_t*>(src.data) +
+                      r0 * src.cols * elem,
+                  n * src.cols * elem, hipMemcpyDeviceToHost) != hipSuccess)
+      return fail("reading rows for the Q8_0 copy failed");
+    for (std::size_t r = 0; r < n; ++r) {
+      const std::uint8_t* p = in.data() + r * src.cols * elem;
+      for (std::size_t i = 0; i < src.cols; ++i) {
+        if (src.type == core::GgmlType::kF32) {
+          std::memcpy(&row[i], p + i * 4, 4);
+        } else {
+          std::uint16_t h = 0;
+          std::memcpy(&h, p + i * 2, 2);
+          if (src.type == core::GgmlType::kBF16) {
+            const std::uint32_t b = std::uint32_t{h} << 16;
+            std::memcpy(&row[i], &b, 4);
+          } else {
+            row[i] = gufo::quant::Fp16ToFloat(h);
+          }
+        }
+      }
+      std::uint8_t* o = q8.data() + r * q8_row;
+      for (std::size_t b = 0; b < src.cols / 32; ++b) {
+        float amax = 0.0F;
+        for (std::size_t i = 0; i < 32; ++i)
+          amax = std::max(amax, std::abs(row[b * 32 + i]));
+        const float d = amax / 127.0F;
+        const float id = d != 0.0F ? 1.0F / d : 0.0F;
+        const std::uint16_t dh = FloatToHalfBits(d);
+        std::memcpy(o + b * 34, &dh, 2);
+        for (std::size_t i = 0; i < 32; ++i)
+          o[b * 34 + 2 + i] = static_cast<std::uint8_t>(
+              static_cast<std::int8_t>(std::round(row[b * 32 + i] * id)));
+      }
+    }
+    if (hipMemcpy(static_cast<std::uint8_t*>(dst) + r0 * q8_row, q8.data(),
+                  n * q8_row, hipMemcpyHostToDevice) != hipSuccess)
+      return fail("uploading the Q8_0 copy failed");
+  }
+  *out = src;
+  out->data = dst;
+  out->type = core::GgmlType::kQ8_0;
+  out->format_state = nullptr;
+  out->f16_projection = false;
+  return true;
+}
+
 bool DeviceModel::UseDraftSource(const DeviceTensor& head,
                                  std::string* error_msg) {
   TensorRef ref;
