@@ -381,7 +381,7 @@ public:
     bool bf16_prefill_residual{false};
     /// Spend extra memory for speed at very long contexts
     /// (`--long-context-memory`): the indexer selection score buffer may
-    /// grow to 512 MiB instead of 128 MiB.
+    /// grow to 512 MiB instead of 20 MiB.
     bool long_context_memory{false};
   };
 

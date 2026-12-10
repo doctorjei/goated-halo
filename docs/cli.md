@@ -79,7 +79,7 @@ These server options work with every modality:
   longest prompt as `max_prompt_tokens`.
 - `--long-context-memory` (server only): spend extra memory for speed at very
   long contexts. With Qwen3.8 Flash-Next and Qwen4 35B-A3B, the buffer that
-  scores which earlier tokens attention reads grows from 128 MiB to at most
+  scores which earlier tokens attention reads grows from 20 MiB to at most
   512 MiB (512 bytes per context token); see
   [server defaults](internal/server.md) for the measured effect.
 
