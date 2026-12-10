@@ -184,6 +184,9 @@ public:
   [[nodiscard]] std::size_t DemandMappedBytes(core::SessionMode mode,
                                               std::uint32_t context) const;
   [[nodiscard]] std::size_t DeferredScratchBytes() const;
+  /// Wide scratch kept mapped between prompts; free for sessions
+  /// (Executor::KeptWideBytes).
+  [[nodiscard]] std::size_t KeptWideBytes() const;
   /// Bytes of the indexer selection score buffer (Executor::SelectScoreBytes).
   [[nodiscard]] std::size_t SelectScoreBytes() const;
   /// Caps wide copy verification (Executor::LimitCopyRows); call before any

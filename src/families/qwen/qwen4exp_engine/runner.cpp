@@ -400,8 +400,9 @@ public:
     std::optional<std::size_t> capacity;
     if (const auto memory = gufo::hip::QueryAdmissionMemory()) {
       const auto deferred = model_->DeferredScratchBytes();
-      capacity =
-          memory->free_bytes > deferred ? memory->free_bytes - deferred : 0;
+      // The kept wide scratch yields to session state, so it counts as free.
+      const auto free_bytes = memory->free_bytes + model_->KeptWideBytes();
+      capacity = free_bytes > deferred ? free_bytes - deferred : 0;
       gufo::hip::LogStateCapacity(*memory, *capacity, session_bytes, deferred);
     }
     // Admission charges complete snapshot payloads. Flash-Next can retain
@@ -977,6 +978,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   if (std::size_t free_bytes = 0, total_bytes = 0;
       (use_mtp || use_dflash) &&
       mem::MemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
+    free_bytes += model->KeptWideBytes();  // yields to session state
     const std::size_t sessions =
         std::max<std::size_t>(options.session_count, 1);
     const auto mode = gufo::core::SessionMode::kSpeculative;
