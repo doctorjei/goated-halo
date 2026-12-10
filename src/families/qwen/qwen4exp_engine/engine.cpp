@@ -267,7 +267,13 @@ std::shared_ptr<Model> Model::Load(
     }
   }
   if (!options.dflash_model_path.empty()) {
-    const auto& embd = m->device_->token_embd();
+    // DFlash2 reads the trunk's token embedding and output head as Q8_0.
+    // A GGUF that stores the embedding otherwise (BF16 here) gets a Q8_0
+    // copy for the drafter only; the trunk keeps its own table.
+    rocm::DeviceTensor embd = m->device_->token_embd();
+    if (embd.type != core::GgmlType::kQ8_0 &&
+        !m->device_->Q8_0Copy(embd, &embd, error_msg))
+      return nullptr;
     const auto& head = m->device_->output();
     if (embd.type != core::GgmlType::kQ8_0 ||
         head.type != core::GgmlType::kQ8_0 || head.format_state != nullptr ||
