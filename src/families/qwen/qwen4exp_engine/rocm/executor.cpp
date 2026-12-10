@@ -776,16 +776,13 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->indexer_fused_state_ =
       Alloc<std::uint8_t>(a, IndexerFusedStateBytes(), error_msg);
   e->mask_words_ = c.SparseMaskWords(e->context_capacity_);
-  // Up to 512 query rows of selection scores per chunk, within 128 MiB, or
-  // 512 MiB with long_context_memory: each chunk re-reads every indexer block
-  // key, so deep contexts need wide chunks. A 20 MiB cap left ~23-row chunks
-  // at 889K tokens (selection 36 % of a warm turn); 128 MiB made a 12.5K-token
-  // warm turn at 758K 4.1 % faster (0.938 -> 0.900 ms per new token; 512 MiB:
-  // 0.889). Captured verification still needs all its rows at the maximum
+  // Keep score/selection traffic near the device cache size (5M floats,
+  // 20 MiB) unless long_context_memory allows 512 MiB for wide chunks at deep
+  // contexts. Captured verification still needs all its rows at the maximum
   // context.
   const std::size_t score_stride = std::size_t{e->mask_words_} * 32;
-  const std::size_t score_cap =
-      std::size_t{1024} * 1024 * (e->options_.long_context_memory ? 128 : 32);
+  const std::size_t score_cap = std::size_t{1024} * 1024 *
+                                (e->options_.long_context_memory ? 128 : 5);
   e->select_score_floats_ = std::max(kVecBatch * score_stride,
                                      std::min(score_cap, 512 * score_stride));
   s.scores = f32(e->select_score_floats_);
