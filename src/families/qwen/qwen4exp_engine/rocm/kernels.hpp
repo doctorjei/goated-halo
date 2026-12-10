@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <gufo/ext/sampling.hpp>
 #include <string>
@@ -661,7 +662,7 @@ struct KvPreviewMode {
 };
 inline KvPreviewMode ParseKvPreview(const char* v) {
   KvPreviewMode m;
-  if (v == nullptr)
+  if (v == nullptr || v[0] == '\0')
     return m;
   const std::string_view s(v);
   const std::size_t comma = s.find(',');
@@ -682,28 +683,47 @@ inline KvPreviewMode ParseKvPreview(const char* v) {
     const std::size_t r = m.nonlinear ? 3 : 2;
     m.rotate = head.size() > r && head[r] == 'r';
   } else {
-    return {};
+    std::fprintf(stderr, "GUFO_KV_PREVIEW: cannot parse '%s'\n", v);
+    std::abort();
   }
+  // A string that does not parse stops the run: silently previewing nothing
+  // would pass for a quantized-cache result.
+  const auto bad = [v] {
+    std::fprintf(stderr, "GUFO_KV_PREVIEW: cannot parse '%s'\n", v);
+    std::abort();
+  };
+  const auto number = [&](const char* p, char end) {
+    char* stop = nullptr;
+    const long n = std::strtol(p, &stop, 10);
+    if (stop == p || *stop != end)
+      bad();
+    return static_cast<int>(n);
+  };
   for (std::size_t at = comma; at != std::string_view::npos;) {
     const std::size_t next = s.find(',', at + 1);
     const std::string opt(s.substr(at + 1, next - at - 1));
-    const int n = opt.size() > 1 ? std::atoi(opt.c_str() + 1) : 0;
-    const bool pow2 = n == 32 || n == 64 || n == 128 || n == 256;
-    if (opt[0] == 'b' && pow2)
-      m.block = n;
-    else if (opt[0] == 'g' && pow2)
-      m.group = n;
-    else if (opt == "f")
+    if (opt.empty())
+      bad();
+    const char* p = opt.c_str() + 1;
+    if (opt[0] == 'b' || opt[0] == 'g') {
+      const int n = number(p, '\0');
+      if (n != 32 && n != 64 && n != 128 && n != 256)
+        bad();
+      (opt[0] == 'b' ? m.block : m.group) = n;
+    } else if (opt == "f" && !m.gaussian && !m.nonlinear) {
       m.full = true;
-    else if (opt == "l")
+    } else if (opt == "l") {
       m.per_layer = true;
-    else if (opt[0] == 's')
-      m.seed = static_cast<unsigned>(std::strtoul(opt.c_str() + 1, nullptr, 10));
-    else if (opt[0] == 'y' && opt.find('-') != std::string::npos) {
-      m.layer_lo = n;
-      m.layer_hi = std::atoi(opt.c_str() + opt.find('-') + 1);
-    } else
-      return {};  // an unknown option disables the preview rather than guess
+    } else if (opt[0] == 's') {
+      m.seed = static_cast<unsigned>(number(p, '\0'));
+    } else if (opt[0] == 'y') {
+      m.layer_lo = number(p, '-');
+      m.layer_hi = number(opt.c_str() + opt.find('-', 2) + 1, '\0');
+      if (m.layer_lo < 0 || m.layer_lo > m.layer_hi)
+        bad();
+    } else {
+      bad();
+    }
     at = next;
   }
   return m;

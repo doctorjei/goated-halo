@@ -194,8 +194,8 @@ __global__ void StoreKvKernel(const float* src, __half* cache,
 // levels of a unit Gaussian. 16 bits only rotates. grid (n_tokens,
 // row_dim / 256), 256 threads.
 __global__ void KvPreviewKernel(__half* cache, std::uint32_t row_dim,
-                                const std::uint32_t* start_pos,
-                                KvPreviewMode m, unsigned seed) {
+                                const std::uint32_t* start_pos, KvPreviewMode m,
+                                unsigned seed) {
   constexpr int kD = 256;
   __shared__ float v[kD];
   __shared__ unsigned amax[kD / 32];
@@ -224,8 +224,8 @@ __global__ void KvPreviewKernel(__half* cache, std::uint32_t row_dim,
   }
   __syncthreads();
   // 1 / sqrt(block), exact for 64 and 256 as before.
-  const float norm = m.block == 256  ? 0.0625F
-                     : m.block == 64 ? 0.125F
+  const float norm = m.block == 256   ? 0.0625F
+                     : m.block == 64  ? 0.125F
                      : m.block == 128 ? 0.088388347648318441F
                                       : 0.17677669529663688F;
   const auto fwht = [&] {
@@ -246,8 +246,13 @@ __global__ void KvPreviewKernel(__half* cache, std::uint32_t row_dim,
   if (m.bits < 16) {
     const int g = i / m.group;
     atomicMax(&amax[g], __float_as_uint(fabsf(v[i])));
-    if (m.gaussian)
-      atomicAdd(&sumsq[g], v[i] * v[i]);
+    if (m.gaussian && i % m.group == 0) {
+      // A fixed summation order, so runs repeat bit for bit.
+      float t = 0.0F;
+      for (int k = 0; k < m.group; ++k)
+        t += v[i + k] * v[i + k];
+      sumsq[g] = t;
+    }
     __syncthreads();
     if (fabsf(v[i]) == __uint_as_float(amax[g]))
       extreme[g] = v[i];
@@ -261,8 +266,8 @@ __global__ void KvPreviewKernel(__half* cache, std::uint32_t row_dim,
                                 1.2562F, 1.6181F, 2.0690F, 2.7326F};
       const float* levels = m.bits == 2 ? kL2 : m.bits == 3 ? kL3 : kL4;
       const int n = 1 << (m.bits - 1);
-      const float d = __half2float(__float2half(
-          sqrtf(sumsq[g] / static_cast<float>(m.group))));
+      const float d = __half2float(
+          __float2half(sqrtf(sumsq[g] / static_cast<float>(m.group))));
       if (d > 0.0F) {
         const float x = fabsf(v[i]) / d;
         float best = levels[0];
