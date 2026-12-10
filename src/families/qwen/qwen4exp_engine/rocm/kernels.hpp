@@ -633,23 +633,34 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
 
 /// Stores f32 rows into the f16 cache at positions start_pos + t:
 /// cache[(start_pos + t)][row_dim].
-/// GUFO_KV_PREVIEW=q8|q4|q4r|q3r|...: bits (and r = rotated) for the KV
-/// cache quality preview (KvPreview); 0 bits when unset. Read once.
+/// GUFO_KV_PREVIEW=q8|q4|q4r|q3r|... (both caches), or GUFO_KV_PREVIEW_K and
+/// GUFO_KV_PREVIEW_V for one each (they override it): bits, r = rotated, for
+/// the KV cache quality preview (KvPreview); 0 bits when unset. Read once.
 struct KvPreviewMode {
   int bits{0};
   bool rotate{false};
 };
-inline KvPreviewMode KvPreviewFromEnv() {
-  static const KvPreviewMode mode = [] {
-    KvPreviewMode m;
-    const char* v = std::getenv("GUFO_KV_PREVIEW");
-    if (v != nullptr && v[0] == 'q' && v[1] >= '2' && v[1] <= '8') {
-      m.bits = v[1] - '0';
-      m.rotate = v[2] == 'r';
-    }
-    return m;
+inline KvPreviewMode ParseKvPreview(const char* v) {
+  KvPreviewMode m;
+  if (v != nullptr && v[0] == 'q' && v[1] >= '2' && v[1] <= '8') {
+    m.bits = v[1] - '0';
+    m.rotate = v[2] == 'r';
+  }
+  return m;
+}
+/// The preview of the key (`value` false) or value cache.
+inline KvPreviewMode KvPreviewFromEnv(bool value) {
+  static const KvPreviewMode both =
+      ParseKvPreview(std::getenv("GUFO_KV_PREVIEW"));
+  static const KvPreviewMode k = [] {
+    const char* v = std::getenv("GUFO_KV_PREVIEW_K");
+    return v != nullptr ? ParseKvPreview(v) : both;
   }();
-  return mode;
+  static const KvPreviewMode vv = [] {
+    const char* v = std::getenv("GUFO_KV_PREVIEW_V");
+    return v != nullptr ? ParseKvPreview(v) : both;
+  }();
+  return value ? vv : k;
 }
 /// Rounds rows [*start_pos, *start_pos + n_tokens) of a KV cache through the
 /// preview's codes in place (quality preview only; see KvPreviewKernel).
