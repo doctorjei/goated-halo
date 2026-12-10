@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <gufo/ext/sampling.hpp>
+#include <string>
 #include <string_view>
 
 #include "src/families/qwen/hip_common/rope.hpp"
@@ -633,21 +634,75 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
 
 /// Stores f32 rows into the f16 cache at positions start_pos + t:
 /// cache[(start_pos + t)][row_dim].
-/// GUFO_KV_PREVIEW=q8|q4|q4r|q4n|q4nr|q3r|... (both caches), or
-/// GUFO_KV_PREVIEW_K and GUFO_KV_PREVIEW_V for one each (they override it):
-/// bits, n = IQ4_NL's nonlinear levels (4 bits only), r = rotated, for
-/// the KV cache quality preview (KvPreview); 0 bits when unset. Read once.
+/// GUFO_KV_PREVIEW=q8|q4|q4r|q4n|q4nr|q3r|tq4|id|idr[,option...] (both
+/// caches), or GUFO_KV_PREVIEW_K and GUFO_KV_PREVIEW_V for one each (they
+/// override it), for the KV cache quality preview (KvPreview); 0 bits when
+/// unset. Read once. q<bits>: uniform codes, n = IQ4_NL's nonlinear levels
+/// (4 bits only), r = rotated. tq<bits> (2..4): TurboQuant-style, rotated,
+/// one scale per 256 values (their RMS) and Gaussian Lloyd-Max levels.
+/// id: no rounding (idr: rotation only). Options: b32|b64|b128|b256 rotation
+/// block; g32|g64|g128|g256 values per scale; f = all 2^bits levels (q4_0
+/// style, the extreme on -2^(bits-1)); s<N> sign seed (0 = the fixed
+/// pattern); l = different signs per layer; y<lo>-<hi> = trunk layers lo..hi
+/// only (the draft layer is then skipped).
 struct KvPreviewMode {
   int bits{0};
   bool rotate{false};
   bool nonlinear{false};
+  bool full{false};
+  bool gaussian{false};
+  bool per_layer{false};
+  int block{256};
+  int group{32};
+  unsigned seed{0};
+  int layer_lo{-1};
+  int layer_hi{1 << 30};
 };
 inline KvPreviewMode ParseKvPreview(const char* v) {
   KvPreviewMode m;
-  if (v != nullptr && v[0] == 'q' && v[1] >= '2' && v[1] <= '8') {
-    m.bits = v[1] - '0';
-    m.nonlinear = m.bits == 4 && v[2] == 'n';
-    m.rotate = v[m.nonlinear ? 3 : 2] == 'r';
+  if (v == nullptr)
+    return m;
+  const std::string_view s(v);
+  const std::size_t comma = s.find(',');
+  const std::string_view head = s.substr(0, comma);
+  if (head == "id" || head == "idr") {
+    m.bits = 16;
+    m.rotate = head.size() == 3;
+  } else if (head.size() == 3 && head[0] == 't' && head[1] == 'q' &&
+             head[2] >= '2' && head[2] <= '4') {
+    m.bits = head[2] - '0';
+    m.rotate = m.gaussian = true;
+    m.group = 256;
+  } else if (head.size() >= 2 && head[0] == 'q' && head[1] >= '2' &&
+             head[1] <= '8') {
+    m.bits = head[1] - '0';
+    m.nonlinear = m.bits == 4 && head.size() > 2 && head[2] == 'n';
+    const std::size_t r = m.nonlinear ? 3 : 2;
+    m.rotate = head.size() > r && head[r] == 'r';
+  } else {
+    return {};
+  }
+  for (std::size_t at = comma; at != std::string_view::npos;) {
+    const std::size_t next = s.find(',', at + 1);
+    const std::string opt(s.substr(at + 1, next - at - 1));
+    const int n = opt.size() > 1 ? std::atoi(opt.c_str() + 1) : 0;
+    const bool pow2 = n == 32 || n == 64 || n == 128 || n == 256;
+    if (opt[0] == 'b' && pow2)
+      m.block = n;
+    else if (opt[0] == 'g' && pow2)
+      m.group = n;
+    else if (opt == "f")
+      m.full = true;
+    else if (opt == "l")
+      m.per_layer = true;
+    else if (opt[0] == 's')
+      m.seed = static_cast<unsigned>(std::strtoul(opt.c_str() + 1, nullptr, 10));
+    else if (opt[0] == 'y' && opt.find('-') != std::string::npos) {
+      m.layer_lo = n;
+      m.layer_hi = std::atoi(opt.c_str() + opt.find('-') + 1);
+    } else
+      return {};  // an unknown option disables the preview rather than guess
+    at = next;
   }
   return m;
 }
@@ -667,9 +722,10 @@ inline KvPreviewMode KvPreviewFromEnv(bool value) {
 }
 /// Rounds rows [*start_pos, *start_pos + n_tokens) of a KV cache through the
 /// preview's codes in place (quality preview only; see KvPreviewKernel).
+/// `seed` picks the sign pattern (0 = the fixed one).
 void KvPreview(__half* cache, std::uint32_t n_tokens, std::uint32_t row_dim,
-               const std::uint32_t* start_pos, int bits, bool rotate,
-               bool nonlinear, hipStream_t stream);
+               const std::uint32_t* start_pos, const KvPreviewMode& mode,
+               unsigned seed, hipStream_t stream);
 void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
              std::uint32_t row_dim, const std::uint32_t* start_pos,
              hipStream_t stream);

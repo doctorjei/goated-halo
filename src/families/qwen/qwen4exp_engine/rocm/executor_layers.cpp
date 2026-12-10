@@ -1440,12 +1440,24 @@ bool Executor::DefaultAttention(
     StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_);
     StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
   }
-  if (const auto kp = KvPreviewFromEnv(false); kp.bits != 0) [[unlikely]]
-    KvPreview(s.k_cache, n_tokens, kv_row, pos, kp.bits, kp.rotate,
-               kp.nonlinear, stream_);
-  if (const auto vp = KvPreviewFromEnv(true); vp.bits != 0) [[unlikely]]
-    KvPreview(s.v_cache, n_tokens, kv_row, pos, vp.bits, vp.rotate,
-               vp.nonlinear, stream_);
+  for (const bool value : {false, true}) {
+    const KvPreviewMode& kp = KvPreviewFromEnv(value);
+    if (kp.bits == 0) [[likely]]
+      continue;
+    // Trunk layer index; -1 for a layer outside the trunk (the draft head).
+    int layer = -1;
+    const auto& layers = model_->layers();
+    for (std::size_t i = 0; i < layers.size(); ++i)
+      if (&layers[i] == &l)
+        layer = static_cast<int>(i);
+    if (layer < kp.layer_lo || layer > kp.layer_hi)
+      continue;
+    const unsigned seed =
+        kp.seed +
+        (kp.per_layer ? static_cast<unsigned>(layer + 2) * 0x9E3779B9U : 0U);
+    KvPreview(value ? s.v_cache : s.k_cache, n_tokens, kv_row, pos, kp, seed,
+              stream_);
+  }
 
   // A sparse decode pass runs its whole indexer in one launch (see
   // IndexerDecodeFusedKernel); other passes take the separate launches.

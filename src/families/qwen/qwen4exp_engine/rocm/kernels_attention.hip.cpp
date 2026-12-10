@@ -185,73 +185,124 @@ __global__ void StoreKvKernel(const float* src, __half* cache,
 
 // Quality preview of a quantized KV cache (GUFO_KV_PREVIEW, not a storage
 // format): rounds each stored row's 256-value heads through `bits`-bit codes
-// with an f16 scale per 32 values, optionally in a fixed signed Hadamard basis
-// (rotate), and writes the result back as f16, so attention reads what a
-// quantized cache would hold. `nonlinear` (4 bits only) uses IQ4_NL's 16
-// levels instead of uniform ones. grid (n_tokens, row_dim / 256), 256 threads.
+// with an f16 scale per `group` values, optionally in a signed Hadamard basis
+// over `block`-value blocks (rotate), and writes the result back as f16, so
+// attention reads what a quantized cache would hold. Scales: the group's
+// largest magnitude on the top uniform level; `full` puts its signed extreme
+// on -2^(bits-1) (q4_0 style); `nonlinear` (4 bits) uses IQ4_NL's levels;
+// `gaussian` (TurboQuant style) scales by the group's RMS onto the Lloyd-Max
+// levels of a unit Gaussian. 16 bits only rotates. grid (n_tokens,
+// row_dim / 256), 256 threads.
 __global__ void KvPreviewKernel(__half* cache, std::uint32_t row_dim,
-                                const std::uint32_t* start_pos, int bits,
-                                int rotate, int nonlinear) {
+                                const std::uint32_t* start_pos,
+                                KvPreviewMode m, unsigned seed) {
   constexpr int kD = 256;
   __shared__ float v[kD];
   __shared__ unsigned amax[kD / 32];
+  __shared__ float sumsq[kD / 32];
+  __shared__ float extreme[kD / 32];
   const int i = threadIdx.x;
   const std::size_t base =
       (static_cast<std::size_t>(*start_pos) + blockIdx.x) * row_dim +
       static_cast<std::size_t>(blockIdx.y) * kD;
-  const float sign =
-      ((static_cast<unsigned>(i) * 2654435761U) >> 13) & 1U ? -1.0F : 1.0F;
-  v[i] = __half2float(cache[base + i]) * (rotate ? sign : 1.0F);
-  if (i < kD / 32)
+  unsigned h = static_cast<unsigned>(i) * 2654435761U;
+  if (seed == 0) {
+    h >>= 13;  // the original fixed pattern
+  } else {
+    h ^= seed * 0x85EBCA6BU;
+    h ^= h >> 16;
+    h *= 0x7FEB352DU;
+    h ^= h >> 15;
+    h *= 0x846CA68BU;
+    h ^= h >> 16;
+  }
+  const float sign = (h & 1U) != 0U ? -1.0F : 1.0F;
+  v[i] = __half2float(cache[base + i]) * (m.rotate ? sign : 1.0F);
+  if (i < kD / 32) {
     amax[i] = 0;
+    sumsq[i] = 0.0F;
+  }
   __syncthreads();
+  // 1 / sqrt(block), exact for 64 and 256 as before.
+  const float norm = m.block == 256  ? 0.0625F
+                     : m.block == 64 ? 0.125F
+                     : m.block == 128 ? 0.088388347648318441F
+                                      : 0.17677669529663688F;
   const auto fwht = [&] {
-    for (int h = 1; h < kD; h <<= 1) {
-      if ((i & h) == 0) {
+    for (int s = 1; s < m.block; s <<= 1) {
+      if ((i & s) == 0) {
         const float a = v[i];
-        const float b = v[i + h];
+        const float b = v[i + s];
         v[i] = a + b;
-        v[i + h] = a - b;
+        v[i + s] = a - b;
       }
       __syncthreads();
     }
-    v[i] *= 0.0625F;  // 1 / sqrt(256): orthonormal, its own inverse
+    v[i] *= norm;  // orthonormal, its own inverse
     __syncthreads();
   };
-  if (rotate)
+  if (m.rotate)
     fwht();
-  atomicMax(&amax[i / 32], __float_as_uint(fabsf(v[i])));
-  __syncthreads();
-  if (nonlinear) {
-    // IQ4_NL: the block's largest-magnitude value lands on level -127.
-    __shared__ float extreme[kD / 32];
-    if (fabsf(v[i]) == __uint_as_float(amax[i / 32]))
-      extreme[i / 32] = v[i];
+  if (m.bits < 16) {
+    const int g = i / m.group;
+    atomicMax(&amax[g], __float_as_uint(fabsf(v[i])));
+    if (m.gaussian)
+      atomicAdd(&sumsq[g], v[i] * v[i]);
     __syncthreads();
-    constexpr float kLevels[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                   1,    13,   25,  38,  53,  69,  89,  113};
-    const float d = __half2float(__float2half(-extreme[i / 32] / 127.0F));
-    float best = 0.0F;
-    if (d != 0.0F) {
-      const float x = v[i] / d;
-      best = kLevels[0];
-      for (const float l : kLevels)
-        if (fabsf(x - l) < fabsf(x - best))
-          best = l;
+    if (fabsf(v[i]) == __uint_as_float(amax[g]))
+      extreme[g] = v[i];
+    __syncthreads();
+    float q = 0.0F;
+    if (m.gaussian) {
+      // Positive halves of the Lloyd-Max levels for a unit Gaussian.
+      constexpr float kL2[2] = {0.4528F, 1.5104F};
+      constexpr float kL3[4] = {0.2451F, 0.7560F, 1.3440F, 2.1520F};
+      constexpr float kL4[8] = {0.1284F, 0.3881F, 0.6568F, 0.9424F,
+                                1.2562F, 1.6181F, 2.0690F, 2.7326F};
+      const float* levels = m.bits == 2 ? kL2 : m.bits == 3 ? kL3 : kL4;
+      const int n = 1 << (m.bits - 1);
+      const float d = __half2float(__float2half(
+          sqrtf(sumsq[g] / static_cast<float>(m.group))));
+      if (d > 0.0F) {
+        const float x = fabsf(v[i]) / d;
+        float best = levels[0];
+        for (int k = 1; k < n; ++k)
+          if (fabsf(x - levels[k]) < fabsf(x - best))
+            best = levels[k];
+        q = copysignf(best, v[i]) * d;
+      }
+    } else if (m.nonlinear) {
+      // IQ4_NL: the group's largest-magnitude value lands on level -127.
+      constexpr float kLevels[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                     1,    13,   25,  38,  53,  69,  89,  113};
+      const float d = __half2float(__float2half(-extreme[g] / 127.0F));
+      if (d != 0.0F) {
+        const float x = v[i] / d;
+        float best = kLevels[0];
+        for (const float l : kLevels)
+          if (fabsf(x - l) < fabsf(x - best))
+            best = l;
+        q = best * d;
+      }
+    } else if (m.full) {
+      const float lo = static_cast<float>(1 << (m.bits - 1));
+      const float d = __half2float(__float2half(-extreme[g] / lo));
+      if (d != 0.0F)
+        q = fminf(fmaxf(rintf(v[i] / d), -lo), lo - 1.0F) * d;
+    } else {
+      const float qmax = static_cast<float>((1 << (m.bits - 1)) - 1);
+      const float scale =
+          __half2float(__float2half(__uint_as_float(amax[g]) / qmax));
+      if (scale > 0.0F)
+        q = fminf(fmaxf(rintf(v[i] / scale), -qmax), qmax) * scale;
     }
     __syncthreads();
-    v[i] = best * d;
-  } else {
-    const float qmax = static_cast<float>((1 << (bits - 1)) - 1);
-    const float scale =
-        __half2float(__float2half(__uint_as_float(amax[i / 32]) / qmax));
-    v[i] = scale > 0.0F ? fminf(fmaxf(rintf(v[i] / scale), -qmax), qmax) * scale
-                        : 0.0F;
+    v[i] = q;
   }
   __syncthreads();
-  if (rotate)
+  if (m.rotate)
     fwht();
-  cache[base + i] = __float2half(v[i] * (rotate ? sign : 1.0F));
+  cache[base + i] = __float2half(v[i] * (m.rotate ? sign : 1.0F));
 }
 
 __global__ void StoreRowsKernel(const float* src, float* dst,
@@ -2199,11 +2250,10 @@ void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
 }
 
 void KvPreview(__half* cache, std::uint32_t n_tokens, std::uint32_t row_dim,
-               const std::uint32_t* start_pos, int bits, bool rotate,
-               bool nonlinear, hipStream_t stream) {
+               const std::uint32_t* start_pos, const KvPreviewMode& mode,
+               unsigned seed, hipStream_t stream) {
   hipLaunchKernelGGL(KvPreviewKernel, dim3(n_tokens, row_dim / 256), dim3(256),
-                     0, stream, cache, row_dim, start_pos, bits,
-                     rotate ? 1 : 0, nonlinear ? 1 : 0);
+                     0, stream, cache, row_dim, start_pos, mode, seed);
 }
 
 void StoreRows(const float* src, float* dst, std::uint32_t n_tokens,
