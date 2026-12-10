@@ -187,10 +187,11 @@ __global__ void StoreKvKernel(const float* src, __half* cache,
 // format): rounds each stored row's 256-value heads through `bits`-bit codes
 // with an f16 scale per 32 values, optionally in a fixed signed Hadamard basis
 // (rotate), and writes the result back as f16, so attention reads what a
-// quantized cache would hold. grid (n_tokens, row_dim / 256), 256 threads.
+// quantized cache would hold. `nonlinear` (4 bits only) uses IQ4_NL's 16
+// levels instead of uniform ones. grid (n_tokens, row_dim / 256), 256 threads.
 __global__ void KvPreviewKernel(__half* cache, std::uint32_t row_dim,
                                 const std::uint32_t* start_pos, int bits,
-                                int rotate) {
+                                int rotate, int nonlinear) {
   constexpr int kD = 256;
   __shared__ float v[kD];
   __shared__ unsigned amax[kD / 32];
@@ -221,11 +222,32 @@ __global__ void KvPreviewKernel(__half* cache, std::uint32_t row_dim,
     fwht();
   atomicMax(&amax[i / 32], __float_as_uint(fabsf(v[i])));
   __syncthreads();
-  const float qmax = static_cast<float>((1 << (bits - 1)) - 1);
-  const float scale =
-      __half2float(__float2half(__uint_as_float(amax[i / 32]) / qmax));
-  v[i] = scale > 0.0F ? fminf(fmaxf(rintf(v[i] / scale), -qmax), qmax) * scale
-                      : 0.0F;
+  if (nonlinear) {
+    // IQ4_NL: the block's largest-magnitude value lands on level -127.
+    __shared__ float extreme[kD / 32];
+    if (fabsf(v[i]) == __uint_as_float(amax[i / 32]))
+      extreme[i / 32] = v[i];
+    __syncthreads();
+    constexpr float kLevels[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                   1,    13,   25,  38,  53,  69,  89,  113};
+    const float d = __half2float(__float2half(-extreme[i / 32] / 127.0F));
+    float best = 0.0F;
+    if (d != 0.0F) {
+      const float x = v[i] / d;
+      best = kLevels[0];
+      for (const float l : kLevels)
+        if (fabsf(x - l) < fabsf(x - best))
+          best = l;
+    }
+    __syncthreads();
+    v[i] = best * d;
+  } else {
+    const float qmax = static_cast<float>((1 << (bits - 1)) - 1);
+    const float scale =
+        __half2float(__float2half(__uint_as_float(amax[i / 32]) / qmax));
+    v[i] = scale > 0.0F ? fminf(fmaxf(rintf(v[i] / scale), -qmax), qmax) * scale
+                        : 0.0F;
+  }
   __syncthreads();
   if (rotate)
     fwht();
@@ -2178,10 +2200,10 @@ void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
 
 void KvPreview(__half* cache, std::uint32_t n_tokens, std::uint32_t row_dim,
                const std::uint32_t* start_pos, int bits, bool rotate,
-               hipStream_t stream) {
+               bool nonlinear, hipStream_t stream) {
   hipLaunchKernelGGL(KvPreviewKernel, dim3(n_tokens, row_dim / 256), dim3(256),
                      0, stream, cache, row_dim, start_pos, bits,
-                     rotate ? 1 : 0);
+                     rotate ? 1 : 0, nonlinear ? 1 : 0);
 }
 
 void StoreRows(const float* src, float* dst, std::uint32_t n_tokens,

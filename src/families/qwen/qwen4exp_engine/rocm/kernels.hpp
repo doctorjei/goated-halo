@@ -633,18 +633,21 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
 
 /// Stores f32 rows into the f16 cache at positions start_pos + t:
 /// cache[(start_pos + t)][row_dim].
-/// GUFO_KV_PREVIEW=q8|q4|q4r|q3r|... (both caches), or GUFO_KV_PREVIEW_K and
-/// GUFO_KV_PREVIEW_V for one each (they override it): bits, r = rotated, for
+/// GUFO_KV_PREVIEW=q8|q4|q4r|q4n|q4nr|q3r|... (both caches), or
+/// GUFO_KV_PREVIEW_K and GUFO_KV_PREVIEW_V for one each (they override it):
+/// bits, n = IQ4_NL's nonlinear levels (4 bits only), r = rotated, for
 /// the KV cache quality preview (KvPreview); 0 bits when unset. Read once.
 struct KvPreviewMode {
   int bits{0};
   bool rotate{false};
+  bool nonlinear{false};
 };
 inline KvPreviewMode ParseKvPreview(const char* v) {
   KvPreviewMode m;
   if (v != nullptr && v[0] == 'q' && v[1] >= '2' && v[1] <= '8') {
     m.bits = v[1] - '0';
-    m.rotate = v[2] == 'r';
+    m.nonlinear = m.bits == 4 && v[2] == 'n';
+    m.rotate = v[m.nonlinear ? 3 : 2] == 'r';
   }
   return m;
 }
@@ -666,7 +669,7 @@ inline KvPreviewMode KvPreviewFromEnv(bool value) {
 /// preview's codes in place (quality preview only; see KvPreviewKernel).
 void KvPreview(__half* cache, std::uint32_t n_tokens, std::uint32_t row_dim,
                const std::uint32_t* start_pos, int bits, bool rotate,
-               hipStream_t stream);
+               bool nonlinear, hipStream_t stream);
 void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
              std::uint32_t row_dim, const std::uint32_t* start_pos,
              hipStream_t stream);
