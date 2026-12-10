@@ -12,6 +12,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <gufo/ext/platform/fs.hpp>
@@ -110,6 +112,20 @@ void HashNgramRows(const Config& c, NgramHistory& history,
       history.prev[s] = history.prev[s - 1];
     }
     history.prev[0] = tokens[i];
+  }
+  // GUFO_NGRAM_ROW_LOG=FILE appends every computed row (uint32, head-major per
+  // token) to FILE: a measurement aid for table format tests, off by default.
+  static std::FILE* const row_log = [] {
+    const char* path = std::getenv("GUFO_NGRAM_ROW_LOG");
+    return path != nullptr && path[0] != '\0' ? std::fopen(path, "ab")
+                                               : nullptr;
+  }();
+  if (row_log != nullptr) [[unlikely]] {
+    static std::mutex row_log_mutex;
+    const std::lock_guard<std::mutex> lock(row_log_mutex);
+    std::fwrite(rows.data(), sizeof(std::uint32_t),
+                tokens.size() * c.ple_heads, row_log);
+    std::fflush(row_log);
   }
 }
 
