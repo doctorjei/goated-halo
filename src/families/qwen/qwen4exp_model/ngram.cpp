@@ -154,11 +154,13 @@ NgramTable::~NgramTable() {
 std::unique_ptr<NgramTable> NgramTable::Open(
     platform::PlatformFile file, std::uint64_t file_offset, std::uint64_t rows,
     std::uint32_t row_dim, core::GgmlType type, std::string* error_msg) {
-  const bool blocked =
-      type == core::GgmlType::kIQ4_NL || type == core::GgmlType::kQ8_0;
+  const bool blocked = type == core::GgmlType::kIQ4_NL ||
+                       type == core::GgmlType::kQ8_0 ||
+                       type == core::GgmlType::kQ5_1;
   const std::size_t block = blocked ? 32 : 1;
   const std::size_t block_bytes = type == core::GgmlType::kIQ4_NL ? 18
                                   : type == core::GgmlType::kQ8_0 ? 34
+                                  : type == core::GgmlType::kQ5_1 ? 24
                                                                   : 2;
   if ((!blocked && type != core::GgmlType::kBF16) || row_dim == 0 ||
       row_dim % block != 0) {
@@ -261,6 +263,27 @@ void NgramTable::DecodeRow(const std::uint8_t* src, float* dst,
     gufo::quant::DequantizeIQ4_NL(src, dst, row_dim_);
   } else if (type_ == core::GgmlType::kQ8_0) {
     gufo::quant::DequantizeQ8_0(src, dst, row_dim_);
+  } else if (type_ == core::GgmlType::kQ5_1) {
+    // ggml block_q5_1: f16 d, f16 m, 32 high bits, 16 bytes of low nibbles.
+    for (std::uint32_t b = 0; b < row_dim_ / 32; ++b) {
+      const std::uint8_t* blk = src + b * 24;
+      std::uint16_t d16 = 0;
+      std::uint16_t m16 = 0;
+      std::uint32_t qh = 0;
+      std::memcpy(&d16, blk, 2);
+      std::memcpy(&m16, blk + 2, 2);
+      std::memcpy(&qh, blk + 4, 4);
+      const float d = gufo::quant::Fp16ToFloat(d16);
+      const float m = gufo::quant::Fp16ToFloat(m16);
+      const std::uint8_t* qs = blk + 8;
+      float* y = dst + b * 32;
+      for (int j = 0; j < 16; ++j) {
+        const unsigned lo = (qs[j] & 0x0FU) | (((qh >> j) & 1U) << 4);
+        const unsigned hi = (qs[j] >> 4U) | (((qh >> (j + 16)) & 1U) << 4);
+        y[j] = static_cast<float>(lo) * d + m;
+        y[j + 16] = static_cast<float>(hi) * d + m;
+      }
+    }
   } else {
 #if defined(__GNUC__) && defined(__x86_64__)
     static const bool has_avx512f = __builtin_cpu_supports("avx512f");

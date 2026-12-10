@@ -523,7 +523,8 @@ bool BindPleTable(const core::GgufReader& trunk, std::uint64_t cols,
   Binder b{*source, error_msg};
   *table = b.Get(
       std::string(kName), cols, rows, 1,
-      {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kFP8G});
+      {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kQ5_1, GgmlType::kBF16,
+       GgmlType::kFP8G});
   if (!b.ok) {
     if (error_msg != nullptr)
       *error_msg += where;
