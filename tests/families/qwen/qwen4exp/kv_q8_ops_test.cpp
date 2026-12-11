@@ -38,7 +38,8 @@ std::uint16_t HalfBits(float value) {
 }
 
 // llama.cpp quantize_row_q8_0_ref, block by block.
-void Reference(const std::vector<float>& values, std::vector<std::int8_t>* codes,
+void Reference(const std::vector<float>& values,
+               std::vector<std::int8_t>* codes,
                std::vector<std::uint16_t>* scales) {
   const std::size_t blocks = values.size() / kBlock;
   codes->assign(values.size(), 0);
