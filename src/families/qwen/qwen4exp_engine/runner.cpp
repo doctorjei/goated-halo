@@ -929,6 +929,18 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       ext::FindOption<bool>(options.provider_options, "--long-context-memory");
   const bool long_context_memory =
       long_context_option != nullptr && *long_context_option;
+  auto kv_cache_type = KvCacheType::kF16;
+  if (const auto* kv_option = ext::FindOption<std::string>(
+          options.provider_options, "--kv-cache-type")) {
+    const auto parsed = ParseKvCacheType(*kv_option);
+    if (!parsed) {
+      if (error)
+        *error =
+            "--kv-cache-type must be f16 or q8_0, not '" + *kv_option + "'";
+      return nullptr;
+    }
+    kv_cache_type = *parsed;
+  }
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
@@ -942,6 +954,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
               DecodeConcurrencyForSessions(options.session_count),
           .rope_scaling = rope_scaling,
           .long_context_memory = long_context_memory,
+          .kv_cache_type = kv_cache_type,
           .traits = &traits,
           .ops = &ops,
       },
@@ -951,10 +964,12 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       *error = "Failed to load " + name + " model: " + load_error;
     return nullptr;
   }
-  server::Logger::Info("loader", "event=indexer_selection_buffer bytes=" +
-                                     std::to_string(model->SelectScoreBytes()) +
-                                     " long_context_memory=" +
-                                     (long_context_memory ? "on" : "off"));
+  server::Logger::Info(
+      "loader",
+      "event=indexer_selection_buffer bytes=" +
+          std::to_string(model->SelectScoreBytes()) +
+          " long_context_memory=" + (long_context_memory ? "on" : "off") +
+          " kv_cache_type=" + std::string(ToString(kv_cache_type)));
   // The context and YaRN above were sized from native_context.
   if (native_context != 0 && model->config().context_length != native_context) {
     if (error)
