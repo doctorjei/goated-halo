@@ -48,6 +48,14 @@ set_tests_properties(qwen4exp.script_extension PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_script_extension_test)
 
+add_executable(qwen4exp_ple_table_file_test ple_table_file_test.cpp)
+target_include_directories(qwen4exp_ple_table_file_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_ple_table_file_test PRIVATE gufo_qwen_qwen4exp_model)
+add_test(NAME qwen4exp.ple_table_file COMMAND qwen4exp_ple_table_file_test)
+set_tests_properties(qwen4exp.ple_table_file PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_ple_table_file_test)
+
 add_executable(qwen4exp_weights_slice_test weights_slice_test.cpp)
 target_include_directories(qwen4exp_weights_slice_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_weights_slice_test PRIVATE gufo_qwen_qwen4exp_model)

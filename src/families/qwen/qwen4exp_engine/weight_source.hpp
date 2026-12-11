@@ -98,7 +98,8 @@ public:
   virtual std::unique_ptr<NgramTable> Ngram(const ModelWeights& weights,
                                             std::string* error) = 0;
   /// File regions TensorRef::shard indexes: the trunk's, or the draft
-  /// block's with `mtp`.
+  /// block's with `mtp`. A ple_table bound from a side file indexes
+  /// ModelWeights::PleTableRegions instead.
   [[nodiscard]] virtual std::span<const ::gufo::core::GgufMappedRegion> Regions(
       bool mtp) const = 0;
   /// After each walk of the upload (the measuring one, then the uploading
