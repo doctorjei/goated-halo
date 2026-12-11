@@ -625,13 +625,25 @@ void UnpackQGate(const float* qg, std::uint32_t qg_stride, float* q,
                  std::uint32_t heads, std::uint32_t d, std::uint32_t kv_width,
                  hipStream_t stream);
 
+/// q8_0 K/V cache rows (rocm/kv_q8.hip.hpp): int8 codes and one f16 scale per
+/// 32 values. All null for an f16 cache.
+struct KvQ8Rows {
+  std::int8_t* k{};
+  std::int8_t* v{};
+  __half* k_scale{};
+  __half* v_scale{};
+};
+
 /// Unpacks a stacked Q/gate/K/V projection, normalizes and rotates Q/K,
-/// and writes the F16 caches. Returns false for heads wider than 256.
+/// and writes the K/V caches: f16 rows, or q8_0 rows when `q8.k` is set
+/// (heads must then be a multiple of 32 wide). Returns false for heads wider
+/// than 256.
 /// With zero query heads, packed contains only K/V and q/gate may be null.
 /// With yarn enabled, applies YaRN with its constants (see rope_scaling.hpp).
 bool PrepareAttention(const float* packed, std::uint32_t stride,
                       const float* q_gamma, const float* k_gamma, float* q,
                       float* gate, __half* k_cache, __half* v_cache,
+                      const KvQ8Rows& q8,
                       std::uint32_t n_tokens, std::uint32_t heads,
                       std::uint32_t kv_heads, std::uint32_t d,
                       std::uint32_t rotary_dim, const std::uint32_t* start_pos,
@@ -655,6 +667,11 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
 void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
              std::uint32_t row_dim, const std::uint32_t* start_pos,
              hipStream_t stream);
+/// StoreKv into a q8_0 cache: codes[(start_pos + t)][row_dim] and
+/// scales[(start_pos + t)][row_dim / 32]; row_dim must be a multiple of 32.
+void StoreKvQ8(const float* src, std::int8_t* codes, __half* scales,
+               std::uint32_t n_tokens, std::uint32_t row_dim,
+               const std::uint32_t* start_pos, hipStream_t stream);
 /// Stores raw indexer rows in a power-of-two ring of `capacity` rows.
 void StoreRows(const float* src, float* dst, std::uint32_t n_tokens,
                std::uint32_t row_dim, const std::uint32_t* start_pos,

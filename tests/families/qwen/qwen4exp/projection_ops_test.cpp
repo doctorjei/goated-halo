@@ -275,7 +275,8 @@ void CheckAttentionProjection(
                            static_cast<float*>(expected[0]) + 8,
                            static_cast<float*>(expected[1]) + 8,
                            static_cast<__half*>(expected[2]) + 8,
-                           static_cast<__half*>(expected[3]) + 8, batch, 24, 2,
+                           static_cast<__half*>(expected[3]) + 8, {}, batch,
+                           24, 2,
                            256, 64, position, 1e7F, 1e-6F, nullptr, nullptr,
                            false, yarn))
     throw std::runtime_error("attention preparation rejected the model shape");

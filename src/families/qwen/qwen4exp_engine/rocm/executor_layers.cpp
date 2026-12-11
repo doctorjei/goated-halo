@@ -1412,7 +1412,8 @@ bool Executor::DefaultAttention(
       }
       prepared = PrepareAttention(
           s_.qg, attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(), s_.q,
-          s_.attn_gate, s.k_cache, s.v_cache, n_tokens, heads.attn,
+          s_.attn_gate, s.k_cache, s.v_cache,
+          {s.k_q8, s.v_q8, s.k_scale, s.v_scale}, n_tokens, heads.attn,
           heads.attn_kv, heads.attn_dim, c.rotary_dim, pos, c.rope_theta,
           c.rms_eps, stream_, s.rope, prefill_phase, yarn_);
       if (!prepared) {
@@ -1455,8 +1456,13 @@ bool Executor::DefaultAttention(
          c.rope_theta, stream_, s.rope, yarn_);
     Rope(s_.k, n_tokens, heads.attn_kv, heads.attn_dim, c.rotary_dim, pos,
          c.rope_theta, stream_, s.rope, yarn_);
-    StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_);
-    StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
+    if (s.k_q8 != nullptr) {
+      StoreKvQ8(s_.k, s.k_q8, s.k_scale, n_tokens, kv_row, pos, stream_);
+      StoreKvQ8(s_.v, s.v_q8, s.v_scale, n_tokens, kv_row, pos, stream_);
+    } else {
+      StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_);
+      StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
+    }
   }
 
   // A sparse decode pass runs its whole indexer in one launch (see

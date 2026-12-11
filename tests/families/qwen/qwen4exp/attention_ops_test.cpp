@@ -124,6 +124,16 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
   HipBuffer<float> v(static_cast<std::size_t>(n) * kKvWidth);
   HipBuffer<__half> k_ref(cache_rows * kKvWidth), v_ref(cache_rows * kKvWidth);
   HipBuffer<__half> k_out(cache_rows * kKvWidth), v_out(cache_rows * kKvWidth);
+  // q8_0 caches: codes and one scale per 32 values, filled by StoreKvQ8 from
+  // the reference's f32 rows and by PrepareAttention.
+  const std::size_t scales = cache_rows * kKvWidth / 32;
+  HipBuffer<std::int8_t> kq_ref(cache_rows * kKvWidth),
+      vq_ref(cache_rows * kKvWidth), kq_out(cache_rows * kKvWidth),
+      vq_out(cache_rows * kKvWidth);
+  HipBuffer<__half> ks_ref(scales), vs_ref(scales), ks_out(scales),
+      vs_out(scales);
+  const q::KvQ8Rows q8_out{kq_out.get(), vq_out.get(), ks_out.get(),
+                           vs_out.get()};
   HipBuffer<std::uint32_t> pos(1);
   Upload(&packed, MakeValues(static_cast<std::size_t>(n) * stride, 17, 4.0F));
   auto qg = MakeValues(kDim, 37, 0.5F);
@@ -189,6 +199,10 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
             nullptr, yarn);
     q::StoreKv(k.get(), k_ref.get(), n, kKvWidth, pos.get(), nullptr);
     q::StoreKv(v.get(), v_ref.get(), n, kKvWidth, pos.get(), nullptr);
+    q::StoreKvQ8(k.get(), kq_ref.get(), ks_ref.get(), n, kKvWidth, pos.get(),
+                 nullptr);
+    q::StoreKvQ8(v.get(), vq_ref.get(), vs_ref.get(), n, kKvWidth, pos.get(),
+                 nullptr);
     CheckHip(hipDeviceSynchronize(), "preparation reference ready");
     if (replay == 0) {
       CheckHip(
@@ -196,8 +210,9 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
           "preparation capture");
       const bool supported = q::PrepareAttention(
           packed.get(), stride, q_gamma.get(), k_gamma.get(), q_out.get(),
-          gate_out.get(), k_out.get(), v_out.get(), n, kHeads, kKvHeads, kDim,
-          rotary, pos.get(), 1e7F, 1e-6F, capture.stream, nullptr, false, yarn);
+          gate_out.get(), k_out.get(), v_out.get(), {}, n, kHeads, kKvHeads,
+          kDim, rotary, pos.get(), 1e7F, 1e-6F, capture.stream, nullptr, false,
+          yarn);
       CheckHip(hipStreamEndCapture(capture.stream, &capture.graph),
                "preparation capture end");
       if (!supported)
@@ -218,6 +233,25 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
          "key cache", replay);
     same(v_ref.get() + first * kKvWidth, v_out.get() + first * kKvWidth, window,
          "value cache", replay);
+    // Every q8_0 writer stores the same blocks from the same f32 rows.
+    if (!q::PrepareAttention(packed.get(), stride, q_gamma.get(), k_gamma.get(),
+                             q_out.get(), gate_out.get(), nullptr, nullptr,
+                             q8_out, n, kHeads, kKvHeads, kDim, rotary,
+                             pos.get(), 1e7F, 1e-6F, nullptr, nullptr, false,
+                             yarn))
+      throw std::runtime_error("q8_0 preparation rejected geometry");
+    CheckHip(hipDeviceSynchronize(), "q8_0 preparation ready");
+    same(q_ref.get(), q_out.get(), count, "q8_0 queries", replay);
+    same(kq_ref.get() + first * kKvWidth, kq_out.get() + first * kKvWidth,
+         window, "q8_0 key codes", replay);
+    same(vq_ref.get() + first * kKvWidth, vq_out.get() + first * kKvWidth,
+         window, "q8_0 value codes", replay);
+    same(ks_ref.get() + first * kKvWidth / 32,
+         ks_out.get() + first * kKvWidth / 32, window / 32, "q8_0 key scales",
+         replay);
+    same(vs_ref.get() + first * kKvWidth / 32,
+         vs_out.get() + first * kKvWidth / 32, window / 32,
+         "q8_0 value scales", replay);
   }
   if (n >= 32) {
     // Each small prefill piece must match the full preparation, including
@@ -229,9 +263,17 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
                 packed.get() + std::size_t(off) * stride, stride, q_gamma.get(),
                 k_gamma.get(), q_out.get() + std::size_t(off) * kQWidth,
                 gate_out.get() + std::size_t(off) * kQWidth, k_out.get(),
-                v_out.get(), std::min(chunk, n - off), kHeads, kKvHeads, kDim,
-                rotary, pos.get(), 1e7F, 1e-6F, nullptr, nullptr, true, yarn))
+                v_out.get(), {}, std::min(chunk, n - off), kHeads, kKvHeads,
+                kDim, rotary, pos.get(), 1e7F, 1e-6F, nullptr, nullptr, true,
+                yarn))
           throw std::runtime_error("prefill preparation rejected a short tail");
+        if (!q::PrepareAttention(
+                packed.get() + std::size_t(off) * stride, stride, q_gamma.get(),
+                k_gamma.get(), q_out.get() + std::size_t(off) * kQWidth,
+                gate_out.get() + std::size_t(off) * kQWidth, nullptr, nullptr,
+                q8_out, std::min(chunk, n - off), kHeads, kKvHeads, kDim,
+                rotary, pos.get(), 1e7F, 1e-6F, nullptr, nullptr, true, yarn))
+          throw std::runtime_error("q8_0 prefill rejected a short tail");
       }
       CheckHip(hipDeviceSynchronize(), "short prefill preparation");
       same(q_ref.get(), q_out.get(), count, "prefill queries", chunk);
@@ -239,6 +281,14 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
       same(k_ref.get(), k_out.get(), cache_rows * kKvWidth, "prefill keys",
            chunk);
       same(v_ref.get(), v_out.get(), cache_rows * kKvWidth, "prefill values",
+           chunk);
+      same(kq_ref.get(), kq_out.get(), cache_rows * kKvWidth,
+           "q8_0 prefill key codes", chunk);
+      same(vq_ref.get(), vq_out.get(), cache_rows * kKvWidth,
+           "q8_0 prefill value codes", chunk);
+      same(ks_ref.get(), ks_out.get(), scales, "q8_0 prefill key scales",
+           chunk);
+      same(vs_ref.get(), vs_out.get(), scales, "q8_0 prefill value scales",
            chunk);
     }
   }
