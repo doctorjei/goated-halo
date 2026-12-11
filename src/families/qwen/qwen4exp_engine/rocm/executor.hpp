@@ -1047,6 +1047,13 @@ private:
   };
   mutable RouteTraceState trace_;
   mutable std::uint64_t trace_passes_{0};
+  /// Expert output norms of the traced MoE call (TraceNormsScope), and the
+  /// s_.down_e of its row 0; null when not tracing.
+  mutable float* trace_norms_{nullptr};
+  mutable const float* trace_down_base_{nullptr};
+  /// Device memory behind TraceNorms (trace-only, grown on demand).
+  mutable float* trace_norms_buffer_{nullptr};
+  mutable std::size_t trace_norms_capacity_{0};
   /// Starts a traced pass for this scope (no-op with tracing off).
   class RouteTraceScope {
   public:
@@ -1106,11 +1113,53 @@ private:
     std::uint32_t offset_{0};
     std::uint8_t flags_{0};
   };
+  /// The trace layer number of `l` (the MTP block is num_layers).
+  std::int32_t TraceLayer(const DeviceLayer& l) const;
+  /// A traced MoE call of `n_tokens` rows of a wanted layer: device room for
+  /// its expert output norms ([n_tokens][k] routed, then [n_tokens] shared),
+  /// filled with NaN on stream_; null otherwise (tracing off, a layer not
+  /// traced, or no memory). Trace-only memory: no pass reads it.
+  float* TraceNorms(const DeviceLayer& l, std::uint32_t n_tokens) const;
+  /// Routes the routed expert output norms of the MoE call that sets it
+  /// (MoeExperts' rows), for this scope; no-op with `norms` null.
+  class TraceNormsScope {
+  public:
+    TraceNormsScope(const Executor* e, float* norms, const float* down_base)
+        : e_(norms != nullptr ? e : nullptr) {
+      if (e_ != nullptr) [[unlikely]] {
+        norms_ = e_->trace_norms_;
+        base_ = e_->trace_down_base_;
+        e_->trace_norms_ = norms;
+        e_->trace_down_base_ = down_base;
+      }
+    }
+    TraceNormsScope(const TraceNormsScope&) = delete;
+    TraceNormsScope& operator=(const TraceNormsScope&) = delete;
+    ~TraceNormsScope() {
+      if (e_ != nullptr) [[unlikely]] {
+        e_->trace_norms_ = norms_;
+        e_->trace_down_base_ = base_;
+      }
+    }
+
+  private:
+    const Executor* e_;
+    float* norms_{nullptr};
+    const float* base_{nullptr};
+  };
+  /// Queues the norms of the routed down rows MoeExperts just wrote to
+  /// s_.down_e (F16 when `half`), into their rows of trace_norms_.
+  void TraceSlotNorms(std::uint32_t n_tokens, bool half) const;
   /// Writes the routing of `n_tokens` MoE rows of layer `l` (device ids and
   /// weights, k per row) after synchronizing stream_. Traced passes only.
+  /// With `norms` (TraceNorms, routed rows filled) the records also carry
+  /// them and the shared expert's output norms (of `shared_out`, queued
+  /// here) and gate logits (column num_experts of `router`).
   void TraceRoutes(const DeviceLayer& l, const std::int32_t* ids,
                    const float* weights, std::uint32_t n_tokens,
-                   std::uint8_t flags) const;
+                   std::uint8_t flags, float* norms = nullptr,
+                   const float* shared_out = nullptr,
+                   const float* router = nullptr) const;
   /// Whether a draft of `session` requesting the small head gets it.
   bool UseDraftSubset(const Session& session, bool requested) const noexcept {
     return requested && !model_->draft_output().empty() &&

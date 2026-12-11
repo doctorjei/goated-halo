@@ -88,7 +88,10 @@ const __half* HalfSigns(const std::vector<float>& s) {
   return reinterpret_cast<const __half*>(Device(h));
 }
 
-void TestBatch(std::uint32_t n_tokens, bool prompt = false) {
+// `rotated`: the prompt kernels leave rotated f16 slot rows and no output;
+// only the slot output norms (I4rSlotNorms) are checked then.
+void TestBatch(std::uint32_t n_tokens, bool prompt = false,
+               bool rotated = false) {
   const auto gate = Make(kFf, kHidden, 1), up = Make(kFf, kHidden, 2),
              down = Make(kHidden, kFf, 3);
   const auto su = Signs(kHidden, 4), sv_gate = Signs(kFf, 5),
@@ -112,6 +115,7 @@ void TestBatch(std::uint32_t n_tokens, bool prompt = false) {
   }
 
   std::vector<float> want(x.size(), 0.0F), g(kFf), u(kFf), y(kHidden);
+  std::vector<float> want_norms(slots);
   for (std::uint32_t t = 0; t < n_tokens; ++t) {
     for (std::uint32_t k = 0; k < kUsed; ++k) {
       const std::uint32_t e = ids[t * kUsed + k];
@@ -125,8 +129,12 @@ void TestBatch(std::uint32_t n_tokens, bool prompt = false) {
       gufo::quant::RotatedGemv(&down.m[e * kHidden * kFf], kHidden, kFf,
                                g.data(), su_down.data(), sv_down.data(),
                                y.data());
-      for (std::uint32_t i = 0; i < kHidden; ++i)
+      double sq = 0.0;
+      for (std::uint32_t i = 0; i < kHidden; ++i) {
         want[t * kHidden + i] += weights[t * kUsed + k] * y[i];
+        sq += double{y[i]} * y[i];
+      }
+      want_norms[t * kUsed + k] = static_cast<float>(std::sqrt(sq));
     }
     const float sg = 1.0F / (1.0F + std::exp(-shared_gate[t]));
     for (std::uint32_t i = 0; i < kHidden; ++i)
@@ -175,14 +183,30 @@ void TestBatch(std::uint32_t n_tokens, bool prompt = false) {
     a.group_n_items = words(1);
     a.xr = reinterpret_cast<__half*>(
         Device(std::vector<std::uint16_t>(x.size(), 0)));
+    a.rotated_slots = rotated;
   }
+  auto* norms = Device(std::vector<float>(slots, 0.0F));
+  std::vector<float> got_norms(slots);
   std::vector<float> got(x.size());
   // Twice: the counters must come back to zero.
   for (int run = 0; run < 2; ++run) {
     Expect(rocm::I4rGateUp(a, nullptr) && rocm::I4rDown(a, nullptr) &&
+               rocm::I4rSlotNorms(a, norms, nullptr) &&
                hipMemcpy(got.data(), out, got.size() * sizeof(float),
+                         hipMemcpyDeviceToHost) == hipSuccess &&
+               hipMemcpy(got_norms.data(), norms, slots * sizeof(float),
                          hipMemcpyDeviceToHost) == hipSuccess,
            "launch");
+    // Each slot's output norm before its router weight (f16 slot rows on
+    // the prompt kernels).
+    for (std::uint32_t s = 0; s < slots; ++s)
+      Expect(std::abs(got_norms[s] - want_norms[s]) <=
+                 5.0e-3F * want_norms[s] + 1.0e-3F,
+             std::to_string(n_tokens) + " tokens: slot " + std::to_string(s) +
+                 " output norm " + std::to_string(got_norms[s]) + " vs " +
+                 std::to_string(want_norms[s]));
+    if (rotated)
+      continue;
     float scale = 0.0F;
     for (float v : want)
       scale = std::max(scale, std::abs(v));
@@ -204,11 +228,13 @@ int main() {
   Expect(rocm::I4rExpertsSupported(2560, 640) &&
              !rocm::I4rExpertsSupported(2560, 700),
          "supported geometries");
-  TestBatch(1);           // decode
-  TestBatch(3);           // verify: tokens share experts
-  TestBatch(40);          // wider than the sharing scan, decode kernels
-  TestBatch(40, true);    // the same batch on the prompt-pass kernels
-  TestBatch(300, true);   // several 64-token tiles per expert
-  TestBatch(4200, true);  // 128-token tiles, full and partial
+  TestBatch(1);                 // decode
+  TestBatch(3);                 // verify: tokens share experts
+  TestBatch(40);                // wider than the sharing scan, decode kernels
+  TestBatch(40, true);          // the same batch on the prompt-pass kernels
+  TestBatch(300, true);         // several 64-token tiles per expert
+  TestBatch(4200, true);        // 128-token tiles, full and partial
+  TestBatch(300, true, true);   // rotated f16 slot rows (norms only)
+  TestBatch(4200, true, true);  // the same on 128-token tiles
   return 0;
 }

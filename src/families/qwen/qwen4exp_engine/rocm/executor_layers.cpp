@@ -1703,10 +1703,10 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   if (!fused)
     ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
                  stream_);
-  if (trace_.active) [[unlikely]]
-    TraceRoutes(
-        l, s_.ids, s_.weights, n_tokens,
-        static_cast<std::uint8_t>(last_only ? route_trace::kLastOnly : 0));
+  // A routing trace records the routing with the expert output norms once
+  // the experts ran (below); the norms only read their output rows.
+  float* const trace_norms = trace_.active ? TraceNorms(l, n_tokens) : nullptr;
+  const TraceNormsScope trace_norms_scope(this, trace_norms, s_.down_e);
   if (ExpertMatrixRows(n_tokens)) {
     counts_tokens_ = n_tokens;
     if (!Check(hipMemcpyAsync(counts_host_, s_.expert_counts,
@@ -1738,7 +1738,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       overlap,
       {s_.gate_e, s_.up_e, s_.down_e, s_.shexp_up, s_.shexp_gate, s_.shexp_out,
        s_.expert_counts, s_.routed_bounds, s_.routed_cursors, s_.rows_token,
-       s_.rows_slot, s_.routed_tiles}};
+       s_.rows_slot, s_.routed_tiles},
+      trace_norms};
   // An override that forked the shared expert and failed still leaves the
   // main stream joined (the default joins before it returns).
   {
@@ -1749,6 +1750,11 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     if (!stages_->MoeFfn(StageCtx(&l, n_tokens, error_msg), routing, x, out))
       return false;
   }
+  if (trace_.active) [[unlikely]]
+    TraceRoutes(
+        l, s_.ids, s_.weights, n_tokens,
+        static_cast<std::uint8_t>(last_only ? route_trace::kLastOnly : 0),
+        trace_norms, s_.shexp_out, s_.router);
   if (reduce_output_hook_ && &l != &model_->mtp()) {
     return stages_->ReduceOutput(StageCtx(&l, n_tokens, error_msg), out,
                                  n_tokens, c.hidden_size,
@@ -1757,31 +1763,95 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   return true;
 }
 
+std::int32_t Executor::TraceLayer(const DeviceLayer& l) const {
+  const auto handle = LayerHandle(l);
+  return static_cast<std::int32_t>(
+      handle.index() == ext::qwen::qwen4exp::Layer::kMtp ? config().num_layers
+                                                         : handle.index());
+}
+
+float* Executor::TraceNorms(const DeviceLayer& l,
+                            std::uint32_t n_tokens) const {
+  if (!trace_.active || capturing_ || n_tokens == 0 ||
+      !route_trace::LayerWanted(TraceLayer(l)))
+    return nullptr;
+  const std::size_t count =
+      std::size_t{n_tokens} * (config().num_experts_used + 1);
+  if (count > trace_norms_capacity_) {
+    // Earlier traced calls synchronized stream_ before returning.
+    (void)hipFree(trace_norms_buffer_);
+    trace_norms_buffer_ = nullptr;
+    trace_norms_capacity_ = 0;
+    void* p = nullptr;
+    if (hipMalloc(&p, count * sizeof(float)) != hipSuccess)
+      return nullptr;
+    trace_norms_buffer_ = static_cast<float*>(p);
+    trace_norms_capacity_ = count;
+  }
+  // All-ones bytes are a NaN: rows whose experts did not run stay NaN.
+  if (hipMemsetAsync(trace_norms_buffer_, 0xFF, count * sizeof(float),
+                     stream_) != hipSuccess)
+    return nullptr;
+  return trace_norms_buffer_;
+}
+
+void Executor::TraceSlotNorms(std::uint32_t n_tokens, bool half) const {
+  if (trace_norms_ == nullptr || capturing_)
+    return;
+  const Config& c = config();
+  const std::size_t row_floats =
+      std::size_t{c.num_experts_used} * c.hidden_size;
+  // s_ may be a row window of the traced call's scratch (RowScratch).
+  const auto row =
+      static_cast<std::size_t>(s_.down_e - trace_down_base_) / row_floats;
+  RowNorms(s_.down_e, half, n_tokens * c.num_experts_used, c.hidden_size,
+           trace_norms_ + row * c.num_experts_used, stream_);
+}
+
 void Executor::TraceRoutes(const DeviceLayer& l, const std::int32_t* ids,
                            const float* weights, std::uint32_t n_tokens,
-                           std::uint8_t flags) const {
-  // Measurement only: waits for the routing already queued and copies it
-  // out; nothing the pass reads is written. Run() keeps traced passes
-  // eager, so this host code runs on every pass (never while capturing).
+                           std::uint8_t flags, float* norms,
+                           const float* shared_out, const float* router) const {
+  // Measurement only: waits for the work already queued and copies the
+  // routing (and expert output norms) out; nothing the pass reads is
+  // written. Run() keeps traced passes eager, so this host code runs on
+  // every pass (never while capturing).
   if (!trace_.active || capturing_ || n_tokens == 0)
     return;
   const Config& c = config();
-  const auto handle = LayerHandle(l);
-  const auto layer = static_cast<std::int32_t>(
-      handle.index() == ext::qwen::qwen4exp::Layer::kMtp ? c.num_layers
-                                                         : handle.index());
+  const std::int32_t layer = TraceLayer(l);
   if (!route_trace::LayerWanted(layer))
     return;
   const std::uint32_t k = c.num_experts_used;
   const std::size_t count = std::size_t{n_tokens} * k;
   std::vector<std::int32_t> host_ids(count);
   std::vector<float> host_weights(count);
+  // Routed norms [n][k], then shared norms [n] and gate logits [n].
+  std::vector<float> host_norms;
+  if (norms != nullptr && shared_out != nullptr && router != nullptr) {
+    RowNorms(shared_out, false, n_tokens, c.hidden_size, norms + count,
+             stream_);
+    host_norms.resize(count + 2 * std::size_t{n_tokens});
+    if (hipMemcpyAsync(host_norms.data(), norms,
+                       (count + n_tokens) * sizeof(float),
+                       hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+        hipMemcpy2DAsync(host_norms.data() + count + n_tokens, sizeof(float),
+                         router + c.num_experts,
+                         (c.num_experts + 1) * sizeof(float), sizeof(float),
+                         n_tokens, hipMemcpyDeviceToHost,
+                         stream_) != hipSuccess)
+      host_norms.clear();
+  }
   if (hipMemcpyAsync(host_ids.data(), ids, count * sizeof(std::int32_t),
                      hipMemcpyDeviceToHost, stream_) != hipSuccess ||
       hipMemcpyAsync(host_weights.data(), weights, count * sizeof(float),
                      hipMemcpyDeviceToHost, stream_) != hipSuccess ||
       hipStreamSynchronize(stream_) != hipSuccess)
     return;
+  const std::uint32_t payload =
+      host_norms.empty() ? 0U : route_trace::kNorms | route_trace::kShared;
+  // Per record: its rows' shared norms, then their logits.
+  std::vector<float> shared;
   const std::uint32_t lo = trace_.row_offset;
   const std::uint32_t hi = lo + n_tokens;
   for (const auto& run : trace_.runs) {
@@ -1797,12 +1867,20 @@ void Executor::TraceRoutes(const DeviceLayer& l, const std::int32_t* ids,
         layer,
         static_cast<std::int32_t>(end - first),
         static_cast<std::int32_t>(k),
-        0,
+        payload,
         run.position < 0 ? -1 : run.position + (first - run.row),
         trace_.pass,
         run.session};
     const std::size_t at = std::size_t{first - lo} * k;
-    route_trace::Append(h, host_ids.data() + at, host_weights.data() + at);
+    if (payload != 0) {
+      const float* norm_rows = host_norms.data() + count;
+      shared.assign(norm_rows + (first - lo), norm_rows + (end - lo));
+      shared.insert(shared.end(), norm_rows + n_tokens + (first - lo),
+                    norm_rows + n_tokens + (end - lo));
+    }
+    route_trace::Append(h, host_ids.data() + at, host_weights.data() + at,
+                        payload != 0 ? host_norms.data() + at : nullptr,
+                        payload != 0 ? shared.data() : nullptr);
   }
 }
 
@@ -2150,6 +2228,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   // The epilogue reads the shared expert's output.
   if (!JoinSide(error_msg))
     return false;
+  if (trace_norms_ != nullptr) [[unlikely]]
+    TraceSlotNorms(n_tokens, wmma_experts);
   MoeEpilogueRows(out, n_tokens, wmma_experts);
   return true;
 }

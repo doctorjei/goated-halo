@@ -839,6 +839,44 @@ __global__ __launch_bounds__(256) void CombineKernel(I4rExpertArgs a,
     Combine<T>(a, w / (a.hidden / 128), w % (a.hidden / 128));
 }
 
+// One block per slot, one wave per 128-row block: each slot row as the
+// combine sees it (kRotate: sv_down * H of the stored row, else the stored
+// row, already rotated), squares summed in double in a fixed order.
+template<typename T, bool kRotate>
+__global__ __launch_bounds__(kThreads) void SlotNormsKernel(I4rExpertArgs a,
+                                                            float* norms) {
+  constexpr int kWaves = kThreads / kWave;
+  __shared__ double partial[kThreads];
+  const int wave = threadIdx.x / kWave, lane = threadIdx.x & (kWave - 1);
+  const T* row = reinterpret_cast<const T*>(a.down_part) +
+                 std::size_t(blockIdx.x) * a.hidden;
+  double acc = 0.0;
+  for (int tile = wave; tile < int(a.hidden / 128); tile += kWaves) {
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      v[j] = static_cast<float>(row[tile * 128 + lane + 32 * j]);
+    if constexpr (kRotate) {
+      Fwht128Wave(v);
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        v[j] *= At(a.sv_down, tile * 128 + lane + 32 * j);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      acc += double(v[j]) * double(v[j]);
+  }
+  partial[threadIdx.x] = acc;
+  __syncthreads();
+  for (int s = kThreads / 2; s > 0; s >>= 1) {
+    if (int(threadIdx.x) < s)
+      partial[threadIdx.x] += partial[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0)
+    norms[blockIdx.x] = static_cast<float>(sqrt(partial[0]));
+}
+
 #define GUFO_I4R_LAUNCH(kernel, blocks, grid, a, stream, ...)                  \
   switch (blocks) {                                                            \
     case 1:                                                                    \
@@ -978,6 +1016,24 @@ bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
   }
   GUFO_I4R_LAUNCH(DownKernel, a.ff / 128,
                   a.n_tokens * (a.hidden / 128) * a.used * 2, a, stream);
+}
+
+bool I4rSlotNorms(const I4rExpertArgs& a, float* norms, hipStream_t stream) {
+  // The slot rows I4rDown left: f16 on the prompt kernels unless exact, and
+  // already rotated when rotated_slots took that route.
+  const bool prompt = PromptTile(a) != 0;
+  const bool half = prompt && !ExactNumerics();
+  const bool rotated = half && a.rotated_slots;
+  const dim3 grid(a.n_tokens * a.used);
+  if (grid.x == 0)
+    return true;
+  if (rotated)
+    SlotNormsKernel<_Float16, false><<<grid, kThreads, 0, stream>>>(a, norms);
+  else if (half)
+    SlotNormsKernel<_Float16, true><<<grid, kThreads, 0, stream>>>(a, norms);
+  else
+    SlotNormsKernel<float, true><<<grid, kThreads, 0, stream>>>(a, norms);
+  return hipGetLastError() == hipSuccess;
 }
 
 bool I4rRepack(const void* src, void* dst, std::size_t n_blocks,

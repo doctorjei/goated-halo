@@ -78,6 +78,12 @@ struct I4rExpertArgs {
 [[nodiscard]] bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream);
 /// Reads gate_part and shared_out; writes out.
 [[nodiscard]] bool I4rDown(const I4rExpertArgs& a, hipStream_t stream);
+/// Measurement only (GUFO_ROUTE_TRACE), after I4rDown with the same args:
+/// norms[slot] = the L2 norm of the slot's routed expert output as the
+/// combine adds it, sv_down * H(down row) per 128-row block, before its
+/// router weight. Reads down_part and sv_down; writes only `norms`.
+[[nodiscard]] bool I4rSlotNorms(const I4rExpertArgs& a, float* norms,
+                                hipStream_t stream);
 /// Moves the codes of n_blocks GGUF blocks (66 bytes) to the front of dst and
 /// their scales behind them. src and dst do not overlap.
 [[nodiscard]] bool I4rRepack(const void* src, void* dst, std::size_t n_blocks,

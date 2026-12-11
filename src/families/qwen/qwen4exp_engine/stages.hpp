@@ -136,6 +136,12 @@ struct MoeRouting {
   bool last_only;  ///< catch-up: only the last row's output is consumed
   bool overlap;    ///< the shared expert may run on the side stream
   MoeScratch scratch;
+  /// Measurement only (GUFO_ROUTE_TRACE), null otherwise: an override that
+  /// runs the routed experts itself writes here, on ctx.stream, the L2 norm
+  /// of each (token, slot) expert output before its router weight
+  /// ([n_tokens][used] F32; entries left unwritten read as NaN). It must
+  /// not change anything else. The default routes fill it themselves.
+  float* slot_norms{nullptr};
 };
 
 /// The executor's sizes, for ScratchBytes and Attach.

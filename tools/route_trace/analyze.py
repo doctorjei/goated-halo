@@ -11,9 +11,19 @@ All by path (prefill, decode, verify, draft), per layer and averaged:
   replay   expert cache replay at budgets (default 64/128/192/256 of 512):
            each pass loads its union; LRU keeps the most recently used
            experts, static pins the trace's most frequent ones (an in-sample
-           oracle). Hit rate = union experts already resident / union size.
+           oracle). Hit rate = union experts already resident / union size;
+           mass hit rate = the share mass (--measure) of the pass's picks
+           whose expert was already resident / all of it.
+
+--measure sets each pick's share of its row: pick (1/k), weight (the
+renormalized router weight) or contribution (router weight x expert output
+norm, normalized over the row, as moe-expert-sets' census does; needs a
+version 2 trace with norms). --cover P keeps of each row only its fewest
+picks reaching share P (largest first), so union, carry and replay count the
+experts that carry P of the row; mass hit rates still count every pick.
 
     python3 analyze.py TRACE [--layers 0,1,2] [--budgets 64,128] [--per-layer]
+    python3 analyze.py TRACE --measure contribution --cover 0.9
     python3 analyze.py --self-test
 """
 
@@ -29,8 +39,45 @@ import read_trace  # noqa: E402
 ROUTED = ("prefill", "decode", "verify", "draft")
 
 
-def steps(records, path, layers=None):
-    """{(session, layer): [(pass, union set, rows, k)]} in file order.
+MEASURES = ("pick", "weight", "contribution")
+
+
+def row_shares(w, norms, measure):
+    """Each pick's share of its row (sums to 1) under `measure`."""
+    k = len(w)
+    if measure == "pick":
+        return [1.0 / k] * k
+    if measure == "weight":
+        vals = list(w)
+    else:
+        if any(x != x for x in norms):
+            raise ValueError("--measure contribution needs expert output norms "
+                             "(a version 2 trace whose rows all carry them)")
+        vals = [a * b for a, b in zip(w, norms)]
+    t = sum(vals)
+    return [v / t for v in vals] if t > 0 else [1.0 / k] * k
+
+
+def picks(ids, w, norms, measure="pick", cover=None):
+    """({expert: share} of every pick, the experts kept under `cover`)."""
+    sh = row_shares(w, norms, measure)
+    mass = Counter()
+    for e, x in zip(ids, sh):
+        mass[e] += x
+    if cover is None:
+        return mass, set(ids)
+    keep, acc = set(), 0.0
+    for j in sorted(range(len(ids)), key=lambda j: (-sh[j], j)):
+        if acc >= cover - 1e-9:
+            break
+        keep.add(ids[j])
+        acc += sh[j]
+    return mass, keep
+
+
+def steps(records, path, layers=None, measure="pick", cover=None):
+    """{(session, layer): [(pass, union set, rows, k, mass, kept)]} in file
+    order: mass {expert: share mass of its picks}, kept = picks kept.
 
     A pass's records of one layer (one per session run) are one step; a
     padded first row is a copy and is left out, and a last_only record
@@ -41,39 +88,47 @@ def steps(records, path, layers=None):
             continue
         key = (r.session, r.layer)
         start = r.n - 1 if r.has("last_only") else 1 if r.has("pad_first") else 0
-        step = out[key].setdefault(r.pass_id, [set(), 0, r.k])
+        step = out[key].setdefault(r.pass_id, [set(), 0, r.k, Counter(), 0])
         for i in range(start, r.n):
-            step[0].update(r.row(i))
+            mass, keep = picks(r.row(i), r.weights(i), r.norms(i), measure, cover)
+            step[0].update(keep)
+            step[3].update(mass)
+            step[4] += len(keep)
         step[1] += r.n - start
-    return {key: [(p, s[0], s[1], s[2]) for p, s in v.items()] for key, v in out.items()}
+    return {key: [(p, s[0], s[1], s[2], s[3], s[4]) for p, s in v.items()]
+            for key, v in out.items()}
 
 
 def union_stats(st):
-    """{layer: {rows: [sum union, sum k*rows, steps]}}."""
-    out = defaultdict(lambda: defaultdict(lambda: [0, 0, 0]))
+    """{layer: {rows: [sum union, sum k*rows, steps, kept picks]}}."""
+    out = defaultdict(lambda: defaultdict(lambda: [0, 0, 0, 0]))
     for (_, layer), seq in st.items():
-        for _, u, rows, k in seq:
+        for _, u, rows, k, _, kept in seq:
             if rows == 0:
                 continue
             acc = out[layer][rows]
             acc[0] += len(u)
             acc[1] += k * rows
             acc[2] += 1
+            acc[3] += kept
     return out
 
 
-def carry_tokens(records, path, layers=None):
-    """{layer: [shared, total]}: picks shared with the previous position."""
+def carry_tokens(records, path, layers=None, measure="pick", cover=None):
+    """{layer: [shared, total]}: kept picks shared with the previous
+    position's kept picks."""
     table = read_trace.positions(records, {path}, layers=layers)
     out = defaultdict(lambda: [0, 0])
     for per_layer in table.values():
         for layer, rows in per_layer.items():
+            def kept(p):
+                ids, w, _, norms, _ = rows[p]
+                return picks(ids, w, norms, measure, cover)[1]
             for p in sorted(rows):
-                prev = rows.get(p - 1)
-                if prev is None:
+                if p - 1 not in rows:
                     continue
-                cur = rows[p][0]
-                out[layer][0] += len(set(cur) & set(prev[0]))
+                cur = kept(p)
+                out[layer][0] += len(cur & kept(p - 1))
                 out[layer][1] += len(cur)
     return out
 
@@ -82,18 +137,22 @@ def carry_steps(st):
     """{layer: [union experts also in the previous step's union, union sum]}."""
     out = defaultdict(lambda: [0, 0])
     for (_, layer), seq in st.items():
-        for (_, prev, _, _), (_, cur, _, _) in zip(seq, seq[1:]):
+        for prev, cur in zip((x[1] for x in seq), (x[1] for x in seq[1:])):
             out[layer][0] += len(cur & prev)
             out[layer][1] += len(cur)
     return out
 
 
 def replay_lru(seq, budget):
-    """(hits, demand) of an LRU cache of `budget` experts over union steps."""
+    """(hits, demand, mass hit, mass) of an LRU cache of `budget` experts
+    over union steps."""
     cache = OrderedDict()
     hits = demand = 0
-    for _, u, _, _ in seq:
+    mass_hit = mass_all = 0.0
+    for _, u, _, _, mass, _ in seq:
         demand += len(u)
+        mass_hit += sum(m for e, m in mass.items() if e in cache)
+        mass_all += sum(mass.values())
         for e in sorted(u):
             if e in cache:
                 hits += 1
@@ -102,28 +161,30 @@ def replay_lru(seq, budget):
                 cache[e] = True
         while len(cache) > budget:
             cache.popitem(last=False)
-    return hits, demand
+    return hits, demand, mass_hit, mass_all
 
 
 def replay_static(seq, budget):
-    """(hits, demand) with the `budget` most frequent experts pinned."""
-    freq = Counter(e for _, u, _, _ in seq for e in u)
+    """(hits, demand, mass hit, mass) with the `budget` most frequent
+    experts (in the steps' unions) pinned."""
+    freq = Counter(e for x in seq for e in x[1])
     pinned = {e for e, _ in sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:budget]}
-    demand = sum(len(u) for _, u, _, _ in seq)
-    hits = sum(len(u & pinned) for _, u, _, _ in seq)
-    return hits, demand
+    demand = sum(len(x[1]) for x in seq)
+    hits = sum(len(x[1] & pinned) for x in seq)
+    mass_hit = sum(m for x in seq for e, m in x[4].items() if e in pinned)
+    mass_all = sum(sum(x[4].values()) for x in seq)
+    return hits, demand, mass_hit, mass_all
 
 
 def replay(st, budgets):
-    """{policy: {budget: {layer: [hits, demand]}}}."""
+    """{policy: {budget: {layer: [hits, demand, mass hit, mass]}}}."""
     out = {"lru": {}, "static": {}}
     for b in budgets:
         for name, fn in (("lru", replay_lru), ("static", replay_static)):
-            per = defaultdict(lambda: [0, 0])
+            per = defaultdict(lambda: [0, 0, 0.0, 0.0])
             for (_, layer), seq in st.items():
-                h, d = fn(seq, b)
-                per[layer][0] += h
-                per[layer][1] += d
+                for j, v in enumerate(fn(seq, b)):
+                    per[layer][j] += v
             out[name][b] = per
     return out
 
@@ -132,52 +193,57 @@ def ratio(a, b):
     return a / b if b else float("nan")
 
 
-def total(per_layer):
-    return (sum(v[0] for v in per_layer.values()), sum(v[1] for v in per_layer.values()))
+def total(per_layer, first=0):
+    """Sums of columns `first` and `first + 1` over layers."""
+    return (sum(v[first] for v in per_layer.values()),
+            sum(v[first + 1] for v in per_layer.values()))
 
 
-def analyze(records, budgets, layers=None):
+def analyze(records, budgets, layers=None, measure="pick", cover=None):
     """Every analysis of every routed path present, as a dict."""
     res = {}
     for path in ROUTED:
         if not any(r.path == path for r in records):
             continue
-        st = steps(records, path, layers)
+        st = steps(records, path, layers, measure, cover)
         res[path] = {
             "union": union_stats(st),
-            "carry_tokens": carry_tokens(records, path, layers),
+            "carry_tokens": carry_tokens(records, path, layers, measure, cover),
             "carry_steps": carry_steps(st),
             "replay": replay(st, budgets),
         }
     return res
 
 
-def report(res, budgets, per_layer=False):
-    lines = []
+def report(res, budgets, per_layer=False, measure="pick", cover=None):
+    lines = [f"measure {measure}" + (f", cover {cover}" if cover is not None else "")]
     for path, r in res.items():
         lines.append(f"== {path}")
-        by_rows = defaultdict(lambda: [0, 0, 0])
+        by_rows = defaultdict(lambda: [0, 0, 0, 0])
         for rows_map in r["union"].values():
-            for rows, (u, kr, n) in rows_map.items():
-                acc = by_rows[rows]
-                acc[0] += u
-                acc[1] += kr
-                acc[2] += n
-        lines.append("union per step per layer (mean distinct experts / k*rows, by rows):")
+            for rows, vals in rows_map.items():
+                for j, v in enumerate(vals):
+                    by_rows[rows][j] += v
+        lines.append("union per step per layer (mean distinct experts / k*rows, by rows; "
+                     "kept = picks per row kept):")
         for rows in sorted(by_rows):
-            u, kr, n = by_rows[rows]
+            u, kr, n, kept = by_rows[rows]
             lines.append(f"  rows {rows:>5}: union {u / n:8.2f}  k*rows {kr / n:8.1f}  "
-                         f"ratio {ratio(u, kr):.4f}  layer-steps {n}")
+                         f"ratio {ratio(u, kr):.4f}  kept {kept / (n * rows):6.2f}  "
+                         f"layer-steps {n}")
         a, b = total(r["carry_tokens"])
         lines.append(f"carry token->token: {ratio(a, b):.4f} of picks ({b} picks)")
         a, b = total(r["carry_steps"])
         lines.append(f"carry step->step:   {ratio(a, b):.4f} of union experts ({b} experts)")
         for policy in ("lru", "static"):
-            cells = []
+            cells, mass = [], []
             for bud in budgets:
                 h, d = total(r["replay"][policy][bud])
                 cells.append(f"{bud}: {ratio(h, d):.4f}")
-            lines.append(f"replay {policy:>6} hit rate  " + "  ".join(cells))
+                h, d = total(r["replay"][policy][bud], 2)
+                mass.append(f"{bud}: {ratio(h, d):.4f}")
+            lines.append(f"replay {policy:>6} hit rate       " + "  ".join(cells))
+            lines.append(f"replay {policy:>6} mass hit rate  " + "  ".join(mass))
         if per_layer:
             lines.append("per layer: union ratio, carry token, carry step, "
                          + ", ".join(f"lru@{b}" for b in budgets))
@@ -186,7 +252,7 @@ def report(res, budgets, per_layer=False):
                 kr = sum(v[1] for v in r["union"][layer].values())
                 ct = r["carry_tokens"].get(layer, [0, 0])
                 cs = r["carry_steps"].get(layer, [0, 0])
-                lru = [ratio(*r["replay"]["lru"][b][layer]) for b in budgets]
+                lru = [ratio(*r["replay"]["lru"][b][layer][:2]) for b in budgets]
                 lines.append(f"  L{layer:>3}: {ratio(u, kr):.4f} {ratio(*ct):.4f} "
                              f"{ratio(*cs):.4f} " + " ".join(f"{x:.4f}" for x in lru))
     return "\n".join(lines)
@@ -196,6 +262,7 @@ def self_test():
     """Synthetic trace with hand-computed answers; also reads a trace the C++
     writer produced when a compiler is available (route_trace_selftest.cpp)."""
     R = read_trace.Record
+    F = read_trace.FLAGS
     k = 2
     recs = [
         R("request", 0, -1, 5, 0, 0, 0, 7),
@@ -212,43 +279,51 @@ def self_test():
         R("verify", 0, 0, 2, k, 5, 4, 7, [5, 6, 5, 7], [.5] * 4),
         R("verify", 0, 1, 2, k, 5, 4, 7, [1, 2, 1, 2], [.5] * 4),
         # Draft pass 5 (MTP layer 2), padded first row.
-        R("draft", read_trace.FLAGS["pad_first"], 2, 2, k, 6, 5, 7, [0, 0, 3, 4], [.5] * 4),
+        R("draft", F["pad_first"], 2, 2, k, 6, 5, 7, [0, 0, 3, 4], [.5] * 4),
     ]
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "t.bin")
-        read_trace.write(path, recs)
+        read_trace.write(path, recs, version=1)
         back = read_trace.read(path)
-    assert [(r.path, r.layer, r.n, r.pos, r.pass_id) for r in back] == \
-        [(r.path, r.layer, r.n, r.pos, r.pass_id) for r in recs]
+        # Version 2 without norms reads the same.
+        path2 = os.path.join(d, "t2.bin")
+        read_trace.write(path2, recs)
+        back2 = read_trace.read(path2)
+    key = [(r.path, r.layer, r.n, r.pos, r.pass_id) for r in recs]
+    assert [(r.path, r.layer, r.n, r.pos, r.pass_id) for r in back] == key
+    assert [(r.path, r.layer, r.n, r.pos, r.pass_id) for r in back2] == key
     assert back[5].row(2) == (3, 4) and abs(back[3].weights(0)[0] - .6) < 1e-6
+    assert not back[3].ynorm and all(x != x for x in back[3].norms(0))
 
     # Export: decode+verify rows 3..6, latest record wins at 5 and 6.
-    ids, w, pos, path_codes, layers, session, seg = read_trace.export(back, {"decode", "verify"})
-    assert pos == [3, 4, 5, 6] and layers == [0, 1] and session == 7 and seg == [0] * 4
+    e = read_trace.export(back, {"decode", "verify"})
+    assert e["pos"] == [3, 4, 5, 6] and e["layers"] == [0, 1] and e["session"] == 7
+    assert e["seg"] == [0] * 4
+    ids = e["ids"]
     assert ids[0] == [(1, 2), (9, 7)] and ids[2] == [(5, 6), (1, 2)] and ids[3][0] == (5, 7)
-    assert path_codes == [1, 2, 2, 2]
+    assert e["path"] == [1, 2, 2, 2]
 
     res = analyze(back, [2, 4])
     u = res["verify"]["union"][0]
-    assert u[3] == [4, 6, 1] and u[2] == [3, 4, 1], u   # {1,2,3,4}; {5,6,7}
+    assert u[3] == [4, 6, 1, 6] and u[2] == [3, 4, 1, 4], u   # {1,2,3,4}; {5,6,7}
     # Layer 0 verify, positions 4-6 after latest-wins: {1,2},{5,6},{5,7}.
     assert res["verify"]["carry_tokens"][0] == [1, 4]
     # Step carry, layer 0: pass 4 union {5,6,7} shares nothing with {1,2,3,4}.
     assert res["verify"]["carry_steps"][0] == [0, 3]
     # LRU at 2, layer 0: step1 {1,2,3,4} 0 hits, keeps {3,4}; step2 {5,6,7}: 0.
-    assert res["verify"]["replay"]["lru"][2][0] == [0, 7]
+    assert res["verify"]["replay"]["lru"][2][0][:2] == [0, 7]
     # Static at 4, layer 0: top four of {1,2,3,4,5,6,7} by frequency (ties by id)
-    # pins {1,2,3,4}: hits 4 of 7.
-    assert res["verify"]["replay"]["static"][4][0] == [4, 7]
+    # pins {1,2,3,4}: hits 4 of 7; pick mass: step 1 all 3 rows (3.0), step 2
+    # none of 2 rows.
+    assert res["verify"]["replay"]["static"][4][0] == [4, 7, 3.0, 5.0]
     # Prefill layer 0 carry: {1,2}->{1,3} shares 1, {1,3}->{4,5} shares 0.
     assert res["prefill"]["carry_tokens"][0] == [1, 4]
     # Draft: padding row skipped, so one row {3,4}.
-    assert res["draft"]["union"][2][1] == [2, 2, 1]
+    assert res["draft"]["union"][2][1] == [2, 2, 1, 2]
     report(res, [2, 4], per_layer=True)
 
     # A second request that resets the session starts a new segment: its
     # rows neither overwrite nor interleave with the first request's.
-    F = read_trace.FLAGS
     more = back + [
         R("request", F["reset"], -1, 2, 0, 0, 0, 7),
         R("decode", 0, 0, 1, k, 2, 6, 7, [8, 9], [.5, .5]),
@@ -256,14 +331,49 @@ def self_test():
         R("decode", 0, 0, 1, k, 3, 7, 7, [8, 1], [.5, .5]),
         R("decode", 0, 1, 1, k, 3, 7, 7, [3, 1], [.5, .5]),
     ]
-    ids, _, pos, _, _, _, seg = read_trace.export(more, {"decode", "verify"})
-    assert pos == [3, 4, 5, 6, 2, 3] and seg == [0, 0, 0, 0, 1, 1], (pos, seg)
-    assert ids[1][0] == (1, 2) and ids[5][0] == (8, 1)
+    e = read_trace.export(more, {"decode", "verify"})
+    assert e["pos"] == [3, 4, 5, 6, 2, 3] and e["seg"] == [0, 0, 0, 0, 1, 1], e
+    assert e["ids"][1][0] == (1, 2) and e["ids"][5][0] == (8, 1)
     # Layer 0 decode carry: only 2->3 of the second request ({8,9}->{8,1}).
     assert analyze(more, [2])["decode"]["carry_tokens"][0] == [1, 2]
     # last_only: only the final row's experts ran, so the union is that row.
     lo = [R("draft", F["last_only"], 2, 3, k, 0, 1, 7, [1, 2, 3, 4, 5, 6], [.5] * 6)]
-    assert analyze(lo, [2])["draft"]["union"][2][1] == [2, 2, 1]
+    assert analyze(lo, [2])["draft"]["union"][2][1] == [2, 2, 1, 2]
+
+    # Version 2 norms. Three decode steps of one layer, k = 2: weights favor
+    # the first pick, norms the second. Contribution shares (w * norm over
+    # the row): row 1 {1: .2, 2: .8}, row 2 {1: .25, 3: .75}, row 3
+    # {4: .1, 2: .9}.
+    rows = [((1, 2), (.8, .2), (1., 16.)), ((1, 3), (.75, .25), (1., 9.)),
+            ((4, 2), (.9, .1), (1., 81.))]
+    v2 = [R("decode", 0, 0, 1, k, 10 + i, 20 + i, 7, list(ids), list(w), 0,
+            read_trace.array("f", n), read_trace.array("f", [3.]), read_trace.array("f", [-1.]))
+          for i, (ids, w, n) in enumerate(rows)]
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "v2.bin")
+        read_trace.write(path, v2)
+        got = read_trace.read(path)
+    assert got[0].norms(0) == (1., 16.) and got[2].shared(0) == (3., -1.)
+    e = read_trace.export(got, {"decode"})
+    assert e["ynorm"][1][0] == (1., 9.) and e["shared"][2][0] == (3., -1.)
+    # Weight, cover .7: the first pick of each row: {1}, {1}, {4}.
+    w_res = analyze(got, [1], measure="weight", cover=.7)["decode"]
+    assert w_res["carry_tokens"][0] == [1, 2] and w_res["union"][0][1][3] == 3
+    # Contribution, cover .7: the second pick: {2}, {3}, {2}; no row carries.
+    c_res = analyze(got, [1], measure="contribution", cover=.7)["decode"]
+    assert c_res["carry_tokens"][0] == [0, 2], c_res["carry_tokens"]
+    # LRU at 1 over {2},{3},{2}: no hits; mass hit: step 2 has {1,3} vs
+    # cache {2}: 0; step 3 {4,2} vs cache {3}: 0.
+    assert c_res["replay"]["lru"][1][0][:2] == [0, 3]
+    # Static at 1 pins 2 (twice): hits 2 of 3; mass on 2: .8 + .9 of 3.
+    h, dm, mh, ma = c_res["replay"]["static"][1][0]
+    assert (h, dm) == (2, 3) and abs(mh - 1.7) < 1e-6 and abs(ma - 3.0) < 1e-6
+    report({"decode": c_res}, [1], measure="contribution", cover=.7)
+    try:
+        analyze(back, [1], measure="contribution")
+        raise AssertionError("contribution without norms must fail")
+    except ValueError:
+        pass
 
     cpp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "route_trace_selftest.cpp")
     cxx = os.environ.get("CXX", "c++")
@@ -281,12 +391,14 @@ def self_test():
         subprocess.run([exe], check=True, env=env)
         got = read_trace.read(trace)
     assert [(r.path, r.layer, r.n, r.k, r.pos, r.pass_id, r.flags) for r in got] == [
-        ("request", -1, 12, 0, 4, 0, read_trace.FLAGS["reset"]),
-        ("verify", 3, 2, 3, 100, 9, read_trace.FLAGS["wide"]),
-        ("draft", 40, 1, 3, 101, 10, read_trace.FLAGS["kv_only"]),
+        ("request", -1, 12, 0, 4, 0, F["reset"]),
+        ("verify", 3, 2, 3, 100, 9, F["wide"]),
+        ("draft", 40, 1, 3, 101, 10, F["kv_only"]),
     ], got
     assert got[0].session == 0x1234
     assert got[1].row(1) == (4, 5, 6) and abs(got[1].weights(1)[2] - 0.25) < 1e-6
+    assert got[1].norms(1) == (4., 5., 6.) and got[1].shared(1) == (8., -2.)
+    assert not got[2].ynorm and not got[2].shared_norm  # written without norms
     print("self-test ok (Python and C++ writer)")
 
 
@@ -296,6 +408,10 @@ def main():
     ap.add_argument("--layers", help="comma-separated layers (default all)")
     ap.add_argument("--budgets", default="64,128,192,256")
     ap.add_argument("--per-layer", action="store_true")
+    ap.add_argument("--measure", choices=MEASURES, default="pick",
+                    help="share of each pick in its row (default pick: 1/k)")
+    ap.add_argument("--cover", type=float,
+                    help="keep each row's fewest picks reaching this share (0..1)")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
@@ -307,7 +423,8 @@ def main():
     budgets = [int(x) for x in args.budgets.split(",")]
     records = read_trace.read(args.trace)
     print(read_trace.summary(records))
-    print(report(analyze(records, budgets, layers), budgets, args.per_layer))
+    res = analyze(records, budgets, layers, args.measure, args.cover)
+    print(report(res, budgets, args.per_layer, args.measure, args.cover))
 
 
 if __name__ == "__main__":

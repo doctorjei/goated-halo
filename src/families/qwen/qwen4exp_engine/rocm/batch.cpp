@@ -959,8 +959,15 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     return false;
   RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
              c.num_experts, c.num_experts_used, stream_);
-  if (trace_.active) [[unlikely]]
-    TraceRoutes(l, base.ids, base.weights, rows, 0);
+  // A routing trace records the routing with the expert output norms once
+  // the experts ran; the norms only read their output rows.
+  float* const trace_norms = trace_.active ? TraceNorms(l, rows) : nullptr;
+  const TraceNormsScope trace_norms_scope(this, trace_norms, base.down_e);
+  const auto trace = [&] {
+    if (trace_.active) [[unlikely]]
+      TraceRoutes(l, base.ids, base.weights, rows, 0, trace_norms,
+                  base.shexp_out, base.router);
+  };
   if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
                        error) ||
       !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
@@ -989,9 +996,13 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
             base.gate_e, base.ids, base.down_e, c.hidden_size, c.expert_ff,
             rows * c.num_experts_used, c.num_experts, 1, stream_) != 0)
       return Fail(error, "batched routed vector projection failed");
+    if (trace_norms != nullptr) [[unlikely]]
+      RowNorms(base.down_e, false, rows * c.num_experts_used, c.hidden_size,
+               trace_norms, stream_);
     MoeEpilogue(base.down_e, base.weights, base.shexp_out,
                 base.router + c.num_experts, c.num_experts + 1, out, rows,
                 c.num_experts_used, c.hidden_size, stream_);
+    trace();
     if (reduce_output_hook_ && &l != &model_->mtp()) {
       return stages_->ReduceOutput(StageCtx(&l, rows, error), out, rows,
                                    c.hidden_size,
@@ -1008,6 +1019,7 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     if (!ok)
       return false;
   }
+  trace();
   if (reduce_output_hook_ && &l != &model_->mtp()) {
     return stages_->ReduceOutput(StageCtx(&l, rows, error), out, rows,
                                  c.hidden_size,

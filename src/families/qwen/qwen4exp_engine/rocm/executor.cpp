@@ -594,6 +594,7 @@ Executor::~Executor() {
   }
   (void)hipFree(batch_logits_);
   (void)hipFree(hook_park_);
+  (void)hipFree(trace_norms_buffer_);
   (void)hipFree(wide_controls_);
   for (float* p : wide_allocations_)
     (void)hipFree(p);

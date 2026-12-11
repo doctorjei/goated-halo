@@ -183,6 +183,9 @@ public:
                           : nullptr};
     if (rocm::I4rGateUp(a, ctx.stream) && ctx.defaults.JoinSide(ctx) &&
         rocm::I4rDown(a, ctx.stream)) {
+      // A routing trace reads the slot rows; a failed launch leaves NaN.
+      if (routing.slot_norms != nullptr) [[unlikely]]
+        (void)rocm::I4rSlotNorms(a, routing.slot_norms, ctx.stream);
       // Rotated f16 slot rows take the default epilogue, which the following
       // combine runs in its own pass.
       if (a.rotated_slots)

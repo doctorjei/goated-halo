@@ -854,6 +854,39 @@ void MoeEpilogueVec4F16(const __half* expert_out, const float* weights,
                      dim);
 }
 
+template<typename T>
+__global__ void RowNormsKernel(const T* rows, std::uint32_t dim, float* norms) {
+  __shared__ double partial[kThreads];
+  const T* row = rows + static_cast<std::size_t>(blockIdx.x) * dim;
+  double acc = 0.0;
+  for (std::uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+    const double v = static_cast<double>(static_cast<float>(row[i]));
+    acc += v * v;
+  }
+  partial[threadIdx.x] = acc;
+  __syncthreads();
+  for (unsigned s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s)
+      partial[threadIdx.x] += partial[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0)
+    norms[blockIdx.x] = static_cast<float>(sqrt(partial[0]));
+}
+
+void RowNorms(const void* rows, bool f16, std::uint32_t n_rows,
+              std::uint32_t dim, float* norms, hipStream_t stream) {
+  if (n_rows == 0)
+    return;
+  if (f16) {
+    hipLaunchKernelGGL(RowNormsKernel<__half>, dim3(n_rows), dim3(kThreads), 0,
+                       stream, static_cast<const __half*>(rows), dim, norms);
+  } else {
+    hipLaunchKernelGGL(RowNormsKernel<float>, dim3(n_rows), dim3(kThreads), 0,
+                       stream, static_cast<const float*>(rows), dim, norms);
+  }
+}
+
 void MtpHidden(const float* base, const float* alt, const std::int32_t* row,
                float* dst, std::uint32_t n_tokens, std::uint32_t width,
                hipStream_t stream) {

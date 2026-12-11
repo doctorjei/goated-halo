@@ -10,11 +10,15 @@ namespace rt = gufo::models::qwen4exp::route_trace;
 namespace {
 
 void Routes(rt::Path path, std::uint8_t flags, std::int32_t layer,
-            std::int32_t n, std::int64_t position, std::uint64_t pass) {
+            std::int32_t n, std::int64_t position, std::uint64_t pass,
+            bool norms) {
   if (!rt::LayerWanted(layer))
     return;
   const std::int32_t ids[] = {1, 2, 3, 4, 5, 6};
   const float weights[] = {0.5F, 0.25F, 0.25F, 0.5F, 0.25F, 0.25F};
+  const float expert_norms[] = {1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
+  // Shared norms [n], then gate logits [n].
+  const float shared[] = {7.0F, 8.0F, -1.0F, -2.0F};
   const rt::Header h{rt::kMagic,
                      rt::kVersion,
                      static_cast<std::uint8_t>(path),
@@ -22,11 +26,12 @@ void Routes(rt::Path path, std::uint8_t flags, std::int32_t layer,
                      layer,
                      n,
                      3,
-                     0,
+                     norms ? rt::kNorms | rt::kShared : 0U,
                      position,
                      pass,
                      0x1234};
-  rt::Append(h, ids, weights);
+  rt::Append(h, ids, weights, norms ? expert_norms : nullptr,
+             norms ? shared : nullptr);
 }
 
 }  // namespace
@@ -36,8 +41,8 @@ int main() {
     return 1;
   rt::Request(reinterpret_cast<const void*>(std::uintptr_t{0x1234}), 12, 4,
               true);
-  Routes(rt::Path::kVerify, rt::kWide, 3, 2, 100, 9);
-  Routes(rt::Path::kDecode, 0, 5, 1, 102, 9);
-  Routes(rt::Path::kDraft, rt::kKvOnly, 40, 1, 101, 10);
+  Routes(rt::Path::kVerify, rt::kWide, 3, 2, 100, 9, true);
+  Routes(rt::Path::kDecode, 0, 5, 1, 102, 9, true);
+  Routes(rt::Path::kDraft, rt::kKvOnly, 40, 1, 101, 10, false);
   return 0;
 }
