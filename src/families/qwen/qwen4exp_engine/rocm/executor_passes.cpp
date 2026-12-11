@@ -1200,8 +1200,7 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, const MixerHeads& heads,
                                   bool has_mtp, const Session& session,
                                   KvCacheType kv_type) {
   SnapshotHeader h{};
-  h.magic =
-      kv_type == KvCacheType::kQ8_0 ? kSnapshotMagicQ8 : kSnapshotMagic;
+  h.magic = kv_type == KvCacheType::kQ8_0 ? kSnapshotMagicQ8 : kSnapshotMagic;
   h.num_layers = c.num_layers;
   h.full_attention_interval = c.full_attention_interval;
   h.conv_elems = (c.ssm_conv_kernel - 1) * heads.SsmConvChannels();
