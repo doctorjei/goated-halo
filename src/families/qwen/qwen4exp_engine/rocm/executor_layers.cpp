@@ -2098,10 +2098,11 @@ bool Executor::DefaultAttention(
   const bool merge_gate = gate_q8 && default_stages_ && kAttnSplits > 1 &&
                           s_.attn_partials != nullptr && halo_wave32_;
   rocm::Attention(
-      s_.q, s.k_cache, s.v_cache, mask, mask_words_, s_.ctx,
-      split ? s_.attn_partials : nullptr, kAttnSplits, n_tokens, pos,
-      heads.attn, heads.attn_kv, heads.attn_dim, c.compress_ratio, stream_,
-      split ? s_.attn_lists : nullptr, split ? s_.attn_counts : nullptr,
+      s_.q, s.k_cache, s.v_cache, {s.k_q8, s.v_q8, s.k_scale, s.v_scale}, mask,
+      mask_words_, s_.ctx, split ? s_.attn_partials : nullptr, kAttnSplits,
+      n_tokens, pos, heads.attn, heads.attn_kv, heads.attn_dim,
+      c.compress_ratio, stream_, split ? s_.attn_lists : nullptr,
+      split ? s_.attn_counts : nullptr,
       c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
       c.indexer_top_k, lists_ready, merge_gate ? s_.attn_gate : nullptr,
       merge_gate ? s_.ctx_q8_1 : nullptr);
