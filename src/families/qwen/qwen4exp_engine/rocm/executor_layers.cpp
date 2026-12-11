@@ -2029,10 +2029,11 @@ bool Executor::DefaultAttention(
     const auto at = [&](std::uint32_t row) {
       return std::size_t{first + row} * heads.AttentionQDim();
     };
+    const KvQ8Rows q8{s.k_q8, s.v_q8, s.k_scale, s.v_scale};
     return (dense_rows == rows ||
             WmmaCausalAttention(
                 s_.q + at(dense_rows), s_.attn_gate + at(dense_rows), s.k_cache,
-                s.v_cache,
+                s.v_cache, q8,
                 mask ? mask + std::size_t{first + dense_rows} * mask_words_
                      : nullptr,
                 mask_words_, s_.ctx + at(dense_rows), rows - dense_rows,
@@ -2040,10 +2041,10 @@ bool Executor::DefaultAttention(
                 c.compress_ratio, stream_, last)) &&
            (dense_rows == 0 || (last && dense_rows != rows) ||
             WmmaCausalAttention(s_.q + at(0), s_.attn_gate + at(0), s.k_cache,
-                                s.v_cache, nullptr, mask_words_, s_.ctx + at(0),
-                                dense_rows, pos, heads.attn, heads.attn_kv,
-                                heads.attn_dim, c.compress_ratio, stream_,
-                                last));
+                                s.v_cache, q8, nullptr, mask_words_,
+                                s_.ctx + at(0), dense_rows, pos, heads.attn,
+                                heads.attn_kv, heads.attn_dim, c.compress_ratio,
+                                stream_, last));
   };
   // One launch groups the sparse queries in fours from the first one past
   // the dense rows; a checkpoint there or a multiple of four after it (or
