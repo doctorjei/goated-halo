@@ -417,6 +417,40 @@ int main(int argc, char** argv) try {
       CheckHip(hipFree(p), "hipFree");
   }
 
+  // The same SSM projections with unquantized F16 weights.
+  for (const auto [m, k, channels] :
+       {std::array<std::uint32_t, 3>{16384, 2560, 10240},
+        std::array<std::uint32_t, 3>{12288, 2048, 8192}}) {
+    auto* w = Upload(Activations(std::size_t{m} * k, 24U));
+    auto* x = Upload(Activations(std::size_t{tokens} * k, 22U));
+    std::vector<float> conv(channels * 4);
+    std::uint32_t seed = 23U;
+    for (auto& v : conv)
+      v = static_cast<float>(Next(&seed) % 1000) / 2000.0F;
+    auto* conv_w = Upload(conv);
+    auto* history =
+        static_cast<float*>(Zeros(std::size_t{3} * channels * sizeof(float)));
+    auto* qkvz =
+        static_cast<float*>(Zeros(std::size_t{tokens} * m * sizeof(float)));
+    auto* convolved = static_cast<float*>(
+        Zeros(std::size_t{tokens} * channels * sizeof(float)));
+    const double ms = MedianMs(
+        [&] {
+          if (!q::DenseF16SsmGemm(q::DenseWeights::kF16, w, x, conv_w, history,
+                                  qkvz, convolved, tokens, m, k, channels, 4,
+                                  nullptr))
+            throw std::runtime_error("DenseF16SsmGemm F16");
+        },
+        reps);
+    report(m == 16384 ? "ssm-f16" : "ssm4-f16", ms, 2.0 * tokens * m * k,
+           Hash(convolved, std::size_t{tokens} * channels * sizeof(float)) ^
+               Hash(qkvz, std::size_t{tokens} * m * sizeof(float)));
+    for (void* p : {static_cast<void*>(w), static_cast<void*>(x),
+                    static_cast<void*>(conv_w), static_cast<void*>(history),
+                    static_cast<void*>(qkvz), static_cast<void*>(convolved)})
+      CheckHip(hipFree(p), "hipFree");
+  }
+
   // Stacked attention projection: 24 query, 24 gate, 2 key and 2 value heads.
   {
     constexpr std::uint32_t heads = 24;
