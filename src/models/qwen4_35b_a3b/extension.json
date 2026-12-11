@@ -166,7 +166,7 @@
       "help": "MTP draft model path for speculative decoding"
     },
     {
-      "name": "--kv-cache-type",
+      "name": "--kv-cache",
       "type": "string",
       "commands": [
         "serve"

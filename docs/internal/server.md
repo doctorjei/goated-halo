@@ -75,7 +75,7 @@ Text serving defaults match llama.cpp for context and generation length:
 | --- | --- |
 | `--context` | `0`: native context from model metadata, per session |
 | `--enable-yarn` | Off; Flash-Next requires it for `--context` above 262144 |
-| `--kv-cache-type` | `f16`; `q8_0` stores qwen4exp attention K/V as 8-bit codes with an f16 scale per 32 values, 13,056 instead of 24,576 bytes per Flash-Next context token |
+| `--kv-cache` | `f16`; `q8_0` stores qwen4exp attention K/V as 8-bit codes with an f16 scale per 32 values, 13,056 instead of 24,576 bytes per Flash-Next context token |
 | `--max-tokens` | `-1`: until EOS or remaining context is exhausted |
 | `--sessions` | `1` |
 | Thinking / reasoning effort | Enabled; Qwen `xhigh`, DeepSeek `high` |

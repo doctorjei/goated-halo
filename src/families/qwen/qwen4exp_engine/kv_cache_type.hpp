@@ -6,7 +6,7 @@
 
 namespace gufo::models::qwen4exp {
 
-/// How the attention layers store K and V rows (`--kv-cache-type`).
+/// How the attention layers store K and V rows (`--kv-cache`).
 enum class KvCacheType {
   /// f16 values, the default.
   kF16,
