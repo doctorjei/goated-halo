@@ -538,8 +538,12 @@ void CheckOracleRms() {
 /// FP64 gated attention over the keys each row can see: every key below
 /// pos + 1, or with a mask the selected complete blocks plus the incomplete
 /// tail block. An independent formula for the per-token kernel.
-double Value(__half x) { return __half2float(x); }
-double Value(float x) { return x; }
+double Value(__half x) {
+  return __half2float(x);
+}
+double Value(float x) {
+  return x;
+}
 
 /// Cache rows are f16, or f32 for the dequantized values of a q8_0 cache.
 template<typename T>
@@ -602,7 +606,7 @@ std::vector<double> Fp64Attention(
 /// q8_0 cache, against FP64 attention over the dequantized cache. The cache is
 /// quantized on the device by StoreKvQ8, as the writers do.
 void CheckQ8Attention(std::uint32_t n_tokens, std::uint32_t start_pos,
-                   bool masked, std::uint32_t seed) {
+                      bool masked, std::uint32_t seed) {
   const std::uint32_t n_kv = start_pos + n_tokens;
   const std::uint32_t mask_words = ((n_kv + kRatio - 1) / kRatio + 31) / 32;
   const std::size_t q_count = static_cast<std::size_t>(n_tokens) * kQWidth;
@@ -625,10 +629,10 @@ void CheckQ8Attention(std::uint32_t n_tokens, std::uint32_t start_pos,
   Upload(&d_vf, MakeValues(kv_count, seed ^ 0x3333U, 1.0F));
   Upload(&d_mask, mask);
   Upload(&d_pos, std::vector<std::uint32_t>{start_pos});
-  q::StoreKvQ8(d_kf.get(), d_kq.get(), d_ks.get(), n_kv, kKvWidth,
-               d_zero.get(), nullptr);
-  q::StoreKvQ8(d_vf.get(), d_vq.get(), d_vs.get(), n_kv, kKvWidth,
-               d_zero.get(), nullptr);
+  q::StoreKvQ8(d_kf.get(), d_kq.get(), d_ks.get(), n_kv, kKvWidth, d_zero.get(),
+               nullptr);
+  q::StoreKvQ8(d_vf.get(), d_vq.get(), d_vs.get(), n_kv, kKvWidth, d_zero.get(),
+               nullptr);
   CheckHip(hipDeviceSynchronize(), "q8_0 cache");
   const auto dequantize = [&](HipBuffer<std::int8_t>* codes,
                               HipBuffer<__half>* scales) {
@@ -645,10 +649,9 @@ void CheckQ8Attention(std::uint32_t n_tokens, std::uint32_t start_pos,
       values[i] = static_cast<float>(c[i]) * __half2float(d[i / 32]);
     return values;
   };
-  const auto exact =
-      Fp64Attention(qv, gate, dequantize(&d_kq, &d_ks),
-                    dequantize(&d_vq, &d_vs), masked ? mask.data() : nullptr,
-                    mask_words, n_tokens, start_pos);
+  const auto exact = Fp64Attention(
+      qv, gate, dequantize(&d_kq, &d_ks), dequantize(&d_vq, &d_vs),
+      masked ? mask.data() : nullptr, mask_words, n_tokens, start_pos);
   const q::KvQ8Rows q8{d_kq.get(), d_vq.get(), d_ks.get(), d_vs.get()};
   constexpr std::uint32_t kSplits = 8;
   HipBuffer<float> d_partials(static_cast<std::size_t>(n_tokens) * kHeads *
@@ -666,8 +669,8 @@ void CheckQ8Attention(std::uint32_t n_tokens, std::uint32_t start_pos,
       worst = std::max(worst, std::abs(out[i] - exact[i]));
     std::cout << "q8_0 decode attention n=" << n_tokens
               << " start=" << start_pos << " masked=" << masked
-              << " splits=" << splits << ": FP64 worst absolute error "
-              << worst << '\n';
+              << " splits=" << splits << ": FP64 worst absolute error " << worst
+              << '\n';
     if (!(worst <= kFp64Limit))
       throw std::runtime_error("q8_0 attention exceeds its FP64 limit");
   }
@@ -824,10 +827,10 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
   {
     constexpr float poison = -12345.0F;
     Upload(&d_wmma, std::vector<float>(q_count, poison));
-    if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(), {},
-                                mask_ptr, mask_words, d_wmma.get(), n_tokens,
-                                start_pos, kHeads, kKvHeads, kDim, kRatio,
-                                nullptr, true)) {
+    if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
+                                {}, mask_ptr, mask_words, d_wmma.get(),
+                                n_tokens, start_pos, kHeads, kKvHeads, kDim,
+                                kRatio, nullptr, true)) {
       throw std::runtime_error("last-tile attention rejected the geometry");
     }
     const auto tail = Download(&d_wmma, q_count);
@@ -953,10 +956,11 @@ void CheckStructured(const char* name, std::uint32_t n_tokens,
     const auto out = Download(&d_out, q_count);
     if (ratio == kRatio) {
       HipBuffer<float> d_list(q_count);
-      q::Attention(d_q.get(), d_k.get(), d_v.get(), {}, d_mask.get(), mask_words,
-                   d_list.get(), splits == 0 ? nullptr : d_partials.get(),
-                   splits, n_tokens, d_pos.get(), kHeads, kKvHeads, kDim, ratio,
-                   nullptr, d_lists.get(), d_counts.get(), list_capacity);
+      q::Attention(d_q.get(), d_k.get(), d_v.get(), {}, d_mask.get(),
+                   mask_words, d_list.get(),
+                   splits == 0 ? nullptr : d_partials.get(), splits, n_tokens,
+                   d_pos.get(), kHeads, kKvHeads, kDim, ratio, nullptr,
+                   d_lists.get(), d_counts.get(), list_capacity);
       q::SigmoidMul(d_list.get(), d_gate.get(), q_count, nullptr);
       CheckHip(hipDeviceSynchronize(), "structured list attention");
       const auto list = Download(&d_list, q_count);

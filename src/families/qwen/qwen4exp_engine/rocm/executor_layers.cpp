@@ -1600,10 +1600,10 @@ bool Executor::DefaultAttention(
                 c.compress_ratio, stream_, last)) &&
            (dense_rows == 0 || (last && dense_rows != rows) ||
             WmmaCausalAttention(s_.q + at(0), s_.attn_gate + at(0), s.k_cache,
-                                s.v_cache, q8, nullptr, mask_words_, s_.ctx + at(0),
-                                dense_rows, pos, heads.attn, heads.attn_kv,
-                                heads.attn_dim, c.compress_ratio, stream_,
-                                last));
+                                s.v_cache, q8, nullptr, mask_words_,
+                                s_.ctx + at(0), dense_rows, pos, heads.attn,
+                                heads.attn_kv, heads.attn_dim, c.compress_ratio,
+                                stream_, last));
   };
   // One launch groups the sparse queries in fours from the first one past
   // the dense rows; a checkpoint there or a multiple of four after it (or
@@ -1651,9 +1651,8 @@ bool Executor::DefaultAttention(
   const bool split = !MatrixRows(n_tokens);
   rocm::Attention(s_.q, s.k_cache, s.v_cache,
                   {s.k_q8, s.v_q8, s.k_scale, s.v_scale}, mask, mask_words_,
-                  s_.ctx,
-                  split ? s_.attn_partials : nullptr, kAttnSplits, n_tokens,
-                  pos, heads.attn, heads.attn_kv, heads.attn_dim,
+                  s_.ctx, split ? s_.attn_partials : nullptr, kAttnSplits,
+                  n_tokens, pos, heads.attn, heads.attn_kv, heads.attn_dim,
                   c.compress_ratio, stream_, split ? s_.attn_lists : nullptr,
                   split ? s_.attn_counts : nullptr,
                   c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
