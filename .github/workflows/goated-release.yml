@@ -142,6 +142,9 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    # A rerun of only the failed release job keeps this attempt's name.
+    outputs:
+      artifact-name: ${{ steps.upload-name.outputs.artifact-name }}
     env:
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
@@ -240,10 +243,14 @@ jobs:
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           du -h "$name.tar.gz"
 
+      - name: Name Linux release artifact
+        id: upload-name
+        run: echo "artifact-name=linux-release-$RELEASE_TAG-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
       - name: Upload Linux release
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: linux-release-${{ needs.prepare.outputs.tag }}-${{ github.run_attempt }}
+          name: ${{ steps.upload-name.outputs.artifact-name }}
           path: |
             gufo-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz
             gufo-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz.sha256
@@ -283,7 +290,7 @@ jobs:
       - name: Download Linux release
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: linux-release-${{ needs.prepare.outputs.tag }}-${{ github.run_attempt }}
+          name: ${{ needs.linux.outputs.artifact-name }}
           path: assets
 
       - name: Verify assets
