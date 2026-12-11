@@ -474,6 +474,97 @@ void CheckRerotation(const std::vector<float>& path, std::uint32_t rows,
             << " positions: within " << worst << " F16 ulp of each pair\n";
 }
 
+// The q8_0 form of CheckRerotation: each hop requantizes the rotated blocks,
+// so a key may drift by about half a quantization step per hop. The
+// blocks past the rotary dimensions keep their codes and scales.
+void CheckRerotationQ8(const std::vector<float>& path, std::uint32_t rows,
+                       std::uint32_t first = 0) {
+  const auto rope_for = [](float factor) {
+    return factor == 1.0F ? qfn::YarnRope{} : Yarn(factor);
+  };
+  const std::size_t count = std::size_t{rows} * kKvWidth;
+  HipBuffer<float> source(count), work(count);
+  HipBuffer<std::int8_t> rotated(count), expected(count), last(count);
+  HipBuffer<__half> rotated_scales(count / 32), expected_scales(count / 32),
+      last_scales(count / 32);
+  HipBuffer<std::uint32_t> pos(1);
+  Upload(&source, MakeValues(count, 0xC0FFEE, 1.0F));
+  Upload(&pos, std::vector<std::uint32_t>{0});
+  const auto write = [&](float factor, HipBuffer<std::int8_t>* codes,
+                         HipBuffer<__half>* scales) {
+    CheckHip(hipMemcpy(work.get(), source.get(), source.bytes(),
+                       hipMemcpyDeviceToDevice),
+             "q8_0 re-rotation input");
+    q::Rope(work.get(), rows, kKvHeads, kDim, 64, pos.get(), 1e7F, nullptr,
+            nullptr, rope_for(factor));
+    q::StoreKvQ8(work.get(), codes->get(), scales->get(), rows, kKvWidth,
+                 pos.get(), nullptr);
+  };
+  write(path.front(), &rotated, &rotated_scales);
+  write(path.back(), &expected, &expected_scales);
+  for (std::size_t hop = 1; hop + 1 < path.size(); ++hop)
+    if (!q::RerotateKeysQ8(rotated.get(), rotated_scales.get(), rotated.get(),
+                           rotated_scales.get(), 0, rows, kKvHeads, kDim, 64,
+                           1, 1e7F, nullptr, rope_for(path[hop - 1]),
+                           rope_for(path[hop]), nullptr))
+      throw std::runtime_error("q8_0 re-rotation rejected the geometry");
+  // The last hop copies (as a capture does), from row `first`.
+  const std::size_t skipped = std::size_t{first} * kKvWidth;
+  if (!q::RerotateKeysQ8(rotated.get() + skipped,
+                         rotated_scales.get() + skipped / 32, last.get(),
+                         last_scales.get(), first, rows - first, kKvHeads, kDim,
+                         64, 1, 1e7F, nullptr, rope_for(path[path.size() - 2]),
+                         rope_for(path.back()), nullptr))
+    throw std::runtime_error("q8_0 re-rotation copy rejected the geometry");
+  CheckHip(hipDeviceSynchronize(), "q8_0 re-rotation");
+  const auto download = [](auto* buffer, std::size_t size) {
+    using T = std::remove_pointer_t<decltype(buffer->get())>;
+    std::vector<T> values(size);
+    CheckHip(hipMemcpy(values.data(), buffer->get(), size * sizeof(T),
+                       hipMemcpyDeviceToHost),
+             "q8_0 re-rotated keys");
+    return values;
+  };
+  const auto got = download(&last, count - skipped);
+  const auto got_scales = download(&last_scales, (count - skipped) / 32);
+  const auto want = download(&expected, count);
+  const auto want_scales = download(&expected_scales, count / 32);
+  double worst = 0.0, squares = 0.0;
+  std::size_t rotated_values = 0;
+  // Half a step for each write and requantization (the initial write, each
+  // hop and the direct write), with room for block maxima that move as a
+  // rotation mixes the two halves of each pair.
+  const double bound = 0.75 * static_cast<double>(path.size() + 1);
+  for (std::size_t i = skipped; i < count; ++i) {
+    const std::size_t block = i / 32;
+    if (i % kDim >= 64) {
+      if (got[i - skipped] != want[i] ||
+          std::memcmp(&got_scales[block - skipped / 32], &want_scales[block],
+                      sizeof(__half)) != 0)
+        throw std::runtime_error("q8_0 re-rotation changed a non-rotary block");
+      continue;
+    }
+    const float step = __half2float(want_scales[block]);
+    const float a = static_cast<float>(got[i - skipped]) *
+                    __half2float(got_scales[block - skipped / 32]);
+    const float b = static_cast<float>(want[i]) * step;
+    const double error = std::fabs(a - b) / step;
+    worst = std::max(worst, error);
+    squares += error * error;
+    ++rotated_values;
+    if (error > bound)
+      throw std::runtime_error(
+          "q8_0 re-rotated key differs from a direct write: position " +
+          std::to_string(i / kKvWidth) + " dim " +
+          std::to_string(i % kDim) + ", " + std::to_string(error) + " steps");
+  }
+  std::cout << "q8_0 dynamic YaRN re-rotation " << path.front() << " -> "
+            << path.back() << " in " << path.size() - 1 << " hops over " << rows
+            << " positions: worst " << worst << " steps, RMS "
+            << std::sqrt(squares / static_cast<double>(rotated_values))
+            << " steps of the direct write\n";
+}
+
 // mRoPE: pair i reads T, H or W exactly as qwen::vision::RopePosition does.
 void CheckYarnVisionPhase(float factor) {
   const std::vector<std::int32_t> thw{300000, 200000, 250000};
@@ -1365,6 +1456,11 @@ int main() {
     CheckRerotation({1.0F, 2.0F, 3.0F, 3.875F}, 300000);
     CheckRerotation({1.5625F, 1.0F}, 300000, 262144);
     CheckRerotation({1.0F, 1.5625F, 1.0F, 1.5625F}, 300000);
+    CheckRerotationQ8({1.0F, 2.0F}, 300000);
+    CheckRerotationQ8({2.0F, 1.0F}, 300000);
+    CheckRerotationQ8({1.0F, 2.0F, 3.0F, 3.875F}, 300000);
+    CheckRerotationQ8({1.5625F, 1.0F}, 300000, 262144);
+    CheckRerotationQ8({1.0F, 1.5625F, 1.0F, 1.5625F}, 300000);
     CheckOracleRms();
     // Structured selections against the sparse path's 1024-block compaction
     // windows and 64-block key tiles. At 131069 the last 512 blocks sit in

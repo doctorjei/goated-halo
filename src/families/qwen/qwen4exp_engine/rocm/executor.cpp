@@ -2064,11 +2064,17 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   }
   // A prefill checkpoint over these rows is consumed before the next
   // forward, which this precedes.
+  bool requantized = true;
   for (auto& a : s.attention_) {
     if (a.k_cache != nullptr && s.position_ != 0)
       RerotateKeys(a.k_cache, a.k_cache, 0, s.position_,
                    model_->trunk_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
                    c.rope_theta, a.rope, from, to, stream_);
+    if (a.k_q8 != nullptr && s.position_ != 0)
+      requantized &= RerotateKeysQ8(
+          a.k_q8, a.k_scale, a.k_q8, a.k_scale, 0, s.position_,
+          model_->trunk_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
+          c.rope_theta, a.rope, from, to, stream_);
     if (a.block_k != nullptr && s.blocks_ != 0 && c.compress_ratio != 0)
       RerotateKeys(a.block_k, a.block_k, 0, s.blocks_, 1, c.indexer_head_dim,
                    c.rotary_dim, c.compress_ratio, c.rope_theta, a.rope, from,
@@ -2079,11 +2085,16 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
     RerotateKeys(s.mtp_.k_cache, s.mtp_.k_cache, 0, s.mtp_.position,
                  model_->draft_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
                  c.rope_theta, mtp_rope, from, to, stream_);
+  if (s.mtp_.k_q8 != nullptr && s.mtp_.position != 0)
+    requantized &= RerotateKeysQ8(
+        s.mtp_.k_q8, s.mtp_.k_scale, s.mtp_.k_q8, s.mtp_.k_scale, 0,
+        s.mtp_.position, model_->draft_heads().attn_kv, c.head_dim,
+        c.rotary_dim, 1, c.rope_theta, mtp_rope, from, to, stream_);
   if (s.mtp_.block_k != nullptr && s.mtp_.blocks != 0 && c.compress_ratio != 0)
     RerotateKeys(s.mtp_.block_k, s.mtp_.block_k, 0, s.mtp_.blocks, 1,
                  c.indexer_head_dim, c.rotary_dim, c.compress_ratio,
                  c.rope_theta, mtp_rope, from, to, stream_);
-  if (hipStreamSynchronize(stream_) != hipSuccess ||
+  if (!requantized || hipStreamSynchronize(stream_) != hipSuccess ||
       hipGetLastError() != hipSuccess) {
     AssignError(error_msg, "dynamic YaRN re-rotation failed");
     return false;
@@ -2111,6 +2122,23 @@ void Executor::CopyNativeKeys(const Session& s, const __half* rows,
   RerotateKeys(rows + std::size_t{first} * heads * dim, destination, first,
                count, heads, dim, c.rotary_dim, pooled ? c.compress_ratio : 1,
                c.rope_theta, rope, s.yarn_rope_, YarnRope{}, stream);
+}
+
+bool Executor::CopyNativeKeysQ8(const Session& s, const std::int8_t* codes,
+                                const __half* scales, std::uint32_t first,
+                                std::uint32_t count,
+                                const qwen::vision::DeviceRope* rope,
+                                std::int8_t* destination,
+                                __half* destination_scales, hipStream_t stream,
+                                bool draft) const {
+  const Config& c = config();
+  const auto heads =
+      draft ? model_->draft_heads().attn_kv : model_->trunk_heads().attn_kv;
+  const std::size_t skip = std::size_t{first} * heads * c.head_dim;
+  return RerotateKeysQ8(codes + skip, scales + skip / 32, destination,
+                        destination_scales, first, count, heads, c.head_dim,
+                        c.rotary_dim, 1, c.rope_theta, rope, s.yarn_rope_,
+                        YarnRope{}, stream);
 }
 
 void Executor::AdoptYarnFactor(Session& s, float factor) {
