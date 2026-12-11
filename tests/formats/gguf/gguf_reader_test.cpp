@@ -202,7 +202,8 @@ void TestExtraFiles() {
   second.AddTensor("output_norm.weight", {4}, gufo::core::GgmlType::kF32, 0);
   WriteBinaryFile(dir / "m-00001-of-00002.gguf", first.Build(128));
   WriteBinaryFile(dir / "m-00002-of-00002.gguf", second.Build(128));
-  reader = gufo::core::GgufReader::OpenFile(dir / "m-00002-of-00002.gguf", &err);
+  reader =
+      gufo::core::GgufReader::OpenFile(dir / "m-00002-of-00002.gguf", &err);
   Expect(reader != nullptr, "split model with an extra file opens: " + err);
   Expect(reader->GetTensorCount() == 3 &&
              reader->GetMappedRegions().size() == 3 &&
@@ -220,9 +221,10 @@ void TestExtraFiles() {
                     0);
     WriteBinaryFile(dir / "bad.gguf", model.Build(128));
     std::string why;
-    Expect(gufo::core::GgufReader::OpenFile(dir / "bad.gguf", &why) == nullptr &&
-               !why.empty(),
-           "rejects " + what);
+    Expect(
+        gufo::core::GgufReader::OpenFile(dir / "bad.gguf", &why) == nullptr &&
+            !why.empty(),
+        "rejects " + what);
   };
   rejects({"../table.gguf"}, "an extra file outside the model's directory");
   rejects({"sub/table.gguf"}, "an extra file in a subdirectory");

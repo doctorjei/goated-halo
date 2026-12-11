@@ -232,13 +232,11 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
   const auto split_count =
       std::max(first->GetMetadataUint32("split.count").value_or(1U), 1U);
   // A one-file model reaches here only to join its extra files.
-  const auto split_no = split_count == 1
-                            ? std::optional<std::uint32_t>(0)
-                            : first->GetMetadataUint32("split.no");
+  const auto split_no = split_count == 1 ? std::optional<std::uint32_t>(0)
+                                         : first->GetMetadataUint32("split.no");
   const auto total_tensor_count =
-      split_count == 1
-          ? std::optional<std::uint64_t>(first->GetTensorCount())
-          : first->GetMetadataUint64("split.tensors.count");
+      split_count == 1 ? std::optional<std::uint64_t>(first->GetTensorCount())
+                       : first->GetMetadataUint64("split.tensors.count");
   if (!split_no.has_value() || *split_no >= split_count ||
       !total_tensor_count.has_value()) {
     if (error_msg != nullptr) {
@@ -318,8 +316,8 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
     if (name.empty() || extra.has_parent_path() || extra.is_absolute() ||
         name == "." || name == "..") {
       if (error_msg != nullptr)
-        *error_msg = "GGUF extra file must be a file name beside the model: " +
-                     name;
+        *error_msg =
+            "GGUF extra file must be a file name beside the model: " + name;
       return nullptr;
     }
     const auto extra_path = path.parent_path() / extra;
