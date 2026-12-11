@@ -76,9 +76,11 @@ These server options work with every modality:
   longest prompt as `max_prompt_tokens`.
 - `--kv-cache f16|q8_0` (server only, default `f16`): how Qwen3.8
   Flash-Next and Qwen4 35B-A3B store attention keys and values. `q8_0` keeps
-  8-bit codes with one f16 scale per 32 values, about half the memory: 13,056 instead of 24,576 bytes per Flash-Next context
-  token, 13.1 instead of 24.6 GB at a million tokens. Prompt-cache entries
-  of one type never load into the other.
+  8-bit codes with one f16 scale per 32 values, about half the memory of
+  `f16`: 13,056 instead of 24,576 bytes per Flash-Next context token, 13.1
+  instead of 24.6 GB at a million tokens. Prompt-cache entries of one type
+  never load into the other. Qwen3.6 35B-A3B and Qwen3.8 27B take the same
+  option ([server defaults](internal/server.md)).
 
 **Sampling**
 
