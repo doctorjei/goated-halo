@@ -694,6 +694,20 @@ void RerotateKeys(const __half* source, __half* destination,
                   const qwen::vision::DeviceRope* rope, const YarnRope& from,
                   const YarnRope& to, hipStream_t stream);
 
+/// RerotateKeys over q8_0 rows (codes and scales): dequantizes, rotates and
+/// requantizes the first `rotary` dimensions of each head; the rest keep
+/// their codes and scales. Without scaling on either side it copies the
+/// requantized rows (a no-op in place up to requantization). A null
+/// destination plane is skipped. Returns false unless `rotary` is a multiple
+/// of 64 and `head_dim` of 32.
+bool RerotateKeysQ8(const std::int8_t* source, const __half* source_scales,
+                    std::int8_t* destination, __half* destination_scales,
+                    std::uint32_t first_row, std::uint32_t n_rows,
+                    std::uint32_t heads, std::uint32_t head_dim,
+                    std::uint32_t rotary, std::uint32_t pos_stride, float theta,
+                    const qwen::vision::DeviceRope* rope, const YarnRope& from,
+                    const YarnRope& to, hipStream_t stream);
+
 /// Per query t (position *start_pos + first_token + t): scores every
 /// complete block below its own tail, keeps the `budget` highest, and
 /// writes a visibility bitmap (`mask_words` uint32 per query, bit b = block

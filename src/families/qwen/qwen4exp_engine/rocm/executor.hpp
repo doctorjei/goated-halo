@@ -343,6 +343,15 @@ public:
                       std::uint32_t count, bool pooled,
                       const qwen::vision::DeviceRope* rope, __half* destination,
                       hipStream_t stream, bool draft = false) const;
+  /// CopyNativeKeys for q8_0 key rows: writes the requested rows' codes
+  /// and/or scales (a null destination plane is skipped), requantized after
+  /// the rotation. False if the geometry has no q8_0 re-rotation.
+  bool CopyNativeKeysQ8(const Session& s, const std::int8_t* codes,
+                        const __half* scales, std::uint32_t first,
+                        std::uint32_t count,
+                        const qwen::vision::DeviceRope* rope,
+                        std::int8_t* destination, __half* destination_scales,
+                        hipStream_t stream, bool draft = false) const;
 
   struct Options {
     /// The model's per-launch operator table (required).
