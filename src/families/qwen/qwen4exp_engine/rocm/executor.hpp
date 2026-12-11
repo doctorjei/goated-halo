@@ -433,7 +433,7 @@ public:
     /// After the stream has drained: false with the first failure of a
     /// queued exchange.
     std::function<bool(std::string*)> reduce_status;
-    /// How attention K and V rows are stored (`--kv-cache-type`).
+    /// How attention K and V rows are stored (`--kv-cache`).
     KvCacheType kv_cache_type{KvCacheType::kF16};
   };
 
