@@ -1,9 +1,12 @@
 add_test(NAME gufo_version COMMAND gufo --version
   WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
+# Match the version line literally: a version or revision may hold regex
+# metacharacters such as '+'.
+string(REGEX REPLACE "([][+.*?()^$|\\])" "\\\\\\1" gufo_version_line
+  "gufo version ${GUFO_RELEASE_VERSION} (${GUFO_REVISION})")
 set_tests_properties(gufo_version PROPERTIES
   LABELS "cpu"
-  PASS_REGULAR_EXPRESSION
-    "gufo version ${GUFO_RELEASE_VERSION} \\(${GUFO_REVISION}\\)")
+  PASS_REGULAR_EXPRESSION "${gufo_version_line}")
 
 # CLI smoke test: help exits 0 and an unknown option exits nonzero. The
 # command lines themselves are covered by `cargo test -p gufo-cli`.
