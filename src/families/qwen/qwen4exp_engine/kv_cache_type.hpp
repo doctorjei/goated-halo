@@ -10,8 +10,8 @@ namespace gufo::models::qwen4exp {
 enum class KvCacheType {
   /// f16 values, the default.
   kF16,
-  /// llama.cpp's q8_0 numerics (an f16 scale = largest magnitude / 127 and
-  /// int8 codes per 32 values), about half of f16's memory.
+  /// int8 codes with one f16 scale per 32 values (the qwen family's 8-bit
+  /// cache rule, kernels/kv_q8.hpp), about half of f16's memory.
   kQ8_0,
 };
 
