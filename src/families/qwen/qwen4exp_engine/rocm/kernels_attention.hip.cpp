@@ -362,8 +362,8 @@ __global__ void RerotateKeysQ8Kernel(
     YarnScale(sb, cb, to);
   const std::size_t offset = static_cast<std::size_t>(r) * row_width +
                              static_cast<std::size_t>(h) * head_dim;
-  const float lo = KvQ8Value(source[offset + p],
-                             source_scales[(offset + p) / kKvQ8Block]);
+  const float lo =
+      KvQ8Value(source[offset + p], source_scales[(offset + p) / kKvQ8Block]);
   const float hi = KvQ8Value(source[offset + p + half],
                              source_scales[(offset + p + half) / kKvQ8Block]);
   const float norm = ca * ca + sa * sa;

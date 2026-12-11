@@ -972,14 +972,14 @@ void ContinuationAdapter::CopyNativeKeys(
   const auto row_first = static_cast<std::uint32_t>(first);
   const auto rows = static_cast<std::uint32_t>(end - first);
   std::function<void(void*)> copy;
-  if (model_->kv_cache_type() == KvCacheType::kQ8_0 &&
-      !Pool(component.part)) {
+  if (model_->kv_cache_type() == KvCacheType::kQ8_0 && !Pool(component.part)) {
     // Codes or scales of q8_0 keys; the kernel requantizes both, and each
     // capture keeps the plane it asked for.
     const std::int8_t* codes =
         draft ? native.mtp_.k_q8 : native.attention_[component.layer].k_q8;
-    const __half* key_scales =
-        draft ? native.mtp_.k_scale : native.attention_[component.layer].k_scale;
+    const __half* key_scales = draft
+                                   ? native.mtp_.k_scale
+                                   : native.attention_[component.layer].k_scale;
     const bool scales = component.part == ContinuationPart::kKeyScale ||
                         component.part == ContinuationPart::kDraftKeyScale;
     copy = [&, codes, key_scales, scales](void* destination) {
