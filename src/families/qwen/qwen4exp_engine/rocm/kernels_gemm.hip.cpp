@@ -1,6 +1,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_ssm_boundary.hip.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/kv_q8.hip.hpp"
 
 // qwen4exp kernels: the dense and small projections (W8A8, F16, BF16)
 // and their tile plans. They follow the layouts and operator formulas in
@@ -566,6 +567,8 @@ struct AttentionProjectionOutput {
   YarnRope yarn;
   /// KV heads of the projection: both, or a TP2 rank's one.
   unsigned kv_heads = 2;
+  // Set for a q8_0 cache, in place of keys and values.
+  KvQ8Rows q8;
 };
 
 /// Dense F16 WMMA GEMM over Q8_0 or F16 weights: block = BM rows x BN tokens,
@@ -1058,6 +1061,12 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
               attention.query[tok * width + head * dim + col] = v[c];
             else if (gate)
               attention.gate[tok * width + head * dim + col] = v[c];
+            else if (attention.q8.k != nullptr)
+              // The wave holds one token: c selects an aligned block.
+              KvQ8StoreBlock(v[c], key ? attention.q8.k : attention.q8.v,
+                             key ? attention.q8.k_scale : attention.q8.v_scale,
+                             std::size_t(*attention.position + tok) * kvwidth +
+                                 head * dim + col);
             else if (key)
               attention.keys[std::size_t(*attention.position + tok) * kvwidth +
                              head * dim + col] = __float2half_rn(v[c]);
@@ -1344,10 +1353,10 @@ template<int kW>
 bool AttentionF16GemmImpl(const void* weights, const __half* input,
                           const float* q_gamma, const float* k_gamma,
                           float* query, float* gate, __half* keys,
-                          __half* values, std::uint32_t n_tokens,
-                          const std::uint32_t* position, float theta, float eps,
-                          std::uint32_t heads, std::uint32_t hidden,
-                          hipStream_t stream,
+                          __half* values, const KvQ8Rows& q8,
+                          std::uint32_t n_tokens, const std::uint32_t* position,
+                          float theta, float eps, std::uint32_t heads,
+                          std::uint32_t hidden, hipStream_t stream,
                           const qwen::vision::DeviceRope* rope,
                           const YarnRope& yarn, std::uint32_t kv_heads) {
   // Every query head with both KV heads, or a TP2 rank's half with one.
@@ -1357,12 +1366,15 @@ bool AttentionF16GemmImpl(const void* weights, const __half* input,
       }) ||
       hidden % 32 != 0 || n_tokens == 0 || weights == nullptr ||
       input == nullptr || q_gamma == nullptr || k_gamma == nullptr ||
-      query == nullptr || gate == nullptr || keys == nullptr ||
-      values == nullptr || position == nullptr)
+      query == nullptr || gate == nullptr ||
+      (q8.k == nullptr && (keys == nullptr || values == nullptr)) ||
+      (q8.k != nullptr &&
+       (q8.v == nullptr || q8.k_scale == nullptr || q8.v_scale == nullptr)) ||
+      position == nullptr)
     return false;
-  const AttentionProjectionOutput output{q_gamma, k_gamma, query,    gate,
-                                         keys,    values,  position, theta,
-                                         eps,     rope,    yarn,     kv_heads};
+  const AttentionProjectionOutput output{q_gamma, k_gamma,  query, gate, keys,
+                                         values,  position, theta, eps,  rope,
+                                         yarn,    kv_heads, q8};
   // One 256-row tile per query, gate, key or value head (52; 26 on a TP2
   // rank). Four row tiles per token tile in launch order share each
   // activation tile's read (8.8 to 7.9 ms at 4,096 tokens); the group must
@@ -1405,28 +1417,30 @@ bool AttentionF16GemmImpl(const void* weights, const __half* input,
 bool AttentionF16Gemm(const void* weights, const __half* input,
                       const float* q_gamma, const float* k_gamma, float* query,
                       float* gate, __half* keys, __half* values,
-                      std::uint32_t n_tokens, const std::uint32_t* position,
-                      float theta, float eps, std::uint32_t heads,
-                      std::uint32_t hidden, hipStream_t stream,
-                      const qwen::vision::DeviceRope* rope,
+                      const KvQ8Rows& q8, std::uint32_t n_tokens,
+                      const std::uint32_t* position, float theta, float eps,
+                      std::uint32_t heads, std::uint32_t hidden,
+                      hipStream_t stream, const qwen::vision::DeviceRope* rope,
                       const YarnRope& yarn, std::uint32_t kv_heads) {
-  return AttentionF16GemmImpl<0>(weights, input, q_gamma, k_gamma, query, gate,
-                                 keys, values, n_tokens, position, theta, eps,
-                                 heads, hidden, stream, rope, yarn, kv_heads);
+  return AttentionF16GemmImpl<0>(
+      weights, input, q_gamma, k_gamma, query, gate, keys, values, q8, n_tokens,
+      position, theta, eps, heads, hidden, stream, rope, yarn, kv_heads);
 }
 
 bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
                       const __half* input, const float* q_gamma,
                       const float* k_gamma, float* query, float* gate,
-                      __half* keys, __half* values, std::uint32_t n_tokens,
-                      const std::uint32_t* position, float theta, float eps,
-                      std::uint32_t heads, std::uint32_t hidden,
-                      hipStream_t stream, const qwen::vision::DeviceRope* rope,
+                      __half* keys, __half* values, const KvQ8Rows& q8,
+                      std::uint32_t n_tokens, const std::uint32_t* position,
+                      float theta, float eps, std::uint32_t heads,
+                      std::uint32_t hidden, hipStream_t stream,
+                      const qwen::vision::DeviceRope* rope,
                       const YarnRope& yarn, std::uint32_t kv_heads) {
   return WithDenseWeights(weights_format, [&]<int kW>() {
-    return AttentionF16GemmImpl<kW>(
-        weights, input, q_gamma, k_gamma, query, gate, keys, values, n_tokens,
-        position, theta, eps, heads, hidden, stream, rope, yarn, kv_heads);
+    return AttentionF16GemmImpl<kW>(weights, input, q_gamma, k_gamma, query,
+                                    gate, keys, values, q8, n_tokens, position,
+                                    theta, eps, heads, hidden, stream, rope,
+                                    yarn, kv_heads);
   });
 }
 
