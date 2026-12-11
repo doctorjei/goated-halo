@@ -841,11 +841,11 @@ __global__ void AttentionKernel(
       const std::size_t at = row_at(j);
       if constexpr (kQ8) {
         rows[b] = *reinterpret_cast<const uint2*>((value ? q8.v : q8.k) + at);
-        scales[b] = __half2float(
-            (value ? q8.v_scale : q8.k_scale)[at / kKvQ8Block]);
+        scales[b] =
+            __half2float((value ? q8.v_scale : q8.k_scale)[at / kKvQ8Block]);
       } else {
-        rows[b] = *reinterpret_cast<const uint4*>(
-            (value ? v_cache : k_cache) + at);
+        rows[b] =
+            *reinterpret_cast<const uint4*>((value ? v_cache : k_cache) + at);
       }
     }
     return true;
@@ -1262,9 +1262,9 @@ template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads,
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
-    KvQ8Rows q8, const std::uint32_t* __restrict__ mask, std::uint32_t mask_words,
-    float* __restrict__ out, std::uint32_t start_pos, std::uint32_t n_tokens,
-    std::uint32_t first_query_group = 0) {
+    KvQ8Rows q8, const std::uint32_t* __restrict__ mask,
+    std::uint32_t mask_words, float* __restrict__ out, std::uint32_t start_pos,
+    std::uint32_t n_tokens, std::uint32_t first_query_group = 0) {
   // The launcher accepts only four-token selection blocks. Keep that
   // geometry constant throughout the key sweep.
   constexpr std::uint32_t ratio = kWmmaRatio;
@@ -1689,8 +1689,9 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     } else {
 #pragma unroll
       for (std::uint32_t j = 0; j < kVRegs; ++j) {
-        dst.h[j] = live ? *reinterpret_cast<const uint4*>(v_cache + at + (j * 8))
-                        : make_uint4(0u, 0u, 0u, 0u);
+        dst.h[j] = live
+                       ? *reinterpret_cast<const uint4*>(v_cache + at + (j * 8))
+                       : make_uint4(0u, 0u, 0u, 0u);
       }
     }
   };
@@ -2244,8 +2245,9 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
 }
 
 void Attention(const float* q, const __half* k_cache, const __half* v_cache,
-               const KvQ8Rows& q8, const std::uint32_t* mask, std::uint32_t mask_words, float* out,
-               float* partials, std::uint32_t splits, std::uint32_t n_tokens,
+               const KvQ8Rows& q8, const std::uint32_t* mask,
+               std::uint32_t mask_words, float* out, float* partials,
+               std::uint32_t splits, std::uint32_t n_tokens,
                const std::uint32_t* start_pos, std::uint32_t heads,
                std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
                hipStream_t stream, std::uint32_t* lists, std::uint32_t* counts,
@@ -2308,9 +2310,8 @@ template<std::uint32_t kQueryHeads, bool kQ8>
 static void LaunchWmmaCausalAttention(
     const float* q, const float* gate, const __half* k_cache,
     const __half* v_cache, const KvQ8Rows& q8, const std::uint32_t* mask,
-    std::uint32_t mask_words,
-    float* out, std::uint32_t n_tokens, std::uint32_t start_pos,
-    hipStream_t stream, bool last_only) {
+    std::uint32_t mask_words, float* out, std::uint32_t n_tokens,
+    std::uint32_t start_pos, hipStream_t stream, bool last_only) {
   constexpr std::uint32_t kGqa = kQueryHeads / kWmmaKvHeads;
   if (mask != nullptr) {
     constexpr std::uint32_t kPackedQueries = 4;
@@ -2340,12 +2341,12 @@ static void LaunchWmmaCausalAttention(
 
 bool WmmaCausalAttention(const float* q, const float* gate,
                          const __half* k_cache, const __half* v_cache,
-                         const KvQ8Rows& q8, const std::uint32_t* mask, std::uint32_t mask_words,
-                         float* out, std::uint32_t n_tokens,
-                         std::uint32_t start_pos, std::uint32_t heads,
-                         std::uint32_t kv_heads, std::uint32_t d,
-                         std::uint32_t ratio, hipStream_t stream,
-                         bool last_only) {
+                         const KvQ8Rows& q8, const std::uint32_t* mask,
+                         std::uint32_t mask_words, float* out,
+                         std::uint32_t n_tokens, std::uint32_t start_pos,
+                         std::uint32_t heads, std::uint32_t kv_heads,
+                         std::uint32_t d, std::uint32_t ratio,
+                         hipStream_t stream, bool last_only) {
   if (WmmaCausalAttentionContextLimit(heads, kv_heads, d, ratio) == 0 ||
       n_tokens == 0) {
     return false;
