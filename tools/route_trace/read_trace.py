@@ -14,8 +14,10 @@ moe-expert-sets' routing files use), plus pos [T] (absolute cache position)
 and path [T] (the path code of each row's record). A row is a cache position
 of one session: when a position is computed more than once (rejected drafts
 re-verified after a rollback, a re-run prompt), the latest record wins, which
-is the committed token's routing. Only positions that every exported layer
-covers are kept. Plain Python; numpy is needed only for --npz.
+is the committed token's routing. A request that restarts the positions (a
+reset, or a shorter restored prefix) starts a new segment, seg [T]: segments
+never merge and follow each other in file order. Only positions that every
+exported layer covers are kept. Plain Python; numpy is needed only for --npz.
 """
 
 import argparse
@@ -124,10 +126,26 @@ def by_path(records):
     return dict(out)
 
 
-def positions(records, paths, session=None, layers=None):
-    """{session: {layer: {pos: (ids, weights, path)}}}, latest record winning."""
-    out = defaultdict(lambda: defaultdict(dict))
+def segments(records):
+    """The segment of each record: (session, n), where n counts the session's
+    restarts. A request marker starts a new segment when the session reset or
+    its first computed position lies before the previous request's prompt end
+    (the cache positions restart, so rows of the two must not merge)."""
+    epoch, prompt_end, out = {}, {}, []
     for r in records:
+        if r.path == "request":
+            if r.session in prompt_end and (r.has("reset") or r.pos < prompt_end[r.session]):
+                epoch[r.session] = epoch.get(r.session, 0) + 1
+            prompt_end[r.session] = r.n
+        out.append((r.session, epoch.get(r.session, 0)))
+    return out
+
+
+def positions(records, paths, session=None, layers=None):
+    """{(session, segment): {layer: {pos: (ids, weights, path)}}}, latest
+    record winning within a segment (see segments())."""
+    out = defaultdict(lambda: defaultdict(dict))
+    for r, seg in zip(records, segments(records)):
         if r.path not in paths or r.pos < 0:
             continue
         if session is not None and r.session != session:
@@ -137,7 +155,7 @@ def positions(records, paths, session=None, layers=None):
         for i in range(r.n):
             if i == 0 and r.has("pad_first"):
                 continue  # a padding copy of the next row
-            out[r.session][r.layer][r.pos + i] = (r.row(i), r.weights(i), r.path)
+            out[seg][r.layer][r.pos + i] = (r.row(i), r.weights(i), r.path)
     return out
 
 
@@ -167,29 +185,40 @@ def summary(records):
 
 
 def export(records, paths, session=None):
-    """Rows of one session as lists: (ids [T][L][k], w, pos [T], path [T], layers)."""
+    """Rows of one session as lists: (ids [T][L][k], w, pos [T], path [T],
+    layers, session, seg [T]). Segments (requests that restarted the cache
+    positions) follow each other in file order, each by position."""
     table = positions(records, paths, session)
     if not table:
         raise ValueError(f"no rows on paths {sorted(paths)}")
     if session is None:
-        session = max(table, key=lambda s: sum(len(v) for v in table[s].values()))
-    per_layer = table[session]
-    layers = sorted(per_layer)
-    common = set.intersection(*(set(per_layer[l]) for l in layers))
-    pos = sorted(common)
-    ids = [[per_layer[l][p][0] for l in layers] for p in pos]
-    w = [[per_layer[l][p][1] for l in layers] for p in pos]
-    path = [PATH_CODE[per_layer[layers[0]][p][2]] for p in pos]
-    return ids, w, pos, path, layers, session
+        rows = Counter()
+        for (s, _), per_layer in table.items():
+            rows[s] += sum(len(v) for v in per_layer.values())
+        session = max(rows, key=rows.get)
+    segs = sorted(seg for seg in table if seg[0] == session)
+    layers = sorted({l for seg in segs for l in table[seg]})
+    ids, w, pos, path, seg_of = [], [], [], [], []
+    for seg in segs:
+        per_layer = table[seg]
+        if any(l not in per_layer for l in layers):
+            continue
+        for p in sorted(set.intersection(*(set(per_layer[l]) for l in layers))):
+            ids.append([per_layer[l][p][0] for l in layers])
+            w.append([per_layer[l][p][1] for l in layers])
+            pos.append(p)
+            path.append(PATH_CODE[per_layer[layers[0]][p][2]])
+            seg_of.append(seg[1])
+    return ids, w, pos, path, layers, session, seg_of
 
 
 def save_npz(out, records, paths, session=None):
     import numpy as np
 
-    ids, w, pos, path, layers, session = export(records, paths, session)
+    ids, w, pos, path, layers, session, seg = export(records, paths, session)
     np.savez_compressed(out, ids=np.asarray(ids, np.int32), w=np.asarray(w, np.float32),
                         pos=np.asarray(pos, np.int64), path=np.asarray(path, np.uint8),
-                        layers=np.asarray(layers, np.int32))
+                        seg=np.asarray(seg, np.int32), layers=np.asarray(layers, np.int32))
     return len(pos), len(layers), session
 
 

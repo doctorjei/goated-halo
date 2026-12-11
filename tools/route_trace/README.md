@@ -17,7 +17,7 @@ and the first position it computes. The layout is documented in
 
 | Script | Purpose |
 | --- | --- |
-| `read_trace.py` | Parser, per-path summary, and `--npz` export of ids/w `[T, L, k]` per cache position (latest record wins) |
+| `read_trace.py` | Parser, per-path summary, and `--npz` export of ids/w `[T, L, k]` per cache position and request segment (latest record wins) |
 | `analyze.py` | Union per pass and layer against `k * rows`, token-to-token and step-to-step carry-over, and LRU/static cache replay at budgets, by path |
 
 `python3 tools/route_trace/analyze.py --self-test` checks both scripts on a

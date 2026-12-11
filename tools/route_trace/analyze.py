@@ -33,13 +33,14 @@ def steps(records, path, layers=None):
     """{(session, layer): [(pass, union set, rows, k)]} in file order.
 
     A pass's records of one layer (one per session run) are one step; a
-    padded first row is a copy and is left out."""
+    padded first row is a copy and is left out, and a last_only record
+    counts only its last row (the only one whose experts ran)."""
     out = defaultdict(OrderedDict)
     for r in records:
         if r.path != path or (layers is not None and r.layer not in layers):
             continue
         key = (r.session, r.layer)
-        start = 1 if r.has("pad_first") else 0
+        start = r.n - 1 if r.has("last_only") else 1 if r.has("pad_first") else 0
         step = out[key].setdefault(r.pass_id, [set(), 0, r.k])
         for i in range(start, r.n):
             step[0].update(r.row(i))
@@ -222,8 +223,8 @@ def self_test():
     assert back[5].row(2) == (3, 4) and abs(back[3].weights(0)[0] - .6) < 1e-6
 
     # Export: decode+verify rows 3..6, latest record wins at 5 and 6.
-    ids, w, pos, path_codes, layers, session = read_trace.export(back, {"decode", "verify"})
-    assert pos == [3, 4, 5, 6] and layers == [0, 1] and session == 7
+    ids, w, pos, path_codes, layers, session, seg = read_trace.export(back, {"decode", "verify"})
+    assert pos == [3, 4, 5, 6] and layers == [0, 1] and session == 7 and seg == [0] * 4
     assert ids[0] == [(1, 2), (9, 7)] and ids[2] == [(5, 6), (1, 2)] and ids[3][0] == (5, 7)
     assert path_codes == [1, 2, 2, 2]
 
@@ -244,6 +245,25 @@ def self_test():
     # Draft: padding row skipped, so one row {3,4}.
     assert res["draft"]["union"][2][1] == [2, 2, 1]
     report(res, [2, 4], per_layer=True)
+
+    # A second request that resets the session starts a new segment: its
+    # rows neither overwrite nor interleave with the first request's.
+    F = read_trace.FLAGS
+    more = back + [
+        R("request", F["reset"], -1, 2, 0, 0, 0, 7),
+        R("decode", 0, 0, 1, k, 2, 6, 7, [8, 9], [.5, .5]),
+        R("decode", 0, 1, 1, k, 2, 6, 7, [3, 4], [.5, .5]),
+        R("decode", 0, 0, 1, k, 3, 7, 7, [8, 1], [.5, .5]),
+        R("decode", 0, 1, 1, k, 3, 7, 7, [3, 1], [.5, .5]),
+    ]
+    ids, _, pos, _, _, _, seg = read_trace.export(more, {"decode", "verify"})
+    assert pos == [3, 4, 5, 6, 2, 3] and seg == [0, 0, 0, 0, 1, 1], (pos, seg)
+    assert ids[1][0] == (1, 2) and ids[5][0] == (8, 1)
+    # Layer 0 decode carry: only 2->3 of the second request ({8,9}->{8,1}).
+    assert analyze(more, [2])["decode"]["carry_tokens"][0] == [1, 2]
+    # last_only: only the final row's experts ran, so the union is that row.
+    lo = [R("draft", F["last_only"], 2, 3, k, 0, 1, 7, [1, 2, 3, 4, 5, 6], [.5] * 6)]
+    assert analyze(lo, [2])["draft"]["union"][2][1] == [2, 2, 1]
 
     cpp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "route_trace_selftest.cpp")
     cxx = os.environ.get("CXX", "c++")
