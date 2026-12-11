@@ -384,7 +384,7 @@ public:
     /// Wide prefill passes keep the residual as BF16 between their combines
     /// (ModelTraits::bf16_prefill_residual).
     bool bf16_prefill_residual{false};
-    /// How attention K and V rows are stored (`--kv-cache-type`).
+    /// How attention K and V rows are stored (`--kv-cache`).
     KvCacheType kv_cache_type{KvCacheType::kF16};
   };
 

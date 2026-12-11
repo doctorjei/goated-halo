@@ -74,7 +74,7 @@ These server options work with every modality:
   share the memory of those that do: a request runs when its prompt and the
   first 8,192 generated tokens fit, and waits otherwise. `/props` reports the
   longest prompt as `max_prompt_tokens`.
-- `--kv-cache-type f16|q8_0` (server only, default `f16`): how Qwen3.8
+- `--kv-cache f16|q8_0` (server only, default `f16`): how Qwen3.8
   Flash-Next and Qwen4 35B-A3B store attention keys and values. `q8_0` keeps
   8-bit codes with one f16 scale per 32 values (llama.cpp's Q8_0 rule), about
   half the memory: 13,056 instead of 24,576 bytes per Flash-Next context

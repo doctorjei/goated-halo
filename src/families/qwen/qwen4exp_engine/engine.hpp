@@ -74,7 +74,7 @@ struct ModelOptions {
   /// artifact's own setting, which is always off: no GGUF metadata key sets
   /// it today.
   std::optional<RopeScaling> rope_scaling{};
-  /// How attention K and V rows are stored (`--kv-cache-type`).
+  /// How attention K and V rows are stored (`--kv-cache`).
   KvCacheType kv_cache_type = KvCacheType::kF16;
   /// The model this engine runs (required): its geometry, names and the
   /// shared defaults it overrides (model_traits.hpp). Outlives the Model.
