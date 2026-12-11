@@ -627,12 +627,14 @@ struct InferenceBackend::Impl {
   };
 
   // Uses only `state`, so a deferred request may outlive the backend.
+  // `warmer` is taken when the request is made, so it stays valid too.
   static Result Chat(const std::shared_ptr<const State>& state,
                      const ChatRequest& request, LoraSnapshot selection,
                      std::size_t max_tokens,
                      const sampling::SamplingConfig& sampling_config,
                      const CancellationCheck& is_cancelled,
-                     const TokenCallback& on_token);
+                     const TokenCallback& on_token,
+                     std::shared_ptr<SystemPromptWarmer> warmer = nullptr);
 
   [[nodiscard]] std::shared_ptr<const State> Snapshot() const {
     const std::lock_guard<std::mutex> lock(state_mutex);
@@ -692,11 +694,18 @@ struct InferenceBackend::Impl {
   void Capture(const ChatRequest& request,
                std::span<const TextRunnerToken> tokens, std::size_t end,
                const TextPromptContext* context) const {
-    std::shared_ptr<SystemPromptWarmer> saver;
-    {
-      const std::lock_guard<std::mutex> lock(state_mutex);
-      saver = warmer;
-    }
+    CaptureWith(CurrentWarmer(), request, tokens, end, context);
+  }
+
+  [[nodiscard]] std::shared_ptr<SystemPromptWarmer> CurrentWarmer() const {
+    const std::lock_guard<std::mutex> lock(state_mutex);
+    return warmer;
+  }
+
+  static void CaptureWith(const std::shared_ptr<SystemPromptWarmer>& saver,
+                          const ChatRequest& request,
+                          std::span<const TextRunnerToken> tokens,
+                          std::size_t end, const TextPromptContext* context) {
     if (saver == nullptr || !request.cache_prompt || !request.cache_persist)
       return;
     Logger::Debug("cache",
@@ -1387,14 +1396,16 @@ InferenceBackend::Result InferenceBackend::chat(
     return {};
   }
   return impl_->Chat(state, request, state->Admit(request.lora), max_tokens,
-                     sampling_config, is_cancelled, on_token);
+                     sampling_config, is_cancelled, on_token,
+                     impl_->CurrentWarmer());
 }
 
 InferenceBackend::Result InferenceBackend::Impl::Chat(
     const std::shared_ptr<const State>& state, const ChatRequest& request,
     LoraSnapshot selection, std::size_t max_tokens,
     const sampling::SamplingConfig& sampling_config,
-    const CancellationCheck& is_cancelled, const TokenCallback& on_token) {
+    const CancellationCheck& is_cancelled, const TokenCallback& on_token,
+    std::shared_ptr<SystemPromptWarmer> warmer) {
   const auto request_start = Clock::now();
   state->RequireSupported(request, sampling_config, request.reasoning.enabled);
   auto effective_sampling = sampling_config;
@@ -1405,8 +1416,8 @@ InferenceBackend::Result InferenceBackend::Impl::Chat(
   if (!prompt.has_value() || prompt->tokens.empty()) {
     return {};
   }
-  impl_->Capture(request, prompt->tokens, prompt->shared_prefix_tokens,
-                 prompt->context.get());
+  CaptureWith(warmer, request, prompt->tokens, prompt->shared_prefix_tokens,
+              prompt->context.get());
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);
   if (request.reasoning.budget_tokens &&
@@ -1498,10 +1509,10 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
     // selection admitted now.
     return std::make_shared<Impl::DeferredChat>(
         [state, request, max_tokens, sampling_config,
-         selection = std::move(selection)](const TokenCallback& on_token,
-                                           const CancellationCheck& cancelled) {
+         selection = std::move(selection), warmer = impl_->CurrentWarmer()](
+            const TokenCallback& on_token, const CancellationCheck& cancelled) {
           return Impl::Chat(state, request, selection, max_tokens,
-                            sampling_config, cancelled, on_token);
+                            sampling_config, cancelled, on_token, warmer);
         },
         is_cancelled);
   }
