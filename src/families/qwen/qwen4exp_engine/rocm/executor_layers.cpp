@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 
@@ -1460,6 +1461,52 @@ bool Executor::DefaultAttention(
          c.rope_theta, stream_, s.rope, yarn_);
     StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_);
     StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
+  }
+  // Measurement only (GUFO_ATTN_DUMP=file): appends each attention pass's
+  // new K/V cache rows and the post-RoPE queries of every 64th position:
+  // int32 layer, start, n_tokens, q_heads, kv_heads, dim, n_q; then n_q x
+  // (int32 position, f32 q[q_heads][dim]); f16 k[n_tokens][kv_heads*dim];
+  // f16 v[n_tokens][kv_heads*dim].
+  if (static const char* dump = std::getenv("GUFO_ATTN_DUMP"); dump != nullptr)
+      [[unlikely]] {
+    if (hipStreamSynchronize(stream_) == hipSuccess) {
+      const std::size_t q_row = static_cast<std::size_t>(heads.attn) *
+                                heads.attn_dim;
+      std::vector<float> q(static_cast<std::size_t>(n_tokens) * q_row);
+      std::vector<__half> k(static_cast<std::size_t>(n_tokens) * kv_row);
+      std::vector<__half> v(k.size());
+      const std::size_t at = static_cast<std::size_t>(start_pos) * kv_row;
+      if (hipMemcpy(q.data(), s_.q, q.size() * sizeof(float),
+                    hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(k.data(), s.k_cache + at, k.size() * sizeof(__half),
+                    hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(v.data(), s.v_cache + at, v.size() * sizeof(__half),
+                    hipMemcpyDeviceToHost) == hipSuccess) {
+        if (std::FILE* f = std::fopen(dump, "ab")) {
+          std::int32_t n_q = 0;
+          for (std::uint32_t t = 0; t < n_tokens; ++t)
+            n_q += (start_pos + t) % 64 == 0;
+          const std::int32_t head[7] = {
+              static_cast<std::int32_t>(LayerHandle(l).index()),
+              static_cast<std::int32_t>(start_pos),
+              static_cast<std::int32_t>(n_tokens),
+              static_cast<std::int32_t>(heads.attn),
+              static_cast<std::int32_t>(heads.attn_kv),
+              static_cast<std::int32_t>(heads.attn_dim), n_q};
+          std::fwrite(head, sizeof(head), 1, f);
+          for (std::uint32_t t = 0; t < n_tokens; ++t) {
+            if ((start_pos + t) % 64 != 0)
+              continue;
+            const auto position = static_cast<std::int32_t>(start_pos + t);
+            std::fwrite(&position, sizeof(position), 1, f);
+            std::fwrite(q.data() + t * q_row, sizeof(float), q_row, f);
+          }
+          std::fwrite(k.data(), sizeof(__half), k.size(), f);
+          std::fwrite(v.data(), sizeof(__half), v.size(), f);
+          std::fclose(f);
+        }
+      }
+    }
   }
 
   // A sparse decode pass runs its whole indexer in one launch (see
