@@ -86,8 +86,8 @@ std::size_t RopeSinCosMismatches(const float* values, std::size_t count) {
   return mismatches;
 }
 
-void KvQ8Quantize(const float* values, std::size_t blocks,
-                  std::int8_t* codes, std::uint16_t* scales) {
+void KvQ8Quantize(const float* values, std::size_t blocks, std::int8_t* codes,
+                  std::uint16_t* scales) {
   if (blocks == 0)
     return;
   const std::size_t count = blocks * kKvQ8Block;
