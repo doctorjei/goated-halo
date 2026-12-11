@@ -33,6 +33,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/blaslt.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/families/qwen/qwen4exp_engine/route_trace.hpp"
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_kernels/qwen4exp_ops.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
@@ -1027,6 +1028,89 @@ private:
                   std::uint32_t n_tokens, std::string* error_msg) const;
   bool MoeBatch(const DeviceLayer& l, const float* x, float* out,
                 std::uint32_t rows, std::string* error) const;
+  /// GUFO_ROUTE_TRACE (route_trace.hpp, measurement only): a traced pass's
+  /// rows, each run of which starts at a known cache position. Inactive
+  /// unless the variable is set; never read by the computation.
+  struct RouteTraceRun {
+    std::uint32_t row, rows;  ///< pass rows [row, row + rows)
+    std::int64_t position;    ///< absolute cache position of `row`
+    std::uint64_t session;
+    route_trace::Path path;
+    std::uint8_t flags;
+  };
+  struct RouteTraceState {
+    bool active{false};
+    std::uint64_t pass{0};
+    std::uint32_t row_offset{0};  ///< pass row of the current MoE row 0
+    std::uint8_t flags{0};        ///< added to every record of the call
+    std::vector<RouteTraceRun> runs;
+  };
+  mutable RouteTraceState trace_;
+  mutable std::uint64_t trace_passes_{0};
+  /// Starts a traced pass for this scope (no-op with tracing off).
+  class RouteTraceScope {
+  public:
+    explicit RouteTraceScope(const Executor* e)
+        : e_(route_trace::On() ? e : nullptr) {
+      if (e_ != nullptr) [[unlikely]] {
+        saved_ = std::move(e_->trace_);
+        e_->trace_ = {};
+        e_->trace_.active = true;
+        e_->trace_.pass = ++e_->trace_passes_;
+      }
+    }
+    RouteTraceScope(const RouteTraceScope&) = delete;
+    RouteTraceScope& operator=(const RouteTraceScope&) = delete;
+    ~RouteTraceScope() {
+      if (e_ != nullptr) [[unlikely]]
+        e_->trace_ = std::move(saved_);
+    }
+    void Add(std::uint32_t row, std::uint32_t rows, std::int64_t position,
+             const void* session, route_trace::Path path,
+             std::uint8_t flags = 0) const {
+      if (e_ != nullptr) [[unlikely]]
+        e_->trace_.runs.push_back({row, rows, position,
+                                   route_trace::SessionTag(session), path,
+                                   flags});
+    }
+
+  private:
+    const Executor* e_;
+    RouteTraceState saved_;
+  };
+  /// Moves the traced MoE row window by `first` rows (and adds `flags`)
+  /// for this scope; no-op unless a traced pass is active.
+  class RouteTraceRows {
+  public:
+    RouteTraceRows(const Executor* e, std::uint32_t first,
+                   std::uint8_t flags = 0)
+        : e_(e->trace_.active ? e : nullptr) {
+      if (e_ != nullptr) [[unlikely]] {
+        offset_ = e_->trace_.row_offset;
+        flags_ = e_->trace_.flags;
+        e_->trace_.row_offset += first;
+        e_->trace_.flags |= flags;
+      }
+    }
+    RouteTraceRows(const RouteTraceRows&) = delete;
+    RouteTraceRows& operator=(const RouteTraceRows&) = delete;
+    ~RouteTraceRows() {
+      if (e_ != nullptr) [[unlikely]] {
+        e_->trace_.row_offset = offset_;
+        e_->trace_.flags = flags_;
+      }
+    }
+
+  private:
+    const Executor* e_;
+    std::uint32_t offset_{0};
+    std::uint8_t flags_{0};
+  };
+  /// Writes the routing of `n_tokens` MoE rows of layer `l` (device ids and
+  /// weights, k per row) after synchronizing stream_. Traced passes only.
+  void TraceRoutes(const DeviceLayer& l, const std::int32_t* ids,
+                   const float* weights, std::uint32_t n_tokens,
+                   std::uint8_t flags) const;
   /// Whether a draft of `session` requesting the small head gets it.
   bool UseDraftSubset(const Session& session, bool requested) const noexcept {
     return requested && !model_->draft_output().empty() &&

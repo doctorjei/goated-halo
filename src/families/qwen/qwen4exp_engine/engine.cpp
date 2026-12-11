@@ -18,6 +18,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/families/qwen/qwen4exp_engine/route_trace.hpp"
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
@@ -1291,6 +1292,11 @@ bool Session::SyncImpl(
          tokens_[common] == prompt[common]) {
     ++common;
   }
+  // GUFO_ROUTE_TRACE: the request's prompt and its first computed position.
+  route_trace::Request(
+      session_.get(), static_cast<std::uint32_t>(prompt.size()),
+      common == tokens_.size() ? static_cast<std::uint32_t>(common) : 0,
+      common != tokens_.size());
   if (common == prompt.size() && common == tokens_.size()) {
     return true;
   }

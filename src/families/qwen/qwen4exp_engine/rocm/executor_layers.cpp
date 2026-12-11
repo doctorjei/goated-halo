@@ -1703,6 +1703,10 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   if (!fused)
     ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
                  stream_);
+  if (trace_.active) [[unlikely]]
+    TraceRoutes(
+        l, s_.ids, s_.weights, n_tokens,
+        static_cast<std::uint8_t>(last_only ? route_trace::kLastOnly : 0));
   if (ExpertMatrixRows(n_tokens)) {
     counts_tokens_ = n_tokens;
     if (!Check(hipMemcpyAsync(counts_host_, s_.expert_counts,
@@ -1751,6 +1755,55 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                                  ext::qwen::qwen4exp::StageOutputKind::kMoe);
   }
   return true;
+}
+
+void Executor::TraceRoutes(const DeviceLayer& l, const std::int32_t* ids,
+                           const float* weights, std::uint32_t n_tokens,
+                           std::uint8_t flags) const {
+  // Measurement only: waits for the routing already queued and copies it
+  // out; nothing the pass reads is written. Run() keeps traced passes
+  // eager, so this host code runs on every pass (never while capturing).
+  if (!trace_.active || capturing_ || n_tokens == 0)
+    return;
+  const Config& c = config();
+  const auto handle = LayerHandle(l);
+  const auto layer = static_cast<std::int32_t>(
+      handle.index() == ext::qwen::qwen4exp::Layer::kMtp ? c.num_layers
+                                                         : handle.index());
+  if (!route_trace::LayerWanted(layer))
+    return;
+  const std::uint32_t k = c.num_experts_used;
+  const std::size_t count = std::size_t{n_tokens} * k;
+  std::vector<std::int32_t> host_ids(count);
+  std::vector<float> host_weights(count);
+  if (hipMemcpyAsync(host_ids.data(), ids, count * sizeof(std::int32_t),
+                     hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+      hipMemcpyAsync(host_weights.data(), weights, count * sizeof(float),
+                     hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+      hipStreamSynchronize(stream_) != hipSuccess)
+    return;
+  const std::uint32_t lo = trace_.row_offset;
+  const std::uint32_t hi = lo + n_tokens;
+  for (const auto& run : trace_.runs) {
+    const std::uint32_t first = std::max(lo, run.row);
+    const std::uint32_t end = std::min(hi, run.row + run.rows);
+    if (first >= end)
+      continue;
+    const route_trace::Header h{
+        route_trace::kMagic,
+        route_trace::kVersion,
+        static_cast<std::uint8_t>(run.path),
+        static_cast<std::uint8_t>(flags | trace_.flags | run.flags),
+        layer,
+        static_cast<std::int32_t>(end - first),
+        static_cast<std::int32_t>(k),
+        0,
+        run.position < 0 ? -1 : run.position + (first - run.row),
+        trace_.pass,
+        run.session};
+    const std::size_t at = std::size_t{first - lo} * k;
+    route_trace::Append(h, host_ids.data() + at, host_weights.data() + at);
+  }
 }
 
 bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,

@@ -310,6 +310,14 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     return MtpForward(*item.session, item.tokens, item.hidden_row,
                       {.kv_only = item.kv_only}, error);
   }
+  const RouteTraceScope traced(this);
+  for (std::size_t i = 0; i < items.size(); ++i)
+    traced.Add(offsets[i], static_cast<std::uint32_t>(items[i].tokens.size()),
+               items[i].session->mtp_.position, items[i].session,
+               route_trace::Path::kDraft,
+               static_cast<std::uint8_t>(
+                   route_trace::kBatched |
+                   (items[i].kv_only ? route_trace::kKvOnly : 0)));
   for (const auto& item : items) {
     auto& session = *item.session;
     if (!session.Cancelled() && session.continuation_hooks_) {
@@ -521,6 +529,15 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       return false;
     if (!AnyActive(items))
       return true;
+    if (compact_tail && trace_.active) [[unlikely]] {
+      // Tail row i is item i's final row.
+      for (std::size_t i = 0; i < trace_.runs.size(); ++i) {
+        auto& run = trace_.runs[i];
+        run.position += run.rows - 1;
+        run.row = static_cast<std::uint32_t>(i);
+        run.rows = 1;
+      }
+    }
     if (!MoeBatch(l, tail.mixed, tail.block_out, tail_rows, error))
       return false;
     CombineBatch(tail.mtp_res, nullptr, tail_rows);
@@ -928,6 +945,7 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
   if (l.ffn_gate_exps.format_state != nullptr) {
     for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
       UseScratch(RowScratch(base, r));
+      const RouteTraceRows traced(this, r);
       const bool ok = Moe(l, x + std::size_t{r} * c.hidden_size,
                           out + std::size_t{r} * c.hidden_size,
                           std::min(kDecodeRows, rows - r), error);
@@ -941,6 +959,8 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     return false;
   RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
              c.num_experts, c.num_experts_used, stream_);
+  if (trace_.active) [[unlikely]]
+    TraceRoutes(l, base.ids, base.weights, rows, 0);
   if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
                        error) ||
       !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
@@ -1077,6 +1097,15 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     sparse[i] = c.compress_ratio > 0 && end > c.indexer_top_k;
     complete[i] = c.compress_ratio > 0 ? end / c.compress_ratio : 0;
   }
+  const RouteTraceScope traced(this);
+  for (std::size_t i = 0; i < items.size(); ++i)
+    traced.Add(offsets[i], static_cast<std::uint32_t>(items[i].tokens.size()),
+               items[i].session->position_, items[i].session,
+               items[i].speculative ? route_trace::Path::kVerify
+                                    : route_trace::Path::kDecode,
+               static_cast<std::uint8_t>(
+                   (wide ? route_trace::kWide : 0) |
+                   (items.size() > 1 ? route_trace::kBatched : 0)));
   if (rows > scratch_rows_) {
     return Fail(error, "decode batch exceeds executor capacity");
   }

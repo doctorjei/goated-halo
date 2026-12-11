@@ -11,7 +11,9 @@ namespace gufo::models::qwen4exp::rocm {
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& pass, std::string* error_msg,
                    bool synchronize) const {
-  if (!allow_decode_graphs_)
+  // A routing trace (GUFO_ROUTE_TRACE) reads each layer's routing on the
+  // host, so its passes run eagerly: the same launches a graph records.
+  if (!allow_decode_graphs_ || route_trace::On()) [[unlikely]]
     graph = false;
   // Every pass (and so every capture) ends with its weight prefetches joined.
   const auto body = [&] {
@@ -185,6 +187,11 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     }
   }
   const std::uint32_t start_pos = session.position_;
+  const RouteTraceScope traced(this);
+  traced.Add(0, n, start_pos, &session,
+             prefill_phase ? route_trace::Path::kPrefill
+             : speculative ? route_trace::Path::kVerify
+                           : route_trace::Path::kDecode);
   if (!session.CheckCancellation(error_msg))
     return false;
   if (session.mtp_enabled_ && prefill_phase &&
@@ -770,6 +777,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
               base.inject + std::size_t{first} * c.hc_count * inject_parts_;
           UseScratch(rows);
         }
+        const RouteTraceRows traced_rows(this, first);
         if (!finish(end - first))
           return false;
       }
@@ -2197,6 +2205,9 @@ bool Executor::MtpForward(Session& session,
   }
   if (!EnsureKv(session, session.position_, pos + n, error_msg))
     return false;
+  const RouteTraceScope traced(this);
+  traced.Add(0, n, pos, &session, route_trace::Path::kDraft,
+             output.kv_only ? route_trace::kKvOnly : 0);
   if (session.continuation_hooks_)
     session.continuation_hooks_->BeforeWrite(
         true, pos, pos + n, session.mtp_.blocks,
@@ -2446,8 +2457,12 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   }
   // The discarded padding row shares the final row's routed experts, so
   // preserving multi-row arithmetic does not reread another expert set.
-  if (!Moe(l, s_.mixed, s_.block_out, tail_rows, error_msg, last_only)) {
-    return false;
+  {
+    const RouteTraceRows traced_rows(
+        this, skipped,
+        skipped != 0 && tail_rows == 2 ? route_trace::kPadFirst : 0);
+    if (!Moe(l, s_.mixed, s_.block_out, tail_rows, error_msg, last_only))
+      return false;
   }
   Combine(s_.mtp_res, nullptr, tail_rows);
   if (trace &&
