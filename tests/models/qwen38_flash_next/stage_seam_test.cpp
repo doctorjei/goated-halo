@@ -178,8 +178,8 @@ public:
       return inner_->Ngram(w, error);
     const auto& t = w.ple_table;
     return qfn::NgramTable::OpenEncoded(
-        inner_->Regions(false)[t.shard].file_descriptor, t.file_offset, t.rows,
-        w.config.ple_head_dim, t.RowBytes(),
+        w.PleTableRegions(inner_->Regions(false))[t.shard].file_descriptor,
+        t.file_offset, t.rows, w.config.ple_head_dim, t.RowBytes(),
         GgufRows(t.type, w.config.ple_head_dim, c_.ngram_rows), error);
   }
   [[nodiscard]] std::span<const gufo::core::GgufMappedRegion> Regions(

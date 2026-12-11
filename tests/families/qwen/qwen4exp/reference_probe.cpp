@@ -132,10 +132,7 @@ int main(int argc, char** argv) {
   const auto& c = weights->config;
   std::unique_ptr<q::NgramTable> ngram;
   if (c.ple_layer >= 0) {
-    const auto& t = weights->ple_table;
-    ngram = q::NgramTable::Open(
-        reader->GetMappedRegions()[t.shard].file_descriptor, t.file_offset,
-        t.rows, c.ple_head_dim, t.type, &error);
+    ngram = q::OpenPleTable(*weights, reader->GetMappedRegions(), &error);
     if (!ngram) {
       std::fprintf(stderr, "n-gram table failed: %s\n", error.c_str());
       return 1;
