@@ -76,10 +76,9 @@ public:
 
   std::unique_ptr<NgramTable> Ngram(const ModelWeights& weights,
                                     std::string* error) override {
-    const auto& t = weights.ple_table;
-    return NgramTable::Open(
-        reader_->GetMappedRegions()[t.shard].file_descriptor, t.file_offset,
-        t.rows, weights.config.ple_head_dim, t.type, error);
+    // The table may sit in a side file (ModelWeights::ple_file).
+    return models::qwen4exp::OpenPleTable(weights, reader_->GetMappedRegions(),
+                                          error);
   }
 
   [[nodiscard]] std::span<const core::GgufMappedRegion> Regions(
