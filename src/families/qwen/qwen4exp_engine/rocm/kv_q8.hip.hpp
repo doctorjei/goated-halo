@@ -39,6 +39,21 @@ __device__ inline __half KvQ8StoredScale(float scale) {
   return __float2half_rn(scale);
 }
 
+/// Stores one block from one full wave32: lane i holds the value at
+/// `index`, and the 32 lanes hold one aligned block (index % 32 == lane).
+__device__ inline void KvQ8StoreBlock(float x, std::int8_t* __restrict__ codes,
+                                      __half* __restrict__ scales,
+                                      std::size_t index) {
+  float amax = fabsf(x);
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1)
+    amax = fmaxf(amax, __shfl_xor(amax, offset, kKvQ8Block));
+  const float scale = KvQ8Scale(amax);
+  codes[index] = KvQ8Code(x, KvQ8InverseScale(scale));
+  if (index % kKvQ8Block == 0)
+    scales[index / kKvQ8Block] = KvQ8StoredScale(scale);
+}
+
 /// A stored value as readers see it.
 __device__ inline float KvQ8Value(std::int8_t code, __half scale) {
   return static_cast<float>(code) * __half2float(scale);
