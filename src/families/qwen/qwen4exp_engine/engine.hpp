@@ -22,6 +22,7 @@
 #include "src/families/qwen/qwen4exp_engine/dflash2.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2_policy.hpp"
 #include "src/families/qwen/qwen4exp_engine/hidden_rows.hpp"
+#include "src/families/qwen/qwen4exp_engine/kv_cache_type.hpp"
 #include "src/families/qwen/qwen4exp_engine/mask_builder.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_policy.hpp"
 #include "src/families/qwen/qwen4exp_engine/screened_row.hpp"
@@ -101,6 +102,8 @@ struct ModelOptions {
   /// artifact's own setting, which is always off: no GGUF metadata key sets
   /// it today.
   std::optional<RopeScaling> rope_scaling{};
+  /// How attention K and V rows are stored (`--kv-cache-type`).
+  KvCacheType kv_cache_type = KvCacheType::kF16;
   /// The model this engine runs (required): its geometry, names and the
   /// shared defaults it overrides (model_traits.hpp). Outlives the Model.
   const ModelTraits* traits = nullptr;
