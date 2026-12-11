@@ -80,6 +80,7 @@ time per new token than the exact kernel.
 | --- | --- | --- |
 | `GUFO_PRECISION` | `fp16` | `exact`: Gufo's exact kernels for the draft head's prompt pass and the I4R128 prompt down outputs and epilogue. `fp16`: the faster kernels, which differ within tolerance. |
 | `--warm-system-prompt` | `auto` | `auto`: save the newest system message of 1,024+ tokens, one file per model, under `--cache-disk` or `~/.cache/gufo`, and prefill it at startup. `FILE`: warm from a fixed file, written only while it is missing. `off`: neither. |
+| `GUFO_INDEXER_SELECT` | `exact` | `approx`: select indexer blocks from the matrix-core scores alone, skipping the exact rescoring near the cut. 1–6 % less prefill time per new token at 177K–198K cached tokens on Flash-Next (December 2026), but selections can differ from Gufo's exact scorer and NLL rises past 64K. Kept to revisit. |
 | `GUFO_WIDE_KEEP_GIB` | `8` | Minimum free memory (GiB, device and host, above Gufo's floor) for keeping the wide pass scratch mapped between prompts; `0` keeps it down to the floor, a value above installed memory never keeps it. Gufo's own memory mapping takes it back first when it runs short. |
 
 ## Upstream

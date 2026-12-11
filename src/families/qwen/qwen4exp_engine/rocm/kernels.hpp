@@ -25,16 +25,28 @@
 namespace gufo::models::qwen4exp::rocm {
 
 /// GUFO_PRECISION=exact selects the exact kernels instead of the default
-/// (`fp16`) faster ones whose results differ within tolerance: indexer scoring
-/// on the matrix cores (SelectBlocks) and the f16 outputs of the I4R128 prompt
-/// down projection (I4rDown), which also rotate each slot's output so the
-/// combine runs the MoE epilogue. Read once.
+/// (`fp16`) faster ones whose results differ within tolerance: the f16 outputs
+/// of the I4R128 prompt down projection (I4rDown), which also rotate each
+/// slot's output so the combine runs the MoE epilogue. Read once.
 inline bool ExactNumerics() {
   static const bool exact = [] {
     const char* v = std::getenv("GUFO_PRECISION");
     return v != nullptr && std::string_view(v) == "exact";
   }();
   return exact;
+}
+
+/// GUFO_INDEXER_SELECT=approx: prompt passes select indexer blocks from the
+/// matrix-core scores alone, without the exact rescoring of blocks near the
+/// cut. Faster at deep contexts, but about 0.03 % of selections differ from
+/// the exact scorer's and Flash-Next NLL rises past 64K. Off by default; kept
+/// to revisit.
+inline bool ApproxIndexerSelection() {
+  static const bool approx = [] {
+    const char* v = std::getenv("GUFO_INDEXER_SELECT");
+    return v != nullptr && std::string_view(v) == "approx";
+  }();
+  return approx;
 }
 
 /// Stable per-prefix rollback addresses. Growing the depth does not move

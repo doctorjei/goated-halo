@@ -2472,7 +2472,8 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
   const std::uint32_t grid_blocks =
       live_blocks != 0 ? std::min(live_blocks, max_blocks) : max_blocks;
   // Prompt passes (more than 8 rows) score on the matrix cores; decode and
-  // draft verification keep SelectScoreKernel.
+  // draft verification keep SelectScoreKernel. The repairing mark makes the
+  // selection exact; ApproxIndexerSelection() marks the scores as they are.
   if (n_tokens > 8) {
     auto* key_max = reinterpret_cast<std::uint32_t*>(
         scores + (static_cast<std::size_t>(n_tokens) * max_blocks));
@@ -2484,11 +2485,13 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
     hipLaunchKernelGGL(SelectScoreWmmaKernel, wgrid, dim3(256), 0, stream, q,
                        blocks, scores, n_tokens, start_pos, first_token, ratio,
                        budget, max_blocks, grid_blocks, key_max);
-    hipLaunchKernelGGL((SelectMarkKernel<kThreads, true>), dim3(n_tokens),
-                       dim3(kThreads), 0, stream, mask, scores, start_pos,
-                       first_token, ratio, budget, mask_words, max_blocks, q,
-                       blocks, key_max);
-    return;
+    if (!ApproxIndexerSelection()) {
+      hipLaunchKernelGGL((SelectMarkKernel<kThreads, true>), dim3(n_tokens),
+                         dim3(kThreads), 0, stream, mask, scores, start_pos,
+                         first_token, ratio, budget, mask_words, max_blocks, q,
+                         blocks, key_max);
+      return;
+    }
   } else {
     const dim3 grid(n_tokens, (grid_blocks + kThreads - 1) / kThreads);
     hipLaunchKernelGGL(SelectScoreKernel, grid, dim3(kThreads), 0, stream, q,
