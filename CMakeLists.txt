@@ -1016,10 +1016,13 @@ endfunction()
   add_subdirectory(tests/models/embedding_gemma2)
 
   add_test(NAME gufo_version COMMAND gufo --version)
+  # Match the version line literally: a version or revision may hold regex
+  # metacharacters such as '+'.
+  string(REGEX REPLACE "([][+.*?()^$|\\])" "\\\\\\1" gufo_version_line
+    "gufo version ${GUFO_RELEASE_VERSION} (${GUFO_REVISION})")
   set_tests_properties(gufo_version PROPERTIES
     LABELS "cpu"
-    PASS_REGULAR_EXPRESSION
-      "gufo version ${GUFO_RELEASE_VERSION} \\(${GUFO_REVISION}\\)")
+    PASS_REGULAR_EXPRESSION "${gufo_version_line}")
 
   add_test(NAME gufo_help COMMAND gufo --help)
   set_tests_properties(gufo_help PROPERTIES LABELS "cpu")
