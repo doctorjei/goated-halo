@@ -1155,7 +1155,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           " MTP decoding requires --mtp-model or a GGUF with its MTP block";
     return nullptr;
   }
-  auto kv_cache_type = KvCacheType::kF16;
+  auto kv_cache_type = KvCacheType::kQ8_0;
   if (const auto* kv_option = ext::FindOption<std::string>(
           options.provider_options, "--kv-cache")) {
     const auto parsed = ParseKvCacheType(*kv_option);
