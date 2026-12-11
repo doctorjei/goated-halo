@@ -1262,7 +1262,7 @@ bool Executor::DefaultAttention(
           WeightsOf(l.attn_qkv), l.attn_qkv.data,
           static_cast<const __half*>(s_.x_half), l.attn_q_norm.f32(),
           l.attn_k_norm.f32(), s_.q, s_.attn_gate, s.k_cache, s.v_cache,
-          n_tokens, pos, c.rope_theta, c.rms_eps, heads.attn, c.hidden_size,
+          {s.k_q8, s.v_q8, s.k_scale, s.v_scale}, n_tokens, pos, c.rope_theta, c.rms_eps, heads.attn, c.hidden_size,
           stream_, s.rope, yarn_);
       if (!prepared) {
         AssignError(error_msg, "fused attention projection failed");

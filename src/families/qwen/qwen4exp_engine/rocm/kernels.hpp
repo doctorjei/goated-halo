@@ -301,6 +301,15 @@ bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                    std::uint32_t n_tokens, std::uint32_t rank,
                    std::uint32_t hc_dim, hipStream_t stream);
 
+/// q8_0 K/V cache rows (rocm/kv_q8.hip.hpp): int8 codes and one f16 scale per
+/// 32 values. All null for an f16 cache.
+struct KvQ8Rows {
+  std::int8_t* k{};
+  std::int8_t* v{};
+  __half* k_scale{};
+  __half* v_scale{};
+};
+
 /// Weight rows of the dense F16 WMMA routes (AttentionF16Gemm, DenseF16Gemm,
 /// DenseF16SsmGemm): Q8_0 codes decoded to F16
 /// in LDS, or F16 rows staged as they are (a BF16 projection uploaded as
@@ -309,7 +318,8 @@ enum class DenseWeights { kQ8_0, kF16 };
 
 /// Stacked Q8_0 QKV projection [(2 heads + 4) x 256, hidden], head
 /// normalization and RoPE: [13312,2560] Flash-Next, [9216,2048] Qwen4.
-/// Writes Q/gates in F32 and K/V caches in F16, preserving separate rounding.
+/// Writes Q/gates in F32 and K/V caches in F16 (or q8_0 when `q8.k` is set),
+/// preserving separate rounding.
 /// Fixed geometry: 24 or 16 query heads, two KV heads, 256 dimensions, 64
 /// rotary.
 /// Requires at least 1024 tokens; cache capacity must include position +
@@ -318,7 +328,7 @@ enum class DenseWeights { kQ8_0, kF16 };
 bool AttentionF16Gemm(const void* weights, const __half* input,
                       const float* q_gamma, const float* k_gamma, float* query,
                       float* gate, __half* keys, __half* values,
-                      std::uint32_t n_tokens, const std::uint32_t* position,
+                      const KvQ8Rows& q8, std::uint32_t n_tokens, const std::uint32_t* position,
                       float theta, float eps, std::uint32_t heads,
                       std::uint32_t hidden, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
@@ -326,10 +336,10 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
 bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
                       const __half* input, const float* q_gamma,
                       const float* k_gamma, float* query, float* gate,
-                      __half* keys, __half* values, std::uint32_t n_tokens,
-                      const std::uint32_t* position, float theta, float eps,
-                      std::uint32_t heads, std::uint32_t hidden,
-                      hipStream_t stream,
+                      __half* keys, __half* values, const KvQ8Rows& q8,
+                      std::uint32_t n_tokens, const std::uint32_t* position,
+                      float theta, float eps, std::uint32_t heads,
+                      std::uint32_t hidden, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
                       const YarnRope& yarn = {});
 
@@ -609,15 +619,6 @@ void UnpackQGate(const float* qg, std::uint32_t qg_stride, float* q,
                  float* gate, float* k, float* v, std::uint32_t n_tokens,
                  std::uint32_t heads, std::uint32_t d, std::uint32_t kv_width,
                  hipStream_t stream);
-
-/// q8_0 K/V cache rows (rocm/kv_q8.hip.hpp): int8 codes and one f16 scale per
-/// 32 values. All null for an f16 cache.
-struct KvQ8Rows {
-  std::int8_t* k{};
-  std::int8_t* v{};
-  __half* k_scale{};
-  __half* v_scale{};
-};
 
 /// Unpacks a stacked Q/gate/K/V projection, normalizes and rotates Q/K,
 /// and writes the K/V caches: f16 rows, or q8_0 rows when `q8.k` is set
