@@ -504,8 +504,8 @@ void CheckRerotationQ8(const std::vector<float>& path, std::uint32_t rows,
   write(path.back(), &expected, &expected_scales);
   for (std::size_t hop = 1; hop + 1 < path.size(); ++hop)
     if (!q::RerotateKeysQ8(rotated.get(), rotated_scales.get(), rotated.get(),
-                           rotated_scales.get(), 0, rows, kKvHeads, kDim, 64,
-                           1, 1e7F, nullptr, rope_for(path[hop - 1]),
+                           rotated_scales.get(), 0, rows, kKvHeads, kDim, 64, 1,
+                           1e7F, nullptr, rope_for(path[hop - 1]),
                            rope_for(path[hop]), nullptr))
       throw std::runtime_error("q8_0 re-rotation rejected the geometry");
   // The last hop copies (as a capture does), from row `first`.
@@ -555,8 +555,8 @@ void CheckRerotationQ8(const std::vector<float>& path, std::uint32_t rows,
     if (error > bound)
       throw std::runtime_error(
           "q8_0 re-rotated key differs from a direct write: position " +
-          std::to_string(i / kKvWidth) + " dim " +
-          std::to_string(i % kDim) + ", " + std::to_string(error) + " steps");
+          std::to_string(i / kKvWidth) + " dim " + std::to_string(i % kDim) +
+          ", " + std::to_string(error) + " steps");
   }
   std::cout << "q8_0 dynamic YaRN re-rotation " << path.front() << " -> "
             << path.back() << " in " << path.size() - 1 << " hops over " << rows
