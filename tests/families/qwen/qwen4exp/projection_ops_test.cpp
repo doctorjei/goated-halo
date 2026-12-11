@@ -275,9 +275,9 @@ void CheckAttentionProjection(
                            static_cast<float*>(expected[0]) + 8,
                            static_cast<float*>(expected[1]) + 8,
                            static_cast<__half*>(expected[2]) + 8,
-                           static_cast<__half*>(expected[3]) + 8, {}, batch,
-                           24, 2, 256, 64, position, 1e7F, 1e-6F, nullptr,
-                           nullptr, false, yarn))
+                           static_cast<__half*>(expected[3]) + 8, {}, batch, 24,
+                           2, 256, 64, position, 1e7F, 1e-6F, nullptr, nullptr,
+                           false, yarn))
     throw std::runtime_error("attention preparation rejected the model shape");
   hipStream_t stream = nullptr;
   hipGraph_t graph = nullptr;
@@ -328,9 +328,8 @@ void CheckAttentionProjection(
                           static_cast<float*>(actual[0]) + 8,
                           static_cast<float*>(actual[1]) + 8,
                           static_cast<__half*>(actual[2]) + 8,
-                          static_cast<__half*>(actual[3]) + 8, {}, 0,
-                          position, 1e7F, 1e-6F, 24, 2560, nullptr, nullptr,
-                          yarn))
+                          static_cast<__half*>(actual[3]) + 8, {}, 0, position,
+                          1e7F, 1e-6F, 24, 2560, nullptr, nullptr, yarn))
     throw std::runtime_error("attention fusion accepted an empty batch");
   // q8_0 caches: the fused epilogue stores the blocks PrepareAttention does,
   // and leaves the guards around them.
