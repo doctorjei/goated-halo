@@ -116,19 +116,25 @@ def union_stats(st):
 
 def carry_tokens(records, path, layers=None, measure="pick", cover=None):
     """{layer: [shared, total]}: kept picks shared with the previous
-    position's kept picks."""
+    position's kept picks. Under --measure contribution a row without norms
+    (a last_only record's rows whose experts did not run) has no kept picks
+    and is left out."""
     table = read_trace.positions(records, {path}, layers=layers)
     out = defaultdict(lambda: [0, 0])
     for per_layer in table.values():
         for layer, rows in per_layer.items():
             def kept(p):
                 ids, w, _, norms, _ = rows[p]
+                if measure == "contribution" and any(x != x for x in norms):
+                    return None
                 return picks(ids, w, norms, measure, cover)[1]
             for p in sorted(rows):
                 if p - 1 not in rows:
                     continue
-                cur = kept(p)
-                out[layer][0] += len(cur & kept(p - 1))
+                cur, prev = kept(p), kept(p - 1)
+                if cur is None or prev is None:
+                    continue
+                out[layer][0] += len(cur & prev)
                 out[layer][1] += len(cur)
     return out
 
@@ -369,6 +375,14 @@ def self_test():
     h, dm, mh, ma = c_res["replay"]["static"][1][0]
     assert (h, dm) == (2, 3) and abs(mh - 1.7) < 1e-6 and abs(ma - 3.0) < 1e-6
     report({"decode": c_res}, [1], measure="contribution", cover=.7)
+    # A last_only record (k = 2, rows 0..2) carries norms only for its last
+    # row: contribution analyses use that row and skip the NaN rows.
+    nan = float("nan")
+    lo2 = [R("draft", F["last_only"], 2, 3, k, 0, 1, 7, [1, 2, 3, 4, 5, 6], [.5] * 6, 0,
+             read_trace.array("f", [nan, nan, nan, nan, 1., 2.]),
+             read_trace.array("f", [nan, nan, 3.]), read_trace.array("f", [0., 0., 0.]))]
+    lo_res = analyze(lo2, [2], measure="contribution", cover=.5)["draft"]
+    assert lo_res["union"][2][1] == [1, 2, 1, 1] and lo_res["carry_tokens"][2] == [0, 0]
     try:
         analyze(back, [1], measure="contribution")
         raise AssertionError("contribution without norms must fail")
