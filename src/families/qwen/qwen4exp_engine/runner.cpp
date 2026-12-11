@@ -1196,7 +1196,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   std::optional<Dflash2CostTable> dflash2_costs;
   if (use_dflash && !(dflash2_costs = MachineDflash2Costs(traits, error)))
     return nullptr;
-  auto kv_cache_type = KvCacheType::kF16;
+  auto kv_cache_type = KvCacheType::kQ8_0;
   if (const auto* kv_option = ext::FindOption<std::string>(
           options.provider_options, "--kv-cache")) {
     const auto parsed = ParseKvCacheType(*kv_option);
