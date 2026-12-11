@@ -946,12 +946,12 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       long_context_option != nullptr && *long_context_option;
   auto kv_cache_type = KvCacheType::kF16;
   if (const auto* kv_option = ext::FindOption<std::string>(
-          options.provider_options, "--kv-cache-type")) {
+          options.provider_options, "--kv-cache")) {
     const auto parsed = ParseKvCacheType(*kv_option);
     if (!parsed) {
       if (error)
         *error =
-            "--kv-cache-type must be f16 or q8_0, not '" + *kv_option + "'";
+            "--kv-cache must be f16 or q8_0, not '" + *kv_option + "'";
       return nullptr;
     }
     kv_cache_type = *parsed;

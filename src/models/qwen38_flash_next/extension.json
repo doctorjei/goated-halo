@@ -132,7 +132,7 @@
       "help": "Spend extra memory for speed at very long contexts: an indexer selection buffer of up to 512 MiB instead of 20 MiB"
     },
     {
-      "name": "--kv-cache-type",
+      "name": "--kv-cache",
       "type": "string",
       "commands": [
         "serve"
