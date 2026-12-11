@@ -1,0 +1,334 @@
+name: Goated release
+
+# Fork-only (Goated Halo). Builds a goated-MAJOR.MINOR.YYYYMMDD[-N] tag into
+# the Windows ZIP and a portable Linux tarball, each with a .sha256, and
+# publishes them as the tag's GitHub release. Both binaries report
+#   gufo version <tag> (based on upstream <X.Y.Z>+<N>, <rev8>)
+# where X.Y.Z is the newest upstream release reachable from the tag's merge
+# base with upstream main, N the upstream commits after it up to that base,
+# and rev8 the tag's commit.
+#
+# A pushed tag builds with its own workflow files. A dispatch builds the tag's
+# source with the dispatching ref's workflows and tools, for tags older than
+# this workflow.
+run-name: Goated release ${{ inputs.tag || github.ref_name }}
+
+on:
+  push:
+    tags: [ 'goated-*' ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example goated-0.1.20261211
+        required: true
+        type: string
+      publish:
+        description: Publish the release (off keeps it a draft)
+        required: false
+        default: true
+        type: boolean
+      windows-checks:
+        description: Require the Windows CPU checks (check-pr) of the tag
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: goated-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Identify release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.identify.outputs.tag }}
+      commit: ${{ steps.identify.outputs.commit }}
+      version: ${{ steps.identify.outputs.version }}
+      revision: ${{ steps.identify.outputs.revision }}
+      upstream: ${{ steps.identify.outputs.upstream }}
+      rev: ${{ steps.identify.outputs.rev }}
+      upstream-release: ${{ steps.identify.outputs.upstream-release }}
+      upstream-base: ${{ steps.identify.outputs.upstream-base }}
+    steps:
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^goated-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.[0-9]{8}(-[1-9][0-9]*)?$ ]]; then
+            echo "Expected a release tag like goated-0.1.20261211 or goated-0.1.20261211-1, got: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute version
+        id: identify
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/gufo-org/gufo.git \
+            '+refs/heads/main:refs/remotes/upstream/main' '+refs/tags/v*:refs/tags/v*'
+          commit=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          rev=${commit:0:8}
+          base=$(git merge-base "$commit" refs/remotes/upstream/main)
+          # Releases only: skip pre-release and other suffixed v-tags.
+          tags=$(git tag --merged "$base" --list 'v*' --sort=-v:refname)
+          last=$(grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' <<<"$tags" | sed -n 1p || true)
+          if [[ -z "$last" ]]; then
+            echo "No upstream release tag is reachable from $base" >&2
+            exit 1
+          fi
+          count=$(git rev-list --count "$last..$base")
+          upstream="${last#v}+$count"
+          revision="based on upstream $upstream, $rev"
+          {
+            echo "tag=$RELEASE_TAG"
+            echo "commit=$commit"
+            echo "version=$RELEASE_TAG"
+            echo "revision=$revision"
+            echo "upstream=$upstream"
+            echo "rev=$rev"
+            echo "upstream-release=$last"
+            echo "upstream-base=$base"
+          } >> "$GITHUB_OUTPUT"
+          echo "gufo version $RELEASE_TAG ($revision)" >> "$GITHUB_STEP_SUMMARY"
+
+  # Uploads windows-release-<tag>-<run attempt>: the ZIP and its checksum,
+  # after checking the extracted ZIP's --version line exactly.
+  windows:
+    name: Windows
+    needs: prepare
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/windows-build.yml
+    with:
+      release-tag: ${{ needs.prepare.outputs.tag }}
+      source-repository: ${{ github.repository }}
+      release-version: ${{ needs.prepare.outputs.version }}
+      release-revision: ${{ needs.prepare.outputs.revision }}
+      part: bundle
+
+  windows-checks:
+    name: Windows checks
+    needs: prepare
+    if: github.event_name == 'push' || inputs.windows-checks
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/windows-build.yml
+    with:
+      release-tag: ${{ needs.prepare.outputs.tag }}
+      source-repository: ${{ github.repository }}
+      release-version: ${{ needs.prepare.outputs.version }}
+      release-revision: ${{ needs.prepare.outputs.revision }}
+      part: checks
+
+  # The shipped lock-mode package (.#release) as a self-contained bundle:
+  # gufo/ holds the launchers and binary, runtime/ the libraries.
+  linux:
+    name: Linux
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_REVISION: ${{ needs.prepare.outputs.revision }}
+      RELEASE_UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+      RELEASE_REV: ${{ needs.prepare.outputs.rev }}
+      RELEASE_SOURCE: ${{ github.workspace }}/release-source
+    steps:
+      - name: Check out release tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          path: release-source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        with:
+          determinate: false
+          extra-conf: |
+            extra-substituters = https://gufo.cachix.org
+            extra-trusted-public-keys = gufo.cachix.org-1:rfZe3n4lHINgyoACKzs5EthIZmBNvEyCCtufUpth0PE=
+
+      - name: Identify the NPU designs
+        id: npu
+        run: |
+          set -euo pipefail
+          drv=$(nix eval --raw --impure --file tools/ci/goated-release.nix \
+            --argstr source "$RELEASE_SOURCE" --argstr tag "$RELEASE_TAG" \
+            --argstr upstream "$RELEASE_UPSTREAM" --argstr rev "$RELEASE_REV" --apply 'p: if p.npuDesigns or null == null then "" else p.npuDesigns.drvPath')
+          echo "drv=$drv" >> "$GITHUB_OUTPUT"
+          echo "key=gufo-npu-designs-v2-$(basename "${drv:-none}" .drv)" >> "$GITHUB_OUTPUT"
+
+      # Restore only: main's validation runs keep these caches warm.
+      - name: Restore NPU designs
+        id: npu-cache
+        if: steps.npu.outputs.drv != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/gufo-npu-designs
+          key: ${{ steps.npu.outputs.key }}
+          restore-keys: |
+            gufo-npu-designs-v2-
+
+      - name: Import NPU designs
+        if: steps.npu-cache.outputs.cache-matched-key != ''
+        run: |
+          while IFS= read -r root; do
+            if ! nix copy --no-check-sigs --from file:///tmp/gufo-npu-designs "$root"; then
+              echo "::warning::NPU cache import failed; missing designs will be rebuilt"
+            fi
+          done < /tmp/gufo-npu-designs/roots.txt
+
+      - name: Build NPU designs
+        if: steps.npu.outputs.drv != ''
+        timeout-minutes: 30
+        env:
+          NPU_DRV: ${{ steps.npu.outputs.drv }}
+        run: nix build --no-link "$NPU_DRV^*" --print-build-logs --cores 2 --max-jobs 4
+
+      # The package's install check compares both --version lines exactly.
+      - name: Build release package
+        timeout-minutes: 75
+        run: |
+          set -euo pipefail
+          nix build --impure --file tools/ci/goated-release.nix \
+            --argstr source "$RELEASE_SOURCE" --argstr tag "$RELEASE_TAG" \
+            --argstr upstream "$RELEASE_UPSTREAM" --argstr rev "$RELEASE_REV" \
+            --out-link result --print-build-logs --cores 4 --max-jobs 1
+
+      - name: Pack and verify the portable bundle
+        run: |
+          set -euo pipefail
+          name="gufo-$RELEASE_TAG-linux-x86_64"
+          python3 tools/ci/linux_artifact.py pack --package result \
+            --revision "$RELEASE_COMMIT" --output "dist/$name/gufo"
+          python3 tools/ci/linux_artifact.py verify --source "dist/$name/gufo" --revision "$RELEASE_COMMIT"
+          expected="gufo version $RELEASE_VERSION ($RELEASE_REVISION)"
+          for program in gufo gufo-server; do
+            actual=$("dist/$name/gufo/$program" --version)
+            if [[ "$(sed -n 1p <<<"$actual")" != "$expected" ]] ||
+              ! grep -Fxq 'Extension selection: lock' <<<"$actual"; then
+              echo "$program reports '$actual', expected '$expected'" >&2
+              exit 1
+            fi
+          done
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -I 'gzip -1 -n' -cf "$name.tar.gz" -C dist "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          du -h "$name.tar.gz"
+
+      - name: Upload Linux release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-release-${{ needs.prepare.outputs.tag }}-${{ github.run_attempt }}
+          path: |
+            gufo-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz
+            gufo-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # The release is a draft until every asset is attached, then published.
+  release:
+    name: Publish release
+    needs: [ prepare, windows, windows-checks, linux ]
+    if: >-
+      always() && needs.prepare.result == 'success' && needs.windows.result == 'success' &&
+      needs.linux.result == 'success' && (needs.windows-checks.result == 'success' ||
+      needs.windows-checks.result == 'skipped' && github.event_name == 'workflow_dispatch' && !inputs.windows-checks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_REVISION: ${{ needs.prepare.outputs.revision }}
+      UPSTREAM_RELEASE: ${{ needs.prepare.outputs.upstream-release }}
+      UPSTREAM_BASE: ${{ needs.prepare.outputs.upstream-base }}
+      UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+      PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+    steps:
+      - name: Download Windows release
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.windows.outputs.artifact-name }}
+          path: assets
+
+      - name: Download Linux release
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-release-${{ needs.prepare.outputs.tag }}-${{ github.run_attempt }}
+          path: assets
+
+      - name: Verify assets
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          expected=(
+            "gufo-$RELEASE_TAG-linux-x86_64.tar.gz" "gufo-$RELEASE_TAG-linux-x86_64.tar.gz.sha256"
+            "gufo-$RELEASE_TAG-windows-x86_64.zip" "gufo-$RELEASE_TAG-windows-x86_64.zip.sha256"
+          )
+          diff <(printf '%s\n' "${expected[@]}") <(find . -type f -printf "%P\n" | LC_ALL=C sort)
+          # The Windows checksum file may end its line in CRLF.
+          for sums in *.sha256; do
+            tr -d '\r' < "$sums" | sha256sum --check --strict
+          done
+
+      - name: Write release notes
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Goated Halo \`$RELEASE_TAG\`, based on upstream Gufo [$UPSTREAM_RELEASE](https://github.com/gufo-org/gufo/releases/tag/$UPSTREAM_RELEASE) plus ${UPSTREAM#*+} commits (upstream base [\`${UPSTREAM_BASE:0:8}\`](https://github.com/gufo-org/gufo/commit/$UPSTREAM_BASE)).
+
+          \`gufo --version\` prints \`gufo version $RELEASE_VERSION ($RELEASE_REVISION)\`.
+
+          What this fork changes: [GOATEDHALO.md](https://github.com/$GH_REPO/blob/$RELEASE_TAG/GOATEDHALO.md).
+          EOF
+
+      # A rerun reuses its own draft; a published release is never changed.
+      - name: Create draft release
+        run: |
+          set -euo pipefail
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$draft" != true ]]; then
+              echo "Release $RELEASE_TAG is already published" >&2
+              exit 1
+            fi
+            gh release edit "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$RELEASE_TAG" --draft --verify-tag --title "$RELEASE_TAG" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+      - name: Attach assets
+        run: gh release upload "$RELEASE_TAG" --clobber assets/*
+
+      - name: Publish release
+        if: env.PUBLISH == 'true'
+        run: gh release edit "$RELEASE_TAG" --draft=false --latest
