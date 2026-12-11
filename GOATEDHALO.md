@@ -11,8 +11,8 @@ those still in review and those that relax upstream's exactness rules.
 
 ## What differs from Gufo
 
-**Fast by default.** Gufo keeps several computations bit-exact: the same bytes
-however a prompt is split into passes, and exact F32 indexer scores. Goated Halo
+**Fast by default.** Gufo keeps several computations bit-exact, such as the same
+bytes however a prompt is split into passes. Goated Halo
 uses faster kernels whose results differ within tolerance (greedy replies were
 identical in every A/B below). `GUFO_PRECISION=exact` brings back Gufo's exact
 kernels for all of them.
@@ -28,7 +28,7 @@ Q8_0 MTP head unless noted; times are first token unless noted.
 
 | Change | Effect | Exact? |
 | --- | --- | --- |
-| Indexer block scoring on the matrix cores, prompt passes | first token −3 % at 65K to −8 % at 225K deep cached turns | no (`GUFO_PRECISION=exact`) |
+| Indexer block scoring on the matrix cores, prompt passes | first token −3 % at 65K to −8 % at 225K deep cached turns, measured before the exact-selection repair (upstream measured that the repair keeps about 90 % of the gain) | yes: blocks near the cut are rescored exactly, so the selection equals Gufo's |
 | Draft head's prompt pass on the wide routes | about −1 % on long cached turns | no (`GUFO_PRECISION=exact`) |
 | Wide pass scratch kept mapped between prompts | −6.5 to −7.5 % on turns at 92K–105K depth; up to −5 to −9 % on warm 8K prompts | yes |
 | Wide pass scratch mapped at load | first prompt after start −5 % | yes |
@@ -78,7 +78,7 @@ time per new token than the exact kernel.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `GUFO_PRECISION` | `fp16` | `exact`: Gufo's exact kernels for the indexer, the draft head's prompt pass and the I4R128 prompt down outputs and epilogue. `fp16`: the faster kernels, which differ within tolerance. |
+| `GUFO_PRECISION` | `fp16` | `exact`: Gufo's exact kernels for the draft head's prompt pass and the I4R128 prompt down outputs and epilogue. `fp16`: the faster kernels, which differ within tolerance. |
 | `--warm-system-prompt` | `auto` | `auto`: save the newest system message of 1,024+ tokens, one file per model, under `--cache-disk` or `~/.cache/gufo`, and prefill it at startup. `FILE`: warm from a fixed file, written only while it is missing. `off`: neither. |
 | `GUFO_WIDE_KEEP_GIB` | `8` | Minimum free memory (GiB, device and host, above Gufo's floor) for keeping the wide pass scratch mapped between prompts; `0` keeps it down to the floor, a value above installed memory never keeps it. Gufo's own memory mapping takes it back first when it runs short. |
 

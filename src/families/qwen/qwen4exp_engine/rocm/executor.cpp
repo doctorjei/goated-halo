@@ -789,7 +789,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                                 (e->options_.long_context_memory ? 128 : 5);
   e->select_score_floats_ = std::max(kVecBatch * score_stride,
                                      std::min(score_cap, 512 * score_stride));
-  s.scores = f32(e->select_score_floats_);
+  s.scores = f32(e->select_score_floats_ + kSelectScoreExtraFloats);
   s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
                         kAttnSplits * (c.head_dim + 2));
   s.attn_lists = Alloc<std::uint32_t>(
