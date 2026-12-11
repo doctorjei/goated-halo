@@ -41,6 +41,7 @@
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/families/qwen/vision/device_input.hpp"
+#include "src/families/qwen/qwen4exp_engine/kv_cache_type.hpp"
 
 namespace gufo::models::qwen4exp {
 class Session;
@@ -412,6 +413,8 @@ public:
     /// After the stream has drained: false with the first failure of a
     /// queued exchange.
     std::function<bool(std::string*)> reduce_status;
+    /// How attention K and V rows are stored (`--kv-cache-type`).
+    KvCacheType kv_cache_type{KvCacheType::kF16};
   };
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],
