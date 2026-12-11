@@ -390,7 +390,7 @@ public:
     /// (`--long-context-memory`): the indexer selection score buffer may
     /// grow to 512 MiB instead of 20 MiB.
     bool long_context_memory{false};
-    /// How attention K and V rows are stored (`--kv-cache-type`).
+    /// How attention K and V rows are stored (`--kv-cache`).
     KvCacheType kv_cache_type{KvCacheType::kF16};
   };
 
