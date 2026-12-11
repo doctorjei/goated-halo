@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "src/families/qwen/kernels/ops/token.hpp"
+#include "src/families/qwen/qwen4exp_engine/kv_cache_type.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/blaslt.hpp"
@@ -43,7 +44,6 @@
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/families/qwen/vision/device_input.hpp"
-#include "src/families/qwen/qwen4exp_engine/kv_cache_type.hpp"
 
 namespace gufo::models::qwen4exp {
 class Session;
@@ -198,8 +198,15 @@ private:
   };
   struct AttentionState {
     const qwen::vision::DeviceRope* rope{nullptr};
-    __half* k_cache{nullptr};  ///< [max_context][kv_heads*d]
-    __half* v_cache{nullptr};  ///< [max_context][kv_heads*d]
+    __half* k_cache{nullptr};  ///< [max_context][kv_heads*d]; f16 KV only
+    __half* v_cache{nullptr};  ///< [max_context][kv_heads*d]; f16 KV only
+    /// q8_0 KV (KvCacheType::kQ8_0) instead of k_cache/v_cache: int8 codes
+    /// [max_context][kv_heads*d] and f16 scales [max_context][kv_heads*d/32],
+    /// one per 32 values (QuantizeKvQ8 in kernels.hpp).
+    std::int8_t* k_q8{nullptr};
+    std::int8_t* v_q8{nullptr};
+    __half* k_scale{nullptr};
+    __half* v_scale{nullptr};
     float* index_k{nullptr};   ///< [index_capacity_][indexer_dim] raw ring
     __half* block_k{nullptr};  ///< [max_context/ratio][indexer_dim]
   };
@@ -219,6 +226,10 @@ private:
   struct MtpState {
     __half* k_cache{nullptr};
     __half* v_cache{nullptr};
+    std::int8_t* k_q8{nullptr};  ///< q8_0 KV, as in AttentionState
+    std::int8_t* v_q8{nullptr};
+    __half* k_scale{nullptr};
+    __half* v_scale{nullptr};
     float* index_k{nullptr};
     __half* block_k{nullptr};
     std::uint32_t blocks{0};
@@ -975,6 +986,9 @@ private:
       gufo::mem::StateBufferId state{0};
       gufo::mem::StateBufferId k{0};
       gufo::mem::StateBufferId v{0};
+      /// q8_0 KV only: the scale planes beside the k and v codes.
+      std::optional<gufo::mem::StateBufferId> k_scale;
+      std::optional<gufo::mem::StateBufferId> v_scale;
       gufo::mem::StateBufferId index_k{0};
       gufo::mem::StateBufferId block_k{0};
     };
