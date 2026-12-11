@@ -9,6 +9,8 @@ namespace {
 bool IsDraft(ContinuationPart part) {
   return part == ContinuationPart::kDraftKey ||
          part == ContinuationPart::kDraftValue ||
+         part == ContinuationPart::kDraftKeyScale ||
+         part == ContinuationPart::kDraftValueScale ||
          part == ContinuationPart::kDraftPooledKeys ||
          part == ContinuationPart::kDraftRawKeys ||
          part == ContinuationPart::kDraftResidual;
@@ -19,11 +21,9 @@ bool IsPool(ContinuationPart part) {
 }
 }  // namespace
 
-ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
-                                       std::uint32_t context,
-                                       std::uint32_t kept_rows,
-                                       std::size_t draft_window_bytes,
-                                       std::uint32_t trunk_shards)
+ContinuationLayout::ContinuationLayout(
+    const Config& c, bool mtp, std::uint32_t context, std::uint32_t kept_rows,
+    std::size_t draft_window_bytes, std::uint32_t trunk_shards, KvCacheType kv)
     : context_(context), ratio_(c.compress_ratio), mtp_(mtp) {
   if (!context || context > c.MaxContextLength() || !ratio_ ||
       !c.full_attention_interval || !c.num_layers || !c.AttentionKvDim() ||
@@ -56,6 +56,16 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
                            part,
                            layer});
   };
+  // f16 rows, or q8_0 int8 codes with a scale row (f16 per 32 values).
+  const bool q8 = kv == KvCacheType::kQ8_0;
+  const std::size_t kv_row =
+      std::size_t{c.AttentionKvDim()} * (q8 ? 1 : sizeof(std::uint16_t));
+  const std::size_t scale_row =
+      std::size_t{c.AttentionKvDim()} / 32 * sizeof(std::uint16_t);
+  // This rank's share of the trunk's attention rows; the MTP block keeps
+  // whole rows (kv_row, scale_row).
+  const std::size_t trunk_kv_row = kv_dim * (q8 ? 1 : sizeof(std::uint16_t));
+  const std::size_t trunk_scale_row = kv_dim / 32 * sizeof(std::uint16_t);
   add(ContinuationPart::kTokens, sizeof(std::int32_t), 0);
   add(ContinuationPart::kLogits, 0, std::size_t{c.vocab_size} * sizeof(float));
   add(ContinuationPart::kMetadata, 0, kContinuationMetadataBytes);
@@ -67,8 +77,12 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
       add(ContinuationPart::kRecurrent, 0,
           value_heads * c.ssm_head_dim * c.ssm_head_dim * sizeof(float), layer);
     } else {
-      add(ContinuationPart::kKey, kv_dim * 2, 0, layer);
-      add(ContinuationPart::kValue, kv_dim * 2, 0, layer);
+      add(ContinuationPart::kKey, trunk_kv_row, 0, layer);
+      add(ContinuationPart::kValue, trunk_kv_row, 0, layer);
+      if (q8) {
+        add(ContinuationPart::kKeyScale, trunk_scale_row, 0, layer);
+        add(ContinuationPart::kValueScale, trunk_scale_row, 0, layer);
+      }
       add(ContinuationPart::kPooledKeys, std::size_t{c.indexer_head_dim} * 2, 0,
           layer);
       add(ContinuationPart::kRawKeys, 0,
@@ -80,8 +94,12 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
     add(ContinuationPart::kPleHistory, 0,
         std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float));
   if (mtp) {
-    add(ContinuationPart::kDraftKey, std::size_t{c.AttentionKvDim()} * 2, 0);
-    add(ContinuationPart::kDraftValue, std::size_t{c.AttentionKvDim()} * 2, 0);
+    add(ContinuationPart::kDraftKey, kv_row, 0);
+    add(ContinuationPart::kDraftValue, kv_row, 0);
+    if (q8) {
+      add(ContinuationPart::kDraftKeyScale, scale_row, 0);
+      add(ContinuationPart::kDraftValueScale, scale_row, 0);
+    }
     add(ContinuationPart::kDraftPooledKeys, std::size_t{c.indexer_head_dim} * 2,
         0);
     add(ContinuationPart::kDraftRawKeys, 0,
