@@ -1492,7 +1492,9 @@ bool Executor::DefaultAttention(
   // Narrow batches split each row's key tiles over kAttnSplits blocks so a
   // decode step at depth fills the device.
   const bool split = !MatrixRows(n_tokens);
-  rocm::Attention(s_.q, s.k_cache, s.v_cache, mask, mask_words_, s_.ctx,
+  rocm::Attention(s_.q, s.k_cache, s.v_cache,
+                  {s.k_q8, s.v_q8, s.k_scale, s.v_scale}, mask, mask_words_,
+                  s_.ctx,
                   split ? s_.attn_partials : nullptr, kAttnSplits, n_tokens,
                   pos, heads.attn, heads.attn_kv, heads.attn_dim,
                   c.compress_ratio, stream_, split ? s_.attn_lists : nullptr,
