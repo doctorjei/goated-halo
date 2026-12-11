@@ -215,6 +215,13 @@ struct GgufMappedRegion {
   std::filesystem::path source_path{};
 };
 
+/// Metadata key (string array) on a model's first file naming further GGUF
+/// files beside it whose tensors join the model, such as a large lookup
+/// table kept in its own file so variants can share it. Each is a plain file
+/// name in the same directory, a one-file GGUF (not split, naming no extra
+/// files of its own), and joins as one more mapped region.
+inline constexpr std::string_view kGgufExtraFilesKey = "split.extra_files";
+
 struct GgufOpenOptions {
   /// Accept tensors whose storage type or shape core cannot size, such as an
   /// extension's own quantization, instead of rejecting the file. Only

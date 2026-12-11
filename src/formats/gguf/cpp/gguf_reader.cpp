@@ -183,7 +183,8 @@ std::unique_ptr<GgufReader> GgufReader::OpenFile(
       *error_msg = "Invalid GGUF split count";
     return nullptr;
   }
-  if (split_count <= 1) {
+  if (split_count <= 1 &&
+      first->GetMetadataStringArray(kGgufExtraFilesKey).empty()) {
     return first;
   }
   return OpenSplitFileSet(path, std::move(first), error_msg, options);
@@ -228,10 +229,16 @@ std::unique_ptr<GgufReader> GgufReader::OpenSingleFile(
 std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
     const std::filesystem::path& path, std::unique_ptr<GgufReader> first,
     std::string* error_msg, GgufOpenOptions options) {
-  const auto split_count = first->GetMetadataUint32("split.count").value_or(1U);
-  const auto split_no = first->GetMetadataUint32("split.no");
+  const auto split_count =
+      std::max(first->GetMetadataUint32("split.count").value_or(1U), 1U);
+  // A one-file model reaches here only to join its extra files.
+  const auto split_no = split_count == 1
+                            ? std::optional<std::uint32_t>(0)
+                            : first->GetMetadataUint32("split.no");
   const auto total_tensor_count =
-      first->GetMetadataUint64("split.tensors.count");
+      split_count == 1
+          ? std::optional<std::uint64_t>(first->GetTensorCount())
+          : first->GetMetadataUint64("split.tensors.count");
   if (!split_no.has_value() || *split_no >= split_count ||
       !total_tensor_count.has_value()) {
     if (error_msg != nullptr) {
@@ -243,7 +250,7 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
   const std::string filename = path.filename().string();
   const std::regex split_pattern{R"(^(.*)-([0-9]+)-of-([0-9]+)\.gguf$)"};
   std::smatch match;
-  if (!std::regex_match(filename, match, split_pattern)) {
+  if (split_count > 1 && !std::regex_match(filename, match, split_pattern)) {
     if (error_msg != nullptr) {
       *error_msg =
           "Split GGUF filename does not match "
@@ -253,9 +260,9 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
     return nullptr;
   }
 
-  const std::string prefix = match[1].str();
-  const std::size_t index_width = match[2].str().size();
-  const std::size_t count_width = match[3].str().size();
+  const std::string prefix = split_count > 1 ? match[1].str() : "";
+  const std::size_t index_width = split_count > 1 ? match[2].str().size() : 0;
+  const std::size_t count_width = split_count > 1 ? match[3].str().size() : 0;
   const auto build_path = [&](std::uint32_t index) {
     std::ostringstream name;
     name << prefix << '-' << std::setfill('0')
@@ -282,7 +289,7 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
 
   const auto architecture =
       shards[0]->GetMetadataString("general.architecture");
-  for (std::uint32_t i = 0; i < split_count; ++i) {
+  for (std::uint32_t i = 0; split_count > 1 && i < split_count; ++i) {
     const auto shard_no = shards[i]->GetMetadataUint32("split.no");
     const auto shard_count = shards[i]->GetMetadataUint32("split.count");
     const auto shard_architecture =
@@ -300,12 +307,51 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
     }
   }
 
+  // Extra files the first shard names (kGgufExtraFilesKey) join the set as
+  // further regions: plain one-file GGUFs beside it, whose tensors the shards
+  // do not count. Their names were checked to stay in this directory.
+  std::vector<std::string> extra_names;
+  for (const auto name : shards[0]->GetMetadataStringArray(kGgufExtraFilesKey))
+    extra_names.emplace_back(name);
+  for (const auto& name : extra_names) {
+    const std::filesystem::path extra(name);
+    if (name.empty() || extra.has_parent_path() || extra.is_absolute() ||
+        name == "." || name == "..") {
+      if (error_msg != nullptr)
+        *error_msg = "GGUF extra file must be a file name beside the model: " +
+                     name;
+      return nullptr;
+    }
+    const auto extra_path = path.parent_path() / extra;
+    auto reader = OpenSingleFile(extra_path, error_msg, options);
+    if (!reader) {
+      if (error_msg != nullptr && error_msg->empty())
+        *error_msg = "Failed to open GGUF extra file: " + extra_path.string();
+      return nullptr;
+    }
+    const auto extra_architecture =
+        reader->GetMetadataString("general.architecture");
+    if (reader->GetMetadataUint32("split.count").value_or(1U) > 1 ||
+        !reader->GetMetadataStringArray(kGgufExtraFilesKey).empty() ||
+        reader->GetVersion() != shards[0]->GetVersion() ||
+        (extra_architecture.has_value() &&
+         extra_architecture != architecture)) {
+      if (error_msg != nullptr)
+        *error_msg = "Inconsistent GGUF extra file: " + extra_path.string();
+      return nullptr;
+    }
+    shards.push_back(std::move(reader));
+  }
+
   auto combined = std::unique_ptr<GgufReader>(new GgufReader());
   combined->version_ = shards[0]->version_;
   combined->alignment_ = shards[0]->alignment_;
   // The combined reader takes the descriptors and keeps their mappings alive.
   combined->metadata_ = std::move(shards[0]->metadata_);
   std::size_t actual_count = 0;
+  std::size_t shard_tensor_count = 0;
+  for (std::uint32_t i = 0; i < split_count; ++i)
+    shard_tensor_count += shards[i]->tensors_.size();
   for (const auto& shard : shards) {
     if (shard->tensors_.size() >
             std::numeric_limits<std::size_t>::max() - actual_count ||
@@ -315,15 +361,14 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
     actual_count += shard->tensors_.size();
     combined->size_ += shard->size_;
   }
-  if (actual_count != *total_tensor_count) {
+  if (shard_tensor_count != *total_tensor_count) {
     if (error_msg)
       *error_msg = "Split GGUF tensor count mismatch";
     return nullptr;
   }
   combined->tensors_.reserve(actual_count);
-  combined->tensor_index_.reserve(
-      static_cast<std::size_t>(*total_tensor_count));
-  combined->mapped_regions_.reserve(split_count);
+  combined->tensor_index_.reserve(actual_count);
+  combined->mapped_regions_.reserve(shards.size());
 
   for (auto& shard : shards) {
     combined->mapped_regions_.push_back({shard->data_, shard->size_,
@@ -343,10 +388,10 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
     }
   }
 
-  if (combined->tensors_.size() != *total_tensor_count) {
+  if (combined->tensors_.size() != actual_count) {
     if (error_msg != nullptr) {
       *error_msg = "Split GGUF tensor count mismatch: expected " +
-                   std::to_string(*total_tensor_count) + ", found " +
+                   std::to_string(actual_count) + ", found " +
                    std::to_string(combined->tensors_.size());
     }
     return nullptr;

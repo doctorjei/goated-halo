@@ -152,6 +152,92 @@ void TestSplitGgufDiscovery() {
   std::filesystem::remove_all(temp_dir);
 }
 
+void TestExtraFiles() {
+  // A model's first file can name extra GGUF files beside it whose tensors
+  // join the model (gufo::core::kGgufExtraFilesKey), for example a large
+  // lookup table kept in its own file.
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      ("gufo-gguf-extra-" + std::to_string(static_cast<long>(getpid())));
+  std::filesystem::create_directories(dir);
+  const std::string key(gufo::core::kGgufExtraFilesKey);
+  const auto write_table = [&](const std::string& name) {
+    GgufBuilder table;
+    table.AddMetadataString("general.architecture", "qwen35");
+    table.AddTensor("ple_table.weight", {8, 4}, gufo::core::GgmlType::kF32, 0);
+    WriteBinaryFile(dir / name, table.Build(128));
+  };
+  write_table("table.gguf");
+
+  // One-file model plus an extra file.
+  GgufBuilder single;
+  single.AddMetadataString("general.architecture", "qwen35");
+  single.AddMetadataStringArray(key, {"table.gguf"});
+  single.AddTensor("token_embd.weight", {8, 4}, gufo::core::GgmlType::kBF16, 0);
+  WriteBinaryFile(dir / "one.gguf", single.Build(128));
+  std::string err;
+  auto reader = gufo::core::GgufReader::OpenFile(dir / "one.gguf", &err);
+  Expect(reader != nullptr, "one-file model with an extra file opens: " + err);
+  Expect(reader->GetTensorCount() == 2, "extra file's tensor joins the model");
+  Expect(reader->GetMappedRegions().size() == 2,
+         "extra file is its own mapped region");
+  const auto* table = reader->FindTensor("ple_table.weight");
+  Expect(table != nullptr && table->data != nullptr,
+         "extra file's tensor is found and mapped");
+  Expect(reader->GetMetadataString("general.architecture") == "qwen35",
+         "metadata stays the model's");
+
+  // Split model: the first shard names the extra file; any shard opens it.
+  GgufBuilder first;
+  first.AddMetadataString("general.architecture", "qwen35");
+  first.AddMetadataUint32("split.no", 0);
+  first.AddMetadataUint32("split.count", 2);
+  first.AddMetadataInt32("split.tensors.count", 2);
+  first.AddMetadataStringArray(key, {"table.gguf"});
+  first.AddTensor("token_embd.weight", {8, 4}, gufo::core::GgmlType::kBF16, 0);
+  GgufBuilder second;
+  second.AddMetadataUint32("split.no", 1);
+  second.AddMetadataUint32("split.count", 2);
+  second.AddMetadataInt32("split.tensors.count", 2);
+  second.AddTensor("output_norm.weight", {4}, gufo::core::GgmlType::kF32, 0);
+  WriteBinaryFile(dir / "m-00001-of-00002.gguf", first.Build(128));
+  WriteBinaryFile(dir / "m-00002-of-00002.gguf", second.Build(128));
+  reader = gufo::core::GgufReader::OpenFile(dir / "m-00002-of-00002.gguf", &err);
+  Expect(reader != nullptr, "split model with an extra file opens: " + err);
+  Expect(reader->GetTensorCount() == 3 &&
+             reader->GetMappedRegions().size() == 3 &&
+             reader->FindTensor("ple_table.weight") != nullptr,
+         "split model joins the extra file after its shards");
+
+  // Rejections: a path outside the directory, a missing file, a duplicate
+  // tensor, and an extra file that is itself split.
+  const auto rejects = [&](std::initializer_list<std::string_view> names,
+                           const std::string& what) {
+    GgufBuilder model;
+    model.AddMetadataString("general.architecture", "qwen35");
+    model.AddMetadataStringArray(key, names);
+    model.AddTensor("token_embd.weight", {8, 4}, gufo::core::GgmlType::kBF16,
+                    0);
+    WriteBinaryFile(dir / "bad.gguf", model.Build(128));
+    std::string why;
+    Expect(gufo::core::GgufReader::OpenFile(dir / "bad.gguf", &why) == nullptr &&
+               !why.empty(),
+           "rejects " + what);
+  };
+  rejects({"../table.gguf"}, "an extra file outside the model's directory");
+  rejects({"sub/table.gguf"}, "an extra file in a subdirectory");
+  rejects({"missing.gguf"}, "a missing extra file");
+  GgufBuilder dup;
+  dup.AddMetadataString("general.architecture", "qwen35");
+  dup.AddTensor("token_embd.weight", {8, 4}, gufo::core::GgmlType::kBF16, 0);
+  WriteBinaryFile(dir / "dup.gguf", dup.Build(128));
+  rejects({"dup.gguf"}, "a tensor the model already has");
+  WriteBinaryFile(dir / "split-extra.gguf", first.Build(128));
+  rejects({"split-extra.gguf"}, "an extra file that is itself split");
+
+  std::filesystem::remove_all(dir);
+}
+
 void TestZeroSplitCountIsSingleFile() {
   // Some writers record split.count = 0 for a one-file model. llama.cpp reads
   // that as "not split", and so does the reader: the file opens whole rather
@@ -584,6 +670,7 @@ int main() {
   std::cout << "Running GgufReader unit tests...\n";
   TestBasicGgufParsing();
   TestSplitGgufDiscovery();
+  TestExtraFiles();
   TestZeroSplitCountIsSingleFile();
   TestTensorlessFirstShard();
   TestQuantizationLabel();
