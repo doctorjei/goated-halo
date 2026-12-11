@@ -2,7 +2,8 @@
 // Use the production CLI for generation and the session test for replay.
 //
 // gpu_probe --model FIRST_SHARD.gguf --prompt TEXT [--reference]
-//           [--batch T] [--context N] [--yarn-factor F] [--dump logits.bin]
+//           [--batch T] [--context N] [--kv-cache q8_0|f16] [--yarn-factor F]
+//           [--dump logits.bin]
 //           [--logit-rows N] [--nll nll.bin]
 //           [--kld-base base.kld --kld-out rows.bin]
 // The dump holds the last 64 rows of the final prefill pass, or with
@@ -120,6 +121,7 @@ int main(int argc, char** argv) {
   std::vector<std::uint32_t> cost_concurrencies;
   std::optional<std::uint32_t> cost_depth;
   std::uint32_t batch = 512;
+  auto kv_cache = q::KvCacheType::kQ8_0;
   std::uint32_t context = 4096;
   float yarn_factor = 1.0F;
   for (int i = 1; i < argc; ++i) {
@@ -188,6 +190,14 @@ int main(int argc, char** argv) {
       decode_ids_path = next();
     } else if (arg == "--reference") {
       reference = true;
+    } else if (arg == "--kv-cache") {
+      const auto value = next();
+      const auto parsed = q::ParseKvCacheType(value);
+      if (!parsed) {
+        std::fprintf(stderr, "--kv-cache must be f16 or q8_0\n");
+        return 2;
+      }
+      kv_cache = *parsed;
     } else if (arg == "--batch" || arg == "--context") {
       const auto value = next();
       auto& count = arg == "--batch" ? batch : context;
@@ -372,6 +382,7 @@ int main(int argc, char** argv) {
   }
   q::rocm::Executor::Options options;
   options.max_batch = batch;
+  options.kv_cache_type = kv_cache;
   options.stages = stages.get();
   options.max_context = context;
   options.max_logit_rows =
