@@ -1327,12 +1327,23 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       l.state = state.data<float>(ids.state);
     } else {
       auto& at = s->attention_[il];
-      at.k_cache = state.data<__half>(ids.k);
-      at.v_cache = state.data<__half>(ids.v);
+      if (ids.k_scale) {
+        at.k_q8 = state.data<std::int8_t>(ids.k);
+        at.v_q8 = state.data<std::int8_t>(ids.v);
+        at.k_scale = state.data<__half>(*ids.k_scale);
+        at.v_scale = state.data<__half>(*ids.v_scale);
+      } else {
+        at.k_cache = state.data<__half>(ids.k);
+        at.v_cache = state.data<__half>(ids.v);
+      }
       at.index_k = state.data<float>(ids.index_k);
       at.block_k = state.data<__half>(ids.block_k);
       s->kv_regions_.push_back(state.region(ids.k));
       s->kv_regions_.push_back(state.region(ids.v));
+      if (ids.k_scale) {
+        s->kv_regions_.push_back(state.region(*ids.k_scale));
+        s->kv_regions_.push_back(state.region(*ids.v_scale));
+      }
       s->pooled_regions_.push_back(state.region(ids.block_k));
     }
   }
@@ -1342,13 +1353,24 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   if (layout.mtp) {
     const auto& ids = *layout.mtp;
     s->mtp_.target_hidden = state.data<float>(layout.mtp_target_hidden);
-    s->mtp_.k_cache = state.data<__half>(ids.k);
-    s->mtp_.v_cache = state.data<__half>(ids.v);
+    if (ids.k_scale) {
+      s->mtp_.k_q8 = state.data<std::int8_t>(ids.k);
+      s->mtp_.v_q8 = state.data<std::int8_t>(ids.v);
+      s->mtp_.k_scale = state.data<__half>(*ids.k_scale);
+      s->mtp_.v_scale = state.data<__half>(*ids.v_scale);
+    } else {
+      s->mtp_.k_cache = state.data<__half>(ids.k);
+      s->mtp_.v_cache = state.data<__half>(ids.v);
+    }
     s->mtp_.index_k = state.data<float>(ids.index_k);
     s->mtp_.block_k = state.data<__half>(ids.block_k);
     s->mtp_.h = state.data<float>(layout.mtp_h);
     s->mtp_kv_regions_.push_back(state.region(ids.k));
     s->mtp_kv_regions_.push_back(state.region(ids.v));
+    if (ids.k_scale) {
+      s->mtp_kv_regions_.push_back(state.region(*ids.k_scale));
+      s->mtp_kv_regions_.push_back(state.region(*ids.v_scale));
+    }
     s->mtp_pooled_regions_.push_back(state.region(ids.block_k));
     if (layout.mtp_draft_rows) {
       s->mtp_.draft_rows = state.data<std::uint8_t>(*layout.mtp_draft_rows);
@@ -1683,7 +1705,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const MixerHeads& heads = model_->trunk_heads();
   SessionStateLayout layout(kKvTileRows);
   auto& state = layout.state;
-  const std::size_t kv_row = heads.AttentionKvDim() * sizeof(__half);
+  const bool q8 = options_.kv_cache_type == KvCacheType::kQ8_0;
   const std::size_t index_bytes =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
       c.indexer_head_dim * sizeof(float);
@@ -1694,10 +1716,21 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const gufo::mem::RegionShape pooled{
       .row_bytes = c.indexer_head_dim * sizeof(__half),
       .rows = std::size_t{max_context} / c.compress_ratio + 1};
-  const auto attention = [&](std::size_t row_bytes) {
+  // f16 rows, or q8_0 codes (one byte per value) plus a plane of f16 scales
+  // (one per 32 values). Both q8_0 row sizes are powers of two for 256-wide
+  // heads, so rows never straddle a page.
+  const auto attention = [&](std::size_t kv_dim) {
     SessionStateLayout::Layer ids;
+    const std::size_t row_bytes = q8 ? kv_dim : kv_dim * sizeof(__half);
     ids.k = state.Context({.row_bytes = row_bytes, .rows = max_context});
     ids.v = state.Context({.row_bytes = row_bytes, .rows = max_context});
+    if (q8) {
+      const std::size_t scale_bytes = kv_dim / 32 * sizeof(__half);
+      ids.k_scale =
+          state.Context({.row_bytes = scale_bytes, .rows = max_context});
+      ids.v_scale =
+          state.Context({.row_bytes = scale_bytes, .rows = max_context});
+    }
     ids.index_k = state.Fixed(index_bytes);
     ids.block_k = state.Whole(pooled);
     return ids;
@@ -1711,7 +1744,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
       ids.state = state.Fixed(std::size_t{heads.ssm_v} * heads.ssm_dim *
                               heads.ssm_dim * sizeof(float));
     } else {
-      ids = attention(kv_row);
+      ids = attention(heads.AttentionKvDim());
     }
   }
   if (c.ple_layer >= 0)
@@ -1724,8 +1757,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
     layout.mtp_target_hidden = state.Fixed(
         std::size_t{std::max(options_.max_speculative, max_copy_rows())} *
         c.HcDim() * sizeof(float));
-    layout.mtp =
-        attention(model_->draft_heads().AttentionKvDim() * sizeof(__half));
+    layout.mtp = attention(model_->draft_heads().AttentionKvDim());
     layout.mtp_h = state.Fixed(std::size_t{c.HcDim()} * sizeof(float));
     if (!model_->draft_output().empty()) {
       layout.mtp_draft_rows =
