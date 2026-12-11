@@ -372,18 +372,9 @@ __global__ void RerotateKeysQ8Kernel(
   const float values[2] = {__fmaf_rn(a, cb, -__fmul_rn(b, sb)),
                            __fmaf_rn(a, sb, __fmul_rn(b, cb))};
 #pragma unroll
-  for (std::uint32_t k = 0; k < 2; ++k) {
-    const std::size_t index = offset + p + k * half;
-    float amax = fabsf(values[k]);
-#pragma unroll
-    for (int lane = 16; lane > 0; lane >>= 1)
-      amax = fmaxf(amax, __shfl_xor(amax, lane, kKvQ8Block));
-    const float scale = KvQ8Scale(amax);
-    if (destination != nullptr)
-      destination[index] = KvQ8Code(values[k], KvQ8InverseScale(scale));
-    if (destination_scales != nullptr && index % kKvQ8Block == 0)
-      destination_scales[index / kKvQ8Block] = KvQ8StoredScale(scale);
-  }
+  for (std::uint32_t k = 0; k < 2; ++k)
+    KvQ8StoreBlock(values[k], destination, destination_scales,
+                   offset + p + k * half);
   if (destination != nullptr && destination != source)
     for (std::uint32_t i = rotary + p; i < head_dim; i += half)
       destination[offset + i] = source[offset + i];
