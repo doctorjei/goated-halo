@@ -140,7 +140,7 @@
       "providers": [
         "flash-next-q4"
       ],
-      "help": "How attention K and V are stored: f16 (default) or q8_0 (8-bit codes with a scale per 32 values, about half the memory)"
+      "help": "How attention K and V are stored: q8_0 (default; 8-bit codes with a scale per 32 values, about half the memory) or f16"
     }
   ],
   "targets": {

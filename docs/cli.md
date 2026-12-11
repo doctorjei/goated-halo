@@ -82,10 +82,11 @@ These server options work with every modality:
   scores which earlier tokens attention reads grows from 20 MiB to at most
   512 MiB (512 bytes per context token); see
   [server defaults](internal/server.md) for the measured effect.
-- `--kv-cache f16|q8_0` (server only, default `f16`): how Qwen3.8
+- `--kv-cache q8_0|f16` (server only, default `q8_0`): how Qwen3.8
   Flash-Next and Qwen4 35B-A3B store attention keys and values. `q8_0` keeps
-  8-bit codes with one f16 scale per 32 values, about half the memory: 13,056 instead of 24,576 bytes per Flash-Next context
-  token, 13.1 instead of 24.6 GB at a million tokens. Prompt-cache entries
+  8-bit codes with one f16 scale per 32 values, about half the memory of
+  `f16`: 13,056 instead of 24,576 bytes per Flash-Next context token, 13.1
+  instead of 24.6 GB at a million tokens. Prompt-cache entries
   of one type never load into the other.
 
 **Text LoRA adapters**

@@ -64,6 +64,11 @@ time per new token than the exact kernel.
   December 2026, a Qwen4 35B-A3B I4R128 file (experts from BF16, the rest from
   UD-Q4_K_XL) matched Q4_K_M within 0.15 % NLL and ran deep cached turns about
   32 % faster.
+- **8-bit KV cache by default**: Flash-Next and Qwen4 35B-A3B store
+  attention keys and values as 8-bit codes with one f16 scale per 32 values,
+  about half the memory of f16 (13.1 instead of 24.6 GB at a million
+  Flash-Next tokens). The quantize rule is shared with Strycast's 8-bit cache.
+  `--kv-cache f16` keeps full-precision rows.
 - **I4R128 quantizer**: `tools/i4r128/` writes I4R128 models from BF16
   weights, including the rotation metadata and sign tensors
   ([README](tools/i4r128/README.md)).
@@ -80,6 +85,7 @@ time per new token than the exact kernel.
 | --- | --- | --- |
 | `GUFO_PRECISION` | `fp16` | `exact`: Gufo's exact kernels for the draft head's prompt pass and the I4R128 prompt down outputs and epilogue. `fp16`: the faster kernels, which differ within tolerance. |
 | `--warm-system-prompt` | `auto` | `auto`: save the newest system message of 1,024+ tokens, one file per model, under `--cache-disk` or `~/.cache/gufo`, and prefill it at startup. `FILE`: warm from a fixed file, written only while it is missing. `off`: neither. |
+| `--kv-cache` | `q8_0` | `f16`: full-precision attention keys and values, as in Gufo, at about twice the memory. |
 | `GUFO_INDEXER_SELECT` | `exact` | `approx`: select indexer blocks from the matrix-core scores alone, skipping the exact rescoring near the cut. 1–6 % less prefill time per new token at 177K–198K cached tokens on Flash-Next (December 2026), but selections can differ from Gufo's exact scorer and NLL rises past 64K. Kept to revisit. |
 | `GUFO_WIDE_KEEP_GIB` | `8` | Minimum free memory (GiB, device and host, above Gufo's floor) for keeping the wide pass scratch mapped between prompts; `0` keeps it down to the floor, a value above installed memory never keeps it. Gufo's own memory mapping takes it back first when it runs short. |
 

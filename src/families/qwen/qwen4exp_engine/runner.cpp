@@ -944,7 +944,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       ext::FindOption<bool>(options.provider_options, "--long-context-memory");
   const bool long_context_memory =
       long_context_option != nullptr && *long_context_option;
-  auto kv_cache_type = KvCacheType::kF16;
+  auto kv_cache_type = KvCacheType::kQ8_0;
   if (const auto* kv_option = ext::FindOption<std::string>(
           options.provider_options, "--kv-cache")) {
     const auto parsed = ParseKvCacheType(*kv_option);
