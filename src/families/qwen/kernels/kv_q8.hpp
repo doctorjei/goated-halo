@@ -91,15 +91,17 @@ struct Quantized {
 
 /// Quantizes one block of 32 values held one per lane of a wave32; every lane
 /// of the wave must call it. The scale is rounded to FP16 first and the codes
-/// are chosen against that stored scale.
+/// are chosen against that stored scale. The division and the reciprocal are
+/// correctly rounded, so -ffast-math builds keep this exact arithmetic and a
+/// host reference can reproduce it bit for bit.
 __device__ __forceinline__ Quantized QuantizeBlock(float x) {
   float amax = fabsf(x);
 #pragma unroll
   for (std::uint32_t offset = 16; offset > 0; offset /= 2)
     amax = fmaxf(amax, __shfl_xor(amax, offset, 32));
-  const __half d = __float2half_rn(amax / 127.0F);
+  const __half d = __float2half_rn(__fdiv_rn(amax, 127.0F));
   const float scale = __half2float(d);
-  const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
+  const float inverse = scale > 0.0F ? __frcp_rn(scale) : 0.0F;
   const int q = min(127, max(-127, __float2int_rn(x * inverse)));
   return {static_cast<std::int8_t>(q), d};
 }
