@@ -538,9 +538,14 @@ void CheckOracleRms() {
 /// FP64 gated attention over the keys each row can see: every key below
 /// pos + 1, or with a mask the selected complete blocks plus the incomplete
 /// tail block. An independent formula for the per-token kernel.
+double Value(__half x) { return __half2float(x); }
+double Value(float x) { return x; }
+
+/// Cache rows are f16, or f32 for the dequantized values of a q8_0 cache.
+template<typename T>
 std::vector<double> Fp64Attention(
     const std::vector<float>& qv, const std::vector<float>& gate,
-    const std::vector<__half>& kh, const std::vector<__half>& vh,
+    const std::vector<T>& kh, const std::vector<T>& vh,
     const std::uint32_t* mask, std::uint32_t mask_words, std::uint32_t n_tokens,
     std::uint32_t start_pos, std::uint32_t ratio = kRatio) {
   std::vector<double> out(static_cast<std::size_t>(n_tokens) * kQWidth);
@@ -569,8 +574,7 @@ std::vector<double> Fp64Attention(
         const std::size_t base = keys[k] * std::size_t{kKvWidth} + kv_head;
         double dot = 0.0;
         for (std::uint32_t d = 0; d < kDim; ++d) {
-          dot += static_cast<double>(qv[row + d]) *
-                 static_cast<double>(__half2float(kh[base + d]));
+          dot += static_cast<double>(qv[row + d]) * Value(kh[base + d]);
         }
         scores[k] = dot * scale;
         maximum = std::max(maximum, scores[k]);
@@ -584,8 +588,7 @@ std::vector<double> Fp64Attention(
         double acc = 0.0;
         for (std::size_t k = 0; k < keys.size(); ++k) {
           acc += scores[k] *
-                 static_cast<double>(__half2float(
-                     vh[keys[k] * std::size_t{kKvWidth} + kv_head + d]));
+                 Value(vh[keys[k] * std::size_t{kKvWidth} + kv_head + d]);
         }
         const double g = static_cast<double>(gate[row + d]);
         out[row + d] = acc / sum / (1.0 + std::exp(-g));
@@ -593,6 +596,81 @@ std::vector<double> Fp64Attention(
     }
   }
   return out;
+}
+
+/// The per-token kernel over a q8_0 cache against FP64 attention over the
+/// dequantized cache, in its single-block and split forms. The cache is
+/// quantized on the device by StoreKvQ8, as the writers do.
+void CheckQ8Decode(std::uint32_t n_tokens, std::uint32_t start_pos,
+                   bool masked, std::uint32_t seed) {
+  const std::uint32_t n_kv = start_pos + n_tokens;
+  const std::uint32_t mask_words = ((n_kv + kRatio - 1) / kRatio + 31) / 32;
+  const std::size_t q_count = static_cast<std::size_t>(n_tokens) * kQWidth;
+  const std::size_t kv_count = static_cast<std::size_t>(n_kv) * kKvWidth;
+  const auto qv = MakeValues(q_count, seed, 4.0F);
+  const auto gate = MakeValues(q_count, seed ^ 0x5555U, 3.0F);
+  std::vector<std::uint32_t> mask(static_cast<std::size_t>(n_tokens) *
+                                  mask_words);
+  std::uint32_t state = seed ^ 0x77777777U;
+  for (std::uint32_t& word : mask)
+    word = NextRandom(&state) & NextRandom(&state);
+  HipBuffer<float> d_q(q_count), d_gate(q_count), d_out(q_count);
+  HipBuffer<float> d_kf(kv_count), d_vf(kv_count);
+  HipBuffer<std::int8_t> d_kq(kv_count), d_vq(kv_count);
+  HipBuffer<__half> d_ks(kv_count / 32), d_vs(kv_count / 32);
+  HipBuffer<std::uint32_t> d_mask(mask.size()), d_zero(1), d_pos(1);
+  Upload(&d_q, qv);
+  Upload(&d_gate, gate);
+  Upload(&d_kf, MakeValues(kv_count, seed ^ 0xAAAAU, 1.0F));
+  Upload(&d_vf, MakeValues(kv_count, seed ^ 0x3333U, 1.0F));
+  Upload(&d_mask, mask);
+  Upload(&d_pos, std::vector<std::uint32_t>{start_pos});
+  q::StoreKvQ8(d_kf.get(), d_kq.get(), d_ks.get(), n_kv, kKvWidth,
+               d_zero.get(), nullptr);
+  q::StoreKvQ8(d_vf.get(), d_vq.get(), d_vs.get(), n_kv, kKvWidth,
+               d_zero.get(), nullptr);
+  CheckHip(hipDeviceSynchronize(), "q8_0 cache");
+  const auto dequantize = [&](HipBuffer<std::int8_t>* codes,
+                              HipBuffer<__half>* scales) {
+    std::vector<std::int8_t> c(kv_count);
+    std::vector<__half> d(kv_count / 32);
+    CheckHip(hipMemcpy(c.data(), codes->get(), codes->bytes(),
+                       hipMemcpyDeviceToHost),
+             "q8_0 codes");
+    CheckHip(hipMemcpy(d.data(), scales->get(), scales->bytes(),
+                       hipMemcpyDeviceToHost),
+             "q8_0 scales");
+    std::vector<float> values(kv_count);
+    for (std::size_t i = 0; i < kv_count; ++i)
+      values[i] = static_cast<float>(c[i]) * __half2float(d[i / 32]);
+    return values;
+  };
+  const auto exact =
+      Fp64Attention(qv, gate, dequantize(&d_kq, &d_ks),
+                    dequantize(&d_vq, &d_vs), masked ? mask.data() : nullptr,
+                    mask_words, n_tokens, start_pos);
+  const q::KvQ8Rows q8{d_kq.get(), d_vq.get(), d_ks.get(), d_vs.get()};
+  constexpr std::uint32_t kSplits = 8;
+  HipBuffer<float> d_partials(static_cast<std::size_t>(n_tokens) * kHeads *
+                              kSplits * (kDim + 2));
+  for (const std::uint32_t splits : {1U, kSplits}) {
+    q::Attention(d_q.get(), nullptr, nullptr, q8,
+                 masked ? d_mask.get() : nullptr, mask_words, d_out.get(),
+                 splits > 1 ? d_partials.get() : nullptr, splits, n_tokens,
+                 d_pos.get(), kHeads, kKvHeads, kDim, kRatio, nullptr);
+    q::SigmoidMul(d_out.get(), d_gate.get(), q_count, nullptr);
+    CheckHip(hipDeviceSynchronize(), "q8_0 attention");
+    const auto out = Download(&d_out, q_count);
+    double worst = 0.0;
+    for (std::size_t i = 0; i < q_count; ++i)
+      worst = std::max(worst, std::abs(out[i] - exact[i]));
+    std::cout << "q8_0 decode attention n=" << n_tokens
+              << " start=" << start_pos << " masked=" << masked
+              << " splits=" << splits << ": FP64 worst absolute error "
+              << worst << '\n';
+    if (!(worst <= kFp64Limit))
+      throw std::runtime_error("q8_0 attention exceeds its FP64 limit");
+  }
 }
 
 /// Runs the per-token reference and the fused WMMA route over the same
@@ -662,7 +740,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
   Upload(&d_pos, std::vector<std::uint32_t>{start_pos});
   const std::uint32_t* mask_ptr = masked ? d_mask.get() : nullptr;
 
-  q::Attention(d_q.get(), d_k.get(), d_v.get(), mask_ptr, mask_words,
+  q::Attention(d_q.get(), d_k.get(), d_v.get(), {}, mask_ptr, mask_words,
                d_ref.get(), nullptr, 1, n_tokens, d_pos.get(), kHeads, kKvHeads,
                kDim, kRatio, nullptr);
   q::SigmoidMul(d_ref.get(), d_gate.get(), q_count, nullptr);
@@ -673,7 +751,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
     HipBuffer<float> d_split(q_count);
     HipBuffer<float> d_partials(static_cast<std::size_t>(n_tokens) * kHeads *
                                 kSplits * (kDim + 2));
-    q::Attention(d_q.get(), d_k.get(), d_v.get(), mask_ptr, mask_words,
+    q::Attention(d_q.get(), d_k.get(), d_v.get(), {}, mask_ptr, mask_words,
                  d_split.get(), d_partials.get(), kSplits, n_tokens,
                  d_pos.get(), kHeads, kKvHeads, kDim, kRatio, nullptr);
     q::SigmoidMul(d_split.get(), d_gate.get(), q_count, nullptr);
@@ -847,7 +925,7 @@ void CheckStructured(const char* name, std::uint32_t n_tokens,
   for (const std::uint32_t splits : {0U, 1U, 3U, 8U}) {
     HipBuffer<float> d_partials(static_cast<std::size_t>(n_tokens) * kHeads *
                                 std::max(splits, 1U) * (kDim + 2));
-    q::Attention(d_q.get(), d_k.get(), d_v.get(), d_mask.get(), mask_words,
+    q::Attention(d_q.get(), d_k.get(), d_v.get(), {}, d_mask.get(), mask_words,
                  d_out.get(), splits == 0 ? nullptr : d_partials.get(), splits,
                  n_tokens, d_pos.get(), kHeads, kKvHeads, kDim, ratio, nullptr);
     q::SigmoidMul(d_out.get(), d_gate.get(), q_count, nullptr);
@@ -855,7 +933,7 @@ void CheckStructured(const char* name, std::uint32_t n_tokens,
     const auto out = Download(&d_out, q_count);
     if (ratio == kRatio) {
       HipBuffer<float> d_list(q_count);
-      q::Attention(d_q.get(), d_k.get(), d_v.get(), d_mask.get(), mask_words,
+      q::Attention(d_q.get(), d_k.get(), d_v.get(), {}, d_mask.get(), mask_words,
                    d_list.get(), splits == 0 ? nullptr : d_partials.get(),
                    splits, n_tokens, d_pos.get(), kHeads, kKvHeads, kDim, ratio,
                    nullptr, d_lists.get(), d_counts.get(), list_capacity);
@@ -956,10 +1034,10 @@ void CheckLists(std::uint32_t n_tokens, std::uint32_t start_pos,
     HipBuffer<float> d_walk(q_count);
     HipBuffer<float> d_list(q_count);
     float* partials = splits == 0 ? nullptr : d_partials.get();
-    q::Attention(d_q.get(), d_k.get(), d_v.get(), d_mask.get(), mask_words,
+    q::Attention(d_q.get(), d_k.get(), d_v.get(), {}, d_mask.get(), mask_words,
                  d_walk.get(), partials, splits, n_tokens, d_pos.get(), kHeads,
                  kKvHeads, kDim, kRatio, nullptr);
-    q::Attention(d_q.get(), d_k.get(), d_v.get(), d_mask.get(), mask_words,
+    q::Attention(d_q.get(), d_k.get(), d_v.get(), {}, d_mask.get(), mask_words,
                  d_list.get(), partials, splits, n_tokens, d_pos.get(), kHeads,
                  kKvHeads, kDim, kRatio, nullptr, d_lists.get(), d_counts.get(),
                  kBudget);
@@ -1034,7 +1112,7 @@ void CheckPositionPastMask() {
     const auto attend = [&](HipBuffer<std::uint32_t>& mask, std::uint32_t words,
                             bool lists) {
       HipBuffer<float> d_out(kQWidth);
-      q::Attention(d_q.get(), d_k.get(), d_v.get(), mask.get(), words,
+      q::Attention(d_q.get(), d_k.get(), d_v.get(), {}, mask.get(), words,
                    d_out.get(), partials, splits, 1, d_pos.get(), kHeads,
                    kKvHeads, kDim, kRatio, nullptr,
                    lists ? d_lists.get() : nullptr,
@@ -1126,7 +1204,7 @@ void CheckBudgetRows(std::uint32_t seed) {
                             std::uint32_t dense_extent) {
       Upload(&d_pos, std::vector<std::uint32_t>{first + row});
       q::Attention(
-          d_q.get() + std::size_t{row} * kQWidth, d_k.get(), d_v.get(),
+          d_q.get() + std::size_t{row} * kQWidth, d_k.get(), d_v.get(), {},
           masked ? d_mask.get() + std::size_t{row} * mask_words : nullptr,
           mask_words, d_out.get() + std::size_t{row} * kQWidth,
           d_partials.get(), kSplits, rows, d_pos.get(), kHeads, kKvHeads, kDim,
@@ -1246,6 +1324,9 @@ int main() {
     CheckPreparation(7, 131069, 256);
     CheckPreparation(8, 4096, 64, Yarn(1.5625F));
     CheckPreparation(65, 300000, 64, Yarn(2.5F));
+    CheckQ8Decode(1, 4095, false, 0x9A11U);
+    CheckQ8Decode(2, 20000, true, 0x9A12U);
+    CheckQ8Decode(5, 8189, true, 0x9A13U);
     CheckRopeSinCos();
     CheckYarnPhase(1.0F, 262143);  // off: sincosf accuracy at native depth
     for (const float factor : {1.5625F, 2.5F, 4.0F})
