@@ -12,6 +12,23 @@ on:
         required: false
         default: ''
         type: string
+      source-repository:
+        description: Repository holding release-tag and the release packaging tools
+        required: false
+        default: 'gufo-org/gufo'
+        type: string
+      # Set both to report a version and revision other than version.txt and
+      # the tag's commit; release-tag then need not be vX.Y.Z.
+      release-version:
+        description: Reported release version, instead of version.txt
+        required: false
+        default: ''
+        type: string
+      release-revision:
+        description: Reported revision, with release-version
+        required: false
+        default: ''
+        type: string
       extension-repo:
         description: External extension repository to build (owner/repo)
         required: false
@@ -90,7 +107,7 @@ jobs:
         with:
           persist-credentials: false
           # A release builds its tag, not the calling ref.
-          repository: ${{ inputs.release-tag && 'gufo-org/gufo' || github.repository }}
+          repository: ${{ inputs.release-tag && inputs.source-repository || github.repository }}
           ref: ${{ inputs.release-tag && format('refs/tags/{0}', inputs.release-tag) || github.ref }}
 
       # The executable stays at the release tag. Packaging tools may be newer
@@ -99,7 +116,7 @@ jobs:
         if: inputs.release-tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: gufo-org/gufo
+          repository: ${{ inputs.source-repository }}
           ref: main
           path: build/gufo-packaging
           sparse-checkout: |
@@ -116,7 +133,15 @@ jobs:
         if: inputs.release-tag
         env:
           RELEASE_TAG: ${{ inputs.release-tag }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          RELEASE_REVISION: ${{ inputs.release-revision }}
         run: |
+          if ($env:RELEASE_VERSION) {
+            if (-not $env:RELEASE_REVISION) { throw 'release-version needs release-revision' }
+            "GUFO_RELEASE_VERSION=$env:RELEASE_VERSION" >> $env:GITHUB_ENV
+            "GUFO_REVISION=$env:RELEASE_REVISION" >> $env:GITHUB_ENV
+            return
+          }
           if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
             throw "invalid release tag: $env:RELEASE_TAG"
           }
