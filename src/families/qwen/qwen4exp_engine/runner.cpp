@@ -315,6 +315,13 @@ public:
           model_.get(), max_context_, use_mtp_, max_draft_tokens_,
           model_->DecodeConcurrency());
     }
+    // Durable q8_0 K/V entries must never load into an f16 session (or the
+    // reverse); f16 identities stay as before.
+    if (model_->kv_cache_type() == models::qwen4exp::KvCacheType::kQ8_0) {
+      constexpr std::string_view kQ8 = "kv_cache_type=q8_0\n";
+      component_identity_.insert(component_identity_.end(), kQ8.begin(),
+                                 kQ8.end());
+    }
   }
 
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>
