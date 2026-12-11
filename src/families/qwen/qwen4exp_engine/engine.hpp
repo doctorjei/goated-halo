@@ -19,6 +19,7 @@
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2_policy.hpp"
+#include "src/families/qwen/qwen4exp_engine/kv_cache_type.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_policy.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
@@ -28,7 +29,6 @@
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
-#include "src/families/qwen/qwen4exp_engine/kv_cache_type.hpp"
 
 namespace gufo::core {
 class GgufReader;

@@ -234,11 +234,10 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
     same(v_ref.get() + first * kKvWidth, v_out.get() + first * kKvWidth, window,
          "value cache", replay);
     // Every q8_0 writer stores the same blocks from the same f32 rows.
-    if (!q::PrepareAttention(packed.get(), stride, q_gamma.get(), k_gamma.get(),
-                             q_out.get(), gate_out.get(), nullptr, nullptr,
-                             q8_out, n, kHeads, kKvHeads, kDim, rotary,
-                             pos.get(), 1e7F, 1e-6F, nullptr, nullptr, false,
-                             yarn))
+    if (!q::PrepareAttention(
+            packed.get(), stride, q_gamma.get(), k_gamma.get(), q_out.get(),
+            gate_out.get(), nullptr, nullptr, q8_out, n, kHeads, kKvHeads, kDim,
+            rotary, pos.get(), 1e7F, 1e-6F, nullptr, nullptr, false, yarn))
       throw std::runtime_error("q8_0 preparation rejected geometry");
     CheckHip(hipDeviceSynchronize(), "q8_0 preparation ready");
     same(q_ref.get(), q_out.get(), count, "q8_0 queries", replay);
@@ -250,8 +249,8 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
          ks_out.get() + first * kKvWidth / 32, window / 32, "q8_0 key scales",
          replay);
     same(vs_ref.get() + first * kKvWidth / 32,
-         vs_out.get() + first * kKvWidth / 32, window / 32,
-         "q8_0 value scales", replay);
+         vs_out.get() + first * kKvWidth / 32, window / 32, "q8_0 value scales",
+         replay);
   }
   if (n >= 32) {
     // Each small prefill piece must match the full preparation, including

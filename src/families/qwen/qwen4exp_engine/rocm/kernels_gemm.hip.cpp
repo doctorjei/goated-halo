@@ -2310,11 +2310,10 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
               attention.gate[tok * width + head * dim + col] = v[c];
             else if (attention.q8.k != nullptr)
               // The wave holds one token: c selects an aligned block.
-              KvQ8StoreBlock(
-                  v[c], key ? attention.q8.k : attention.q8.v,
-                  key ? attention.q8.k_scale : attention.q8.v_scale,
-                  std::size_t(*attention.position + tok) * kvwidth +
-                      head * dim + col);
+              KvQ8StoreBlock(v[c], key ? attention.q8.k : attention.q8.v,
+                             key ? attention.q8.k_scale : attention.q8.v_scale,
+                             std::size_t(*attention.position + tok) * kvwidth +
+                                 head * dim + col);
             else if (key)
               attention.keys[std::size_t(*attention.position + tok) * kvwidth +
                              head * dim + col] = __float2half_rn(v[c]);
@@ -2568,10 +2567,9 @@ bool AttentionF16GemmImpl(const void* weights, const __half* input,
                           const float* q_gamma, const float* k_gamma,
                           float* query, float* gate, __half* keys,
                           __half* values, const KvQ8Rows& q8,
-                          std::uint32_t n_tokens,
-                          const std::uint32_t* position, float theta, float eps,
-                          std::uint32_t heads, std::uint32_t hidden,
-                          hipStream_t stream,
+                          std::uint32_t n_tokens, const std::uint32_t* position,
+                          float theta, float eps, std::uint32_t heads,
+                          std::uint32_t hidden, hipStream_t stream,
                           const qwen::vision::DeviceRope* rope,
                           const YarnRope& yarn) {
   if (!AnyKnownGeometry([&](const Geometry& g) { return heads == g.heads; }) ||
@@ -2579,13 +2577,13 @@ bool AttentionF16GemmImpl(const void* weights, const __half* input,
       input == nullptr || q_gamma == nullptr || k_gamma == nullptr ||
       query == nullptr || gate == nullptr ||
       (q8.k == nullptr && (keys == nullptr || values == nullptr)) ||
-      (q8.k != nullptr && (q8.v == nullptr || q8.k_scale == nullptr ||
-                           q8.v_scale == nullptr)) ||
+      (q8.k != nullptr &&
+       (q8.v == nullptr || q8.k_scale == nullptr || q8.v_scale == nullptr)) ||
       position == nullptr)
     return false;
-  const AttentionProjectionOutput output{q_gamma, k_gamma, query, gate,
+  const AttentionProjectionOutput output{q_gamma, k_gamma, query,    gate,
                                          keys,    values,  position, theta,
-                                         eps,     rope,    yarn,  q8};
+                                         eps,     rope,    yarn,     q8};
   // One 256-row tile per query, gate, key or value head (52). Four row
   // tiles per token tile in launch order share each activation tile's read
   // (8.8 to 7.9 ms at 4,096 tokens). One K block per LDS stage halves the
@@ -2633,14 +2631,14 @@ bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
                       const qwen::vision::DeviceRope* rope,
                       const YarnRope& yarn) {
   return weights_format == DenseWeights::kF16
-             ? AttentionF16GemmImpl<true>(
-                   weights, input, q_gamma, k_gamma, query, gate, keys, values,
-                   q8, n_tokens, position, theta, eps, heads, hidden, stream,
-                   rope, yarn)
-             : AttentionF16GemmImpl<false>(
-                   weights, input, q_gamma, k_gamma, query, gate, keys, values,
-                   q8, n_tokens, position, theta, eps, heads, hidden, stream,
-                   rope, yarn);
+             ? AttentionF16GemmImpl<true>(weights, input, q_gamma, k_gamma,
+                                          query, gate, keys, values, q8,
+                                          n_tokens, position, theta, eps, heads,
+                                          hidden, stream, rope, yarn)
+             : AttentionF16GemmImpl<false>(weights, input, q_gamma, k_gamma,
+                                           query, gate, keys, values, q8,
+                                           n_tokens, position, theta, eps,
+                                           heads, hidden, stream, rope, yarn);
 }
 
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
