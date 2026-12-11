@@ -957,7 +957,7 @@ int main(int argc, char** argv) try {
       const double ms = MedianMs(
           [&] {
             if (!q::AttentionF16Gemm(fmt, w, x, q_gamma, k_gamma, query, gate,
-                                     keys, values, tokens, position, 1.0e7F,
+                                     keys, values, {}, tokens, position, 1.0e7F,
                                      1.0e-6F, heads, k, nullptr))
               throw std::runtime_error("AttentionF16Gemm");
           },
@@ -1156,8 +1156,8 @@ int main(int argc, char** argv) try {
     const double ms = MedianMs(
         [&] {
           if (!q::AttentionF16Gemm(w, x, q_gamma, k_gamma, query, gate, keys,
-                                   values, tokens, position, 1.0e7F, 1.0e-6F,
-                                   heads, k, nullptr))
+                                   values, {}, tokens, position, 1.0e7F,
+                                   1.0e-6F, heads, k, nullptr))
             throw std::runtime_error("AttentionF16Gemm");
         },
         reps);
