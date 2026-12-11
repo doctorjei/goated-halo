@@ -1623,12 +1623,14 @@ constexpr std::uint32_t kWmmaMemberShift = 28;
 /// tiles are gathered from the union of the block's query selections and
 /// four selections overlap far less than 32 (measured at 16k depth: 846
 /// versus 2,478 selected blocks against 512 per query).
+/// kQ8: the cache is q8_0 (`q8`). Its codes and scales are loaded raw and
+/// dequantized to f16 as they are staged in LDS.
 template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads,
-         std::uint32_t kQueryHeads>
+         std::uint32_t kQueryHeads, bool kQ8>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
-    const std::uint32_t* __restrict__ mask, std::uint32_t mask_words,
+    KvQ8Rows q8, const std::uint32_t* __restrict__ mask, std::uint32_t mask_words,
     float* __restrict__ out, std::uint32_t start_pos, std::uint32_t n_tokens,
     std::uint32_t first_query_group = 0) {
   // The launcher accepts only four-token selection blocks. Keep that
@@ -2006,58 +2008,113 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   static_assert(kKRegs * 256 == kKeys * (kHeadDim / 8), "K stages evenly");
   const std::uint32_t v_key = lane % kKeys;
   const std::uint32_t v_slice = (tid / kKeys) * (kVRegs * 8);
-  const auto* v_base =
-      v_cache + (static_cast<std::size_t>(kv_head) * kHeadDim) + v_slice;
-  const auto* k_base = k_cache + (static_cast<std::size_t>(kv_head) * kHeadDim);
+  const std::size_t head_offset = static_cast<std::size_t>(kv_head) * kHeadDim;
+  // Registers between a tile's load and its staging: f16 rows, or q8_0 codes
+  // with their block's scale (a K register's eight dims and a V thread's 16
+  // dims each sit in one 32-value block).
+  struct F16KRegs {
+    uint4 h[kKRegs];
+  };
+  struct Q8KRegs {
+    uint2 c[kKRegs];
+    __half s[kKRegs];
+  };
+  struct F16VRegs {
+    uint4 h[kVRegs];
+  };
+  struct Q8VRegs {
+    uint4 c;
+    __half s;
+  };
+  static_assert(kVRegs * 8 == 16 && kKRegs * 256 == kKeys * (kHeadDim / 8),
+                "q8_0 registers hold 16 V codes and whole K slices");
+  using KRegs = std::conditional_t<kQ8, Q8KRegs, F16KRegs>;
+  using VRegs = std::conditional_t<kQ8, Q8VRegs, F16VRegs>;
+  // Eight codes as f16 values: KvQ8Value, rounded to f16 for the WMMA.
+  const auto dequantize8 = [](std::uint32_t lo, std::uint32_t hi,
+                              __half scale) {
+    const std::uint32_t words[2] = {lo, hi};
+    __half h[8];
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i)
+      h[i] = __float2half_rn(KvQ8Value(
+          static_cast<std::int8_t>(words[i / 4] >> (8 * (i % 4))), scale));
+    uint4 out;
+    __builtin_memcpy(&out, h, sizeof(out));
+    return out;
+  };
 
-  const auto load_v = [&](const Tile& tile, uint4* dst) {
+  const auto load_v = [&](const Tile& tile, VRegs& dst) {
     const std::uint32_t key_position = tile_key(tile, v_key);
     const bool live = key_position < context_end;
-    const auto* src =
-        v_base +
-        (static_cast<std::size_t>(live ? key_position : 0) * kWmmaKvWidth);
+    const std::size_t at =
+        (static_cast<std::size_t>(live ? key_position : 0) * kWmmaKvWidth) +
+        head_offset + v_slice;
+    if constexpr (kQ8) {
+      dst.c = live ? *reinterpret_cast<const uint4*>(q8.v + at)
+                   : make_uint4(0u, 0u, 0u, 0u);
+      dst.s = live ? q8.v_scale[at / kKvQ8Block] : __half{};
+    } else {
 #pragma unroll
-    for (std::uint32_t j = 0; j < kVRegs; ++j) {
-      dst[j] = live ? *reinterpret_cast<const uint4*>(src + (j * 8))
-                    : make_uint4(0u, 0u, 0u, 0u);
+      for (std::uint32_t j = 0; j < kVRegs; ++j) {
+        dst.h[j] = live ? *reinterpret_cast<const uint4*>(v_cache + at + (j * 8))
+                        : make_uint4(0u, 0u, 0u, 0u);
+      }
     }
   };
-  // Coalesced: a wave reads one key row's 512 contiguous bytes.
-  const auto load_k = [&](const Tile& tile, uint4* dst) {
+  // Coalesced: a wave reads one key row's 512 contiguous bytes (256 codes).
+  const auto load_k = [&](const Tile& tile, KRegs& dst) {
 #pragma unroll
     for (std::uint32_t n = 0; n < kKRegs; ++n) {
       const std::uint32_t idx = tid + (n * 256);
       const std::uint32_t key_position = tile_key(tile, idx / (kHeadDim / 8));
       const std::uint32_t d8 = (idx % (kHeadDim / 8)) * 8;
       const bool live = key_position < context_end;
-      dst[n] =
-          live ? *reinterpret_cast<const uint4*>(
-                     k_base +
-                     (static_cast<std::size_t>(key_position) * kWmmaKvWidth) +
-                     d8)
-               : make_uint4(0u, 0u, 0u, 0u);
+      const std::size_t at =
+          (static_cast<std::size_t>(live ? key_position : 0) * kWmmaKvWidth) +
+          head_offset + d8;
+      if constexpr (kQ8) {
+        dst.c[n] = live ? *reinterpret_cast<const uint2*>(q8.k + at)
+                        : make_uint2(0u, 0u);
+        dst.s[n] = live ? q8.k_scale[at / kKvQ8Block] : __half{};
+      } else {
+        dst.h[n] = live ? *reinterpret_cast<const uint4*>(k_cache + at)
+                        : make_uint4(0u, 0u, 0u, 0u);
+      }
     }
   };
 
-  const auto stage_k = [&](const uint4* regs) {
+  const auto stage_k = [&](const KRegs& regs) {
 #pragma unroll
     for (std::uint32_t n = 0; n < kKRegs; ++n) {
       const std::uint32_t idx = tid + (n * 256);
       const std::uint32_t key_row = idx / (kHeadDim / 8);
       const std::uint32_t d8 = (idx % (kHeadDim / 8)) * 8;
-      *reinterpret_cast<uint4*>(&k_lds[(key_row * kWmmaKStride) + d8]) =
-          regs[n];
+      uint4 h;
+      if constexpr (kQ8)
+        h = dequantize8(regs.c[n].x, regs.c[n].y, regs.s[n]);
+      else
+        h = regs.h[n];
+      *reinterpret_cast<uint4*>(&k_lds[(key_row * kWmmaKStride) + d8]) = h;
     }
   };
-  const auto stage_v = [&](const uint4* regs) {
+  const auto stage_v = [&](const VRegs& regs) {
+    uint4 h[kVRegs];
+    if constexpr (kQ8) {
+      h[0] = dequantize8(regs.c.x, regs.c.y, regs.s);
+      h[1] = dequantize8(regs.c.z, regs.c.w, regs.s);
+    } else {
+#pragma unroll
+      for (std::uint32_t j = 0; j < kVRegs; ++j)
+        h[j] = regs.h[j];
+    }
     // Neighbouring lanes hold neighbouring keys of the same dims. Swapping
     // one half with the partner lets each lane store a key pair of one dim
     // as a word: the even lane the even dim, the odd lane the odd dim.
     const bool odd = (v_key & 1u) != 0u;
 #pragma unroll
     for (std::uint32_t j = 0; j < kVRegs; ++j) {
-      const std::uint32_t words[4] = {regs[j].x, regs[j].y, regs[j].z,
-                                      regs[j].w};
+      const std::uint32_t words[4] = {h[j].x, h[j].y, h[j].z, h[j].w};
 #pragma unroll
       for (std::uint32_t w = 0; w < 4; ++w) {
         const std::uint32_t own = words[w];
@@ -2293,8 +2350,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   // softmax while staging K for tile j + 2 and V for tile j + 1, whose
   // registers were loaded one step earlier. Every row sees the same S, P,
   // rescale and accumulation sequence as a sequential sweep.
-  uint4 k_regs[kKRegs] = {};
-  uint4 v_regs[kVRegs] = {};
+  KRegs k_regs = {};
+  VRegs v_regs = {};
   Tile cur;     // tile j: P in p_lds, V in v_lds
   Tile next;    // tile j + 1: K in k_lds
   Tile k_tile;  // tile j + 2: K in k_regs
@@ -2638,10 +2695,11 @@ std::uint32_t WmmaCausalAttentionContextLimit(std::uint32_t heads,
   return (std::uint32_t{1} << kWmmaMemberShift) * kWmmaRatio;
 }
 
-template<std::uint32_t kQueryHeads>
+template<std::uint32_t kQueryHeads, bool kQ8>
 static void LaunchWmmaCausalAttention(
     const float* q, const float* gate, const __half* k_cache,
-    const __half* v_cache, const std::uint32_t* mask, std::uint32_t mask_words,
+    const __half* v_cache, const KvQ8Rows& q8, const std::uint32_t* mask,
+    std::uint32_t mask_words,
     float* out, std::uint32_t n_tokens, std::uint32_t start_pos,
     hipStream_t stream, bool last_only) {
   constexpr std::uint32_t kGqa = kQueryHeads / kWmmaKvHeads;
@@ -2653,9 +2711,9 @@ static void LaunchWmmaCausalAttention(
         (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
         kWmmaKvHeads);
     hipLaunchKernelGGL((WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys,
-                                                  true, kQueryHeads>),
+                                                  true, kQueryHeads, kQ8>),
                        grid, dim3(kThreads), 0, stream, q, gate, k_cache,
-                       v_cache, mask, mask_words, out, start_pos, n_tokens,
+                       v_cache, q8, mask, mask_words, out, start_pos, n_tokens,
                        first_group);
     return;
   }
@@ -2665,14 +2723,15 @@ static void LaunchWmmaCausalAttention(
       (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
       kWmmaKvHeads * (kGqa / kWmmaHeads));
   hipLaunchKernelGGL((WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys,
-                                                false, kQueryHeads>),
+                                                false, kQueryHeads, kQ8>),
                      grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache,
-                     mask, mask_words, out, start_pos, n_tokens, first_group);
+                     q8, mask, mask_words, out, start_pos, n_tokens,
+                     first_group);
 }
 
 bool WmmaCausalAttention(const float* q, const float* gate,
                          const __half* k_cache, const __half* v_cache,
-                         const std::uint32_t* mask, std::uint32_t mask_words,
+                         const KvQ8Rows& q8, const std::uint32_t* mask, std::uint32_t mask_words,
                          float* out, std::uint32_t n_tokens,
                          std::uint32_t start_pos, std::uint32_t heads,
                          std::uint32_t kv_heads, std::uint32_t d,
@@ -2693,12 +2752,17 @@ bool WmmaCausalAttention(const float* q, const float* gate,
         live_words > mask_words)
       return false;
   }
+  const auto launch = [&](auto launcher) {
+    launcher(q, gate, k_cache, v_cache, q8, mask, mask_words, out, n_tokens,
+             start_pos, stream, last_only);
+  };
+  const bool q8_cache = q8.k != nullptr;
   if (heads == 24) {
-    LaunchWmmaCausalAttention<24>(q, gate, k_cache, v_cache, mask, mask_words,
-                                  out, n_tokens, start_pos, stream, last_only);
+    q8_cache ? launch(LaunchWmmaCausalAttention<24, true>)
+             : launch(LaunchWmmaCausalAttention<24, false>);
   } else {
-    LaunchWmmaCausalAttention<16>(q, gate, k_cache, v_cache, mask, mask_words,
-                                  out, n_tokens, start_pos, stream, last_only);
+    q8_cache ? launch(LaunchWmmaCausalAttention<16, true>)
+             : launch(LaunchWmmaCausalAttention<16, false>);
   }
   return true;
 }

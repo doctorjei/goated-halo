@@ -598,10 +598,10 @@ std::vector<double> Fp64Attention(
   return out;
 }
 
-/// The per-token kernel over a q8_0 cache against FP64 attention over the
-/// dequantized cache, in its single-block and split forms. The cache is
+/// The per-token kernel (single-block and split) and the WMMA route over a
+/// q8_0 cache, against FP64 attention over the dequantized cache. The cache is
 /// quantized on the device by StoreKvQ8, as the writers do.
-void CheckQ8Decode(std::uint32_t n_tokens, std::uint32_t start_pos,
+void CheckQ8Attention(std::uint32_t n_tokens, std::uint32_t start_pos,
                    bool masked, std::uint32_t seed) {
   const std::uint32_t n_kv = start_pos + n_tokens;
   const std::uint32_t mask_words = ((n_kv + kRatio - 1) / kRatio + 31) / 32;
@@ -671,6 +671,26 @@ void CheckQ8Decode(std::uint32_t n_tokens, std::uint32_t start_pos,
     if (!(worst <= kFp64Limit))
       throw std::runtime_error("q8_0 attention exceeds its FP64 limit");
   }
+  // The WMMA route stages the dequantized rows as f16, like an f16 cache;
+  // it keeps the f16 route's bound against the per-token reference.
+  if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), nullptr, nullptr, q8,
+                              masked ? d_mask.get() : nullptr, mask_words,
+                              d_out.get(), n_tokens, start_pos, kHeads,
+                              kKvHeads, kDim, kRatio, nullptr))
+    throw std::runtime_error("q8_0 WMMA attention rejected the geometry");
+  CheckHip(hipDeviceSynchronize(), "q8_0 WMMA attention");
+  const auto out = Download(&d_out, q_count);
+  double worst = 0.0;
+  for (std::size_t i = 0; i < q_count; ++i) {
+    if (!std::isfinite(out[i]))
+      throw std::runtime_error("q8_0 WMMA attention output is not finite");
+    worst = std::max(worst, std::abs(out[i] - exact[i]));
+  }
+  std::cout << "q8_0 WMMA attention n=" << n_tokens << " start=" << start_pos
+            << " masked=" << masked << ": FP64 worst absolute error " << worst
+            << '\n';
+  if (worst > 1e-2)
+    throw std::runtime_error("q8_0 WMMA attention exceeds its bound");
 }
 
 /// Runs the per-token reference and the fused WMMA route over the same
@@ -781,7 +801,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
       throw std::runtime_error("split-key attention disagrees");
     }
   }
-  if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
+  if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(), {},
                               mask_ptr, mask_words, d_wmma.get(), n_tokens,
                               start_pos, kHeads, kKvHeads, kDim, kRatio,
                               nullptr)) {
@@ -791,7 +811,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
 
   const auto ref = Download(&d_ref, q_count);
   const auto out = Download(&d_wmma, q_count);
-  if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
+  if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(), {},
                               mask_ptr, mask_words, d_wmma.get(), n_tokens,
                               start_pos, kHeads, kKvHeads, kDim, kRatio,
                               nullptr)) {
@@ -804,7 +824,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
   {
     constexpr float poison = -12345.0F;
     Upload(&d_wmma, std::vector<float>(q_count, poison));
-    if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
+    if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(), {},
                                 mask_ptr, mask_words, d_wmma.get(), n_tokens,
                                 start_pos, kHeads, kKvHeads, kDim, kRatio,
                                 nullptr, true)) {
@@ -1257,7 +1277,7 @@ void CheckChunks(std::uint32_t n, std::uint32_t split) {
   const auto run = [&](std::uint32_t start, std::uint32_t rows, float* out) {
     const auto offset = std::size_t(start) * kQWidth;
     if (!q::WmmaCausalAttention(queries.get() + offset, gates.get() + offset,
-                                keys.get(), values.get(), nullptr, 0,
+                                keys.get(), values.get(), {}, nullptr, 0,
                                 out + offset, rows, start, kHeads, kKvHeads,
                                 kDim, kRatio, nullptr)) {
       throw std::runtime_error("chunk attention rejected geometry");
@@ -1291,7 +1311,7 @@ void CheckWmmaLiveExtent() {
   // Both cases are refused before any launch, so the small buffers are safe.
   const auto accepts = [&](std::uint32_t n, std::uint32_t start,
                            std::uint32_t words) {
-    return q::WmmaCausalAttention(qv.get(), gate.get(), k.get(), v.get(),
+    return q::WmmaCausalAttention(qv.get(), gate.get(), k.get(), v.get(), {},
                                   mask.get(), words, out.get(), n, start,
                                   kHeads, kKvHeads, kDim, kRatio, nullptr);
   };
@@ -1324,9 +1344,11 @@ int main() {
     CheckPreparation(7, 131069, 256);
     CheckPreparation(8, 4096, 64, Yarn(1.5625F));
     CheckPreparation(65, 300000, 64, Yarn(2.5F));
-    CheckQ8Decode(1, 4095, false, 0x9A11U);
-    CheckQ8Decode(2, 20000, true, 0x9A12U);
-    CheckQ8Decode(5, 8189, true, 0x9A13U);
+    CheckQ8Attention(1, 4095, false, 0x9A11U);
+    CheckQ8Attention(2, 20000, true, 0x9A12U);
+    CheckQ8Attention(5, 8189, true, 0x9A13U);
+    CheckQ8Attention(37, 5000, false, 0x9A14U);
+    CheckQ8Attention(64, 12000, true, 0x9A15U);
     CheckRopeSinCos();
     CheckYarnPhase(1.0F, 262143);  // off: sincosf accuracy at native depth
     for (const float factor : {1.5625F, 2.5F, 4.0F})
