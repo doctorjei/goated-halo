@@ -1918,10 +1918,10 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
                    model_->trunk_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
                    c.rope_theta, a.rope, from, to, stream_);
     if (a.k_q8 != nullptr && s.position_ != 0)
-      requantized &= RerotateKeysQ8(
-          a.k_q8, a.k_scale, a.k_q8, a.k_scale, 0, s.position_,
-          model_->trunk_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
-          c.rope_theta, a.rope, from, to, stream_);
+      requantized &= RerotateKeysQ8(a.k_q8, a.k_scale, a.k_q8, a.k_scale, 0,
+                                    s.position_, model_->trunk_heads().attn_kv,
+                                    c.head_dim, c.rotary_dim, 1, c.rope_theta,
+                                    a.rope, from, to, stream_);
     if (a.block_k != nullptr && s.blocks_ != 0 && c.compress_ratio != 0)
       RerotateKeys(a.block_k, a.block_k, 0, s.blocks_, 1, c.indexer_head_dim,
                    c.rotary_dim, c.compress_ratio, c.rope_theta, a.rope, from,
