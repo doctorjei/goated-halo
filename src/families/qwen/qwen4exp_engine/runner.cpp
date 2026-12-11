@@ -1189,6 +1189,18 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   std::optional<Dflash2CostTable> dflash2_costs;
   if (use_dflash && !(dflash2_costs = MachineDflash2Costs(traits, error)))
     return nullptr;
+  auto kv_cache_type = KvCacheType::kF16;
+  if (const auto* kv_option = ext::FindOption<std::string>(
+          options.provider_options, "--kv-cache-type")) {
+    const auto parsed = ParseKvCacheType(*kv_option);
+    if (!parsed) {
+      if (error)
+        *error =
+            "--kv-cache-type must be f16 or q8_0, not '" + *kv_option + "'";
+      return nullptr;
+    }
+    kv_cache_type = *parsed;
+  }
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
@@ -1201,6 +1213,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),
           .rope_scaling = rope_scaling,
+          .kv_cache_type = kv_cache_type,
           .traits = &traits,
           .dflash2_costs = dflash2_costs,
           .ops = &ops,
