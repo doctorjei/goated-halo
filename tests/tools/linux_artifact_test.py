@@ -127,7 +127,7 @@ class ArtifactTest(unittest.TestCase):
     def test_version_names_any_abbreviated_revision(self):
         revision = 'bca023d5' + 'a' * 32
         for line in ('gufo version development (bca023d)', f'gufo version 1.0.0 ({revision})',
-                     'gufo version tag (based on 1.0.0+88,bca023d5)'):
+                     'gufo version tag (based on 1.0.0+88, bca023d5)'):
             self.assertTrue(artifact.names_revision(line, revision), line)
         for line in ('gufo version development (bca023)', 'gufo version development (xbca023d5)',
                      'gufo version development (bca023d6)', 'gufo version development (bca023d) '):
