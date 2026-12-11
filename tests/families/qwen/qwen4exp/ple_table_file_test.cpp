@@ -185,18 +185,18 @@ void TestSideFile(const std::filesystem::path& dir) {
   auto trunk = GgufReader::OpenFile(dir / "m.gguf", &error);
   Check(trunk != nullptr, error);
   std::filesystem::path path;
-  Check(q::PleTableFilePath(*trunk, &path, &error) &&
-            path == dir / "m-ple.gguf",
-        label + ": path " + path.string());
+  Check(
+      q::PleTableFilePath(*trunk, &path, &error) && path == dir / "m-ple.gguf",
+      label + ": path " + path.string());
   auto r = Bind(*trunk);
   Check(r.ok, label + ": " + r.error);
   Check(r.w.ple_file != nullptr, label + ": side reader kept");
   if (!r.ok || r.w.ple_file == nullptr)
     return;
   // Padded rows past the hashed range are kept, as in the model.
-  Check(r.w.ple_table.type == GgmlType::kBF16 &&
-            r.w.ple_table.rows == kRows + 3,
-        label + ": type and rows");
+  Check(
+      r.w.ple_table.type == GgmlType::kBF16 && r.w.ple_table.rows == kRows + 3,
+      label + ": type and rows");
   const auto side = r.w.ple_file->GetMappedRegions();
   Check(r.w.PleTableRegions(trunk->GetMappedRegions()).data() == side.data(),
         label + ": side regions");
