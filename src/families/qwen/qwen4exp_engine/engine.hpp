@@ -27,6 +27,7 @@
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
+#include "src/families/qwen/qwen4exp_engine/kv_cache_type.hpp"
 
 namespace gufo::core {
 class GgufReader;
@@ -73,6 +74,8 @@ struct ModelOptions {
   /// artifact's own setting, which is always off: no GGUF metadata key sets
   /// it today.
   std::optional<RopeScaling> rope_scaling{};
+  /// How attention K and V rows are stored (`--kv-cache-type`).
+  KvCacheType kv_cache_type = KvCacheType::kF16;
   /// The model this engine runs (required): its geometry, names and the
   /// shared defaults it overrides (model_traits.hpp). Outlives the Model.
   const ModelTraits* traits = nullptr;

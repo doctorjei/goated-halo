@@ -923,6 +923,18 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           " MTP decoding requires --mtp-model or a GGUF with its MTP block";
     return nullptr;
   }
+  auto kv_cache_type = KvCacheType::kF16;
+  if (const auto* kv_option = ext::FindOption<std::string>(
+          options.provider_options, "--kv-cache-type")) {
+    const auto parsed = ParseKvCacheType(*kv_option);
+    if (!parsed) {
+      if (error)
+        *error =
+            "--kv-cache-type must be f16 or q8_0, not '" + *kv_option + "'";
+      return nullptr;
+    }
+    kv_cache_type = *parsed;
+  }
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
@@ -935,6 +947,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),
           .rope_scaling = rope_scaling,
+          .kv_cache_type = kv_cache_type,
           .traits = &traits,
           .ops = &ops,
       },
