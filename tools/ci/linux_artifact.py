@@ -106,6 +106,12 @@ def launcher(directory, name, loader, libraries, environment, depth=1):
     script.chmod(0o755)
 
 
+def names_revision(version, revision):
+    """Whether the first version line ends in an abbreviation of revision."""
+    found = re.search(r'\b([0-9a-f]{7,40})\)$', version.splitlines()[0])
+    return found is not None and revision.startswith(found[1])
+
+
 def server_alias(directory, loader, libraries, environment):
     """directory/gufo-server, Gufo's legacy name that serves every argument.
 
@@ -119,7 +125,7 @@ def server_alias(directory, loader, libraries, environment):
 def pack(package, revision, destination):
     package = package.resolve(strict=True)
     version = output(str(package / 'bin/gufo'), '--version')
-    if not version.splitlines()[0].endswith(f'({revision[:7]})'):
+    if not names_revision(version, revision):
         raise ValueError(f'Package revision mismatch: {version}; expected {revision}')
     root = destination.parent
     closure = [Path(path) for path in output('nix-store', '--query', '--requisites', str(package)).splitlines()]
@@ -248,7 +254,7 @@ def verify(source, revision):
         if hashlib.file_digest(file, 'sha256').hexdigest() != manifest['sha256']:
             raise ValueError('Linux binary checksum mismatch')
     version = output(str(source / 'gufo'), '--version')
-    if version != manifest['version'] or not version.splitlines()[0].endswith(f'({revision[:7]})'):
+    if version != manifest['version'] or not names_revision(version, revision):
         raise ValueError('Linux binary has the wrong revision')
     root = source.parent
     linked = output(str(root / manifest['loader']), '--library-path',
