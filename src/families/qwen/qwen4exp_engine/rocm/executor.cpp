@@ -634,6 +634,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     AssignError(error_msg, "executor needs an operator table");
     return nullptr;
   }
+  if (options.kv_cache_type != KvCacheType::kF16) {
+    AssignError(error_msg, "--kv-cache-type " +
+                               std::string(ToString(options.kv_cache_type)) +
+                               " is not supported yet");
+    return nullptr;
+  }
   std::unique_ptr<Executor> e(new Executor());
   e->model_ = &model;
   e->ngram_ = ngram;

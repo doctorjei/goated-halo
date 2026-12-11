@@ -129,7 +129,18 @@
       "providers": [
         "flash-next-q4"
       ],
-      "help": "Spend extra memory for speed at very long contexts: an indexer selection buffer of up to 512 MiB instead of 128 MiB"
+      "help": "Spend extra memory for speed at very long contexts: an indexer selection buffer of up to 512 MiB instead of 20 MiB"
+    },
+    {
+      "name": "--kv-cache-type",
+      "type": "string",
+      "commands": [
+        "serve"
+      ],
+      "providers": [
+        "flash-next-q4"
+      ],
+      "help": "How attention K and V are stored: f16 (default) or q8_0 (8-bit codes with a scale per 32 values, about half the memory)"
     }
   ],
   "targets": {
