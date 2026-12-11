@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Reads a qwen4exp routing trace (GUFO_ROUTE_TRACE) and exports routed ids.
+
+The format is src/families/qwen/qwen4exp_engine/route_trace.hpp's: a 48-byte
+little-endian header per record, then int32 ids[n][k] and float32
+weights[n][k]. Request markers (path "request") carry no payload.
+
+    python3 read_trace.py TRACE                       # summary by path
+    python3 read_trace.py TRACE --npz out.npz         # decode rows, [T, L, k]
+    python3 read_trace.py TRACE --npz out.npz --paths decode,verify,prefill
+
+The npz holds ids [T, L, k] int32 and w [T, L, k] float32 (the layout
+moe-expert-sets' routing files use), plus pos [T] (absolute cache position)
+and path [T] (the path code of each row's record). A row is a cache position
+of one session: when a position is computed more than once (rejected drafts
+re-verified after a rollback, a re-run prompt), the latest record wins, which
+is the committed token's routing. Only positions that every exported layer
+covers are kept. Plain Python; numpy is needed only for --npz.
+"""
+
+import argparse
+import struct
+import sys
+from array import array
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+
+MAGIC = 0x31545247
+VERSION = 1
+HEADER = struct.Struct("<IHBBiiiIqQQ")
+assert HEADER.size == 48
+
+PATHS = ("prefill", "decode", "verify", "draft", "request")
+PATH_CODE = {name: code for code, name in enumerate(PATHS)}
+FLAGS = {
+    "last_only": 1 << 0,
+    "kv_only": 1 << 1,
+    "wide": 1 << 2,
+    "batched": 1 << 3,
+    "reset": 1 << 4,
+    "pad_first": 1 << 5,
+}
+
+
+@dataclass
+class Record:
+    path: str
+    flags: int
+    layer: int
+    n: int
+    k: int
+    pos: int
+    pass_id: int
+    session: int
+    ids: array = field(default_factory=lambda: array("i"))
+    w: array = field(default_factory=lambda: array("f"))
+    index: int = 0  # order in the file
+
+    def row(self, r):
+        """Expert ids of row r (a tuple of k ints)."""
+        return tuple(self.ids[r * self.k:(r + 1) * self.k])
+
+    def weights(self, r):
+        return tuple(self.w[r * self.k:(r + 1) * self.k])
+
+    def has(self, flag):
+        return bool(self.flags & FLAGS[flag])
+
+
+def read(path):
+    """All records of a trace file, in file order."""
+    out = []
+    with open(path, "rb") as f:
+        data = f.read()
+    at = 0
+    while at < len(data):
+        if len(data) - at < HEADER.size:
+            raise ValueError(f"truncated header at byte {at}")
+        magic, version, code, flags, layer, n, k, _, pos, pass_id, session = \
+            HEADER.unpack_from(data, at)
+        if magic != MAGIC or version != VERSION:
+            raise ValueError(f"bad magic/version at byte {at}: {magic:#x} v{version}")
+        if code >= len(PATHS):
+            raise ValueError(f"unknown path code {code} at byte {at}")
+        at += HEADER.size
+        count = n * k if code != PATH_CODE["request"] else 0
+        ids, w = array("i"), array("f")
+        if count:
+            end = at + 8 * count
+            if end > len(data):
+                raise ValueError(f"truncated payload at byte {at}")
+            ids.frombytes(data[at:at + 4 * count])
+            w.frombytes(data[at + 4 * count:end])
+            if sys.byteorder != "little":
+                ids.byteswap()
+                w.byteswap()
+            at = end
+        out.append(Record(PATHS[code], flags, layer, n, k, pos, pass_id, session, ids, w,
+                          len(out)))
+    return out
+
+
+def write(path, records):
+    """Writes records (for tests and synthetic traces)."""
+    with open(path, "ab") as f:
+        for r in records:
+            code = PATH_CODE[r.path]
+            f.write(HEADER.pack(MAGIC, VERSION, code, r.flags, r.layer, r.n, r.k, 0, r.pos,
+                                r.pass_id, r.session))
+            if code != PATH_CODE["request"]:
+                ids, w = array("i", r.ids), array("f", r.w)
+                if sys.byteorder != "little":
+                    ids.byteswap()
+                    w.byteswap()
+                f.write(ids.tobytes())
+                f.write(w.tobytes())
+
+
+def by_path(records):
+    """{path: [records]}, routing records only (markers under "request")."""
+    out = defaultdict(list)
+    for r in records:
+        out[r.path].append(r)
+    return dict(out)
+
+
+def positions(records, paths, session=None, layers=None):
+    """{session: {layer: {pos: (ids, weights, path)}}}, latest record winning."""
+    out = defaultdict(lambda: defaultdict(dict))
+    for r in records:
+        if r.path not in paths or r.pos < 0:
+            continue
+        if session is not None and r.session != session:
+            continue
+        if layers is not None and r.layer not in layers:
+            continue
+        for i in range(r.n):
+            if i == 0 and r.has("pad_first"):
+                continue  # a padding copy of the next row
+            out[r.session][r.layer][r.pos + i] = (r.row(i), r.weights(i), r.path)
+    return out
+
+
+def summary(records):
+    lines = []
+    paths = by_path(records)
+    for name in PATHS:
+        rs = paths.get(name, [])
+        if not rs:
+            continue
+        if name == "request":
+            lines.append(f"request markers: {len(rs)} "
+                         f"(prompt tokens {sum(r.n for r in rs)}, "
+                         f"resets {sum(r.has('reset') for r in rs)})")
+            continue
+        layers = sorted({r.layer for r in rs})
+        passes = len({(r.session, r.pass_id) for r in rs})
+        rows = sum(r.n for r in rs)
+        k = sorted({r.k for r in rs})
+        flags = Counter(f for r in rs for f in FLAGS if r.has(f))
+        lines.append(f"{name}: {len(rs)} records, {passes} passes, {rows} layer-rows, k {k}, "
+                     f"layers {layers[0]}..{layers[-1]} ({len(layers)})"
+                     + (f", flags {dict(flags)}" if flags else ""))
+    sessions = {r.session for r in records}
+    lines.append(f"sessions: {len(sessions)}")
+    return "\n".join(lines)
+
+
+def export(records, paths, session=None):
+    """Rows of one session as lists: (ids [T][L][k], w, pos [T], path [T], layers)."""
+    table = positions(records, paths, session)
+    if not table:
+        raise ValueError(f"no rows on paths {sorted(paths)}")
+    if session is None:
+        session = max(table, key=lambda s: sum(len(v) for v in table[s].values()))
+    per_layer = table[session]
+    layers = sorted(per_layer)
+    common = set.intersection(*(set(per_layer[l]) for l in layers))
+    pos = sorted(common)
+    ids = [[per_layer[l][p][0] for l in layers] for p in pos]
+    w = [[per_layer[l][p][1] for l in layers] for p in pos]
+    path = [PATH_CODE[per_layer[layers[0]][p][2]] for p in pos]
+    return ids, w, pos, path, layers, session
+
+
+def save_npz(out, records, paths, session=None):
+    import numpy as np
+
+    ids, w, pos, path, layers, session = export(records, paths, session)
+    np.savez_compressed(out, ids=np.asarray(ids, np.int32), w=np.asarray(w, np.float32),
+                        pos=np.asarray(pos, np.int64), path=np.asarray(path, np.uint8),
+                        layers=np.asarray(layers, np.int32))
+    return len(pos), len(layers), session
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("trace")
+    ap.add_argument("--npz", help="write ids/w [T, L, k] for the chosen paths")
+    ap.add_argument("--paths", default="decode,verify",
+                    help="paths exported to --npz (default decode,verify: generated rows)")
+    ap.add_argument("--session", type=lambda s: int(s, 0),
+                    help="session tag (default: the one with most rows)")
+    args = ap.parse_args()
+    records = read(args.trace)
+    print(summary(records))
+    if args.npz:
+        paths = set(args.paths.split(","))
+        unknown = paths - set(PATHS)
+        if unknown:
+            ap.error(f"unknown paths {sorted(unknown)}")
+        t, layers, session = save_npz(args.npz, records, paths, args.session)
+        print(f"wrote {args.npz}: {t} rows x {layers} layers (session {session:#x})")
+
+
+if __name__ == "__main__":
+    main()
