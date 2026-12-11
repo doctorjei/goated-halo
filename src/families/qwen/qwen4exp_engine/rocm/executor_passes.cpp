@@ -2309,7 +2309,9 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     kv.rows = 2 * heads.AttentionKvDim();
     if (!DenseBatch(kv, s_.mixed, s_.qg, n, error_msg) ||
         !PrepareAttention(s_.qg, kv.rows, nullptr, l.attn_k_norm.f32(), nullptr,
-                          nullptr, attn.k_cache, attn.v_cache, n, 0,
+                          nullptr, attn.k_cache, attn.v_cache,
+                          {attn.k_q8, attn.v_q8, attn.k_scale, attn.v_scale},
+                          n, 0,
                           heads.attn_kv, heads.attn_dim, c.rotary_dim,
                           &session.control_->mtp_position, c.rope_theta,
                           c.rms_eps, stream_, attn.rope, false, yarn_)) {
