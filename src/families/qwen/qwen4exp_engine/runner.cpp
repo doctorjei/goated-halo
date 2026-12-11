@@ -1296,9 +1296,34 @@ std::shared_ptr<ext::TextModelRunner> CreateGgufRunner(
     std::string* model_fingerprint = &ids->model;
     std::string* draft_fingerprint = &ids->draft;
     if (model_fingerprint->empty()) {
+      // A side file holding the n-gram table (kPleTableFileKey) joins the
+      // identity; models without one keep the trunk's.
+      std::filesystem::path ple_path;
+      std::unique_ptr<core::GgufReader> ple_reader;
+      if (!models::qwen4exp::PleTableFilePath(*reader, &ple_path,
+                                              fingerprint_error))
+        return false;
+      if (!ple_path.empty()) {
+        std::string open_error;
+        ple_reader = core::GgufReader::OpenFile(ple_path, &open_error);
+        if (!ple_reader) {
+          if (fingerprint_error)
+            *fingerprint_error = "Failed to open the n-gram table file " +
+                                 ple_path.string() + ": " + open_error;
+          return false;
+        }
+      }
       try {
         *model_fingerprint = core::GgufIdentityHex(*reader);
+        if (ple_reader) {
+          const std::string seed = *model_fingerprint + ":ple-table:" +
+                                   core::GgufIdentityHex(*ple_reader);
+          *model_fingerprint = crypto::Sha256Hex(
+              {reinterpret_cast<const std::uint8_t*>(seed.data()),
+               seed.size()});
+        }
       } catch (const std::exception& e) {
+        model_fingerprint->clear();
         if (fingerprint_error)
           *fingerprint_error = std::string(traits.display_name()) +
                                " model identity failed: " + e.what();
