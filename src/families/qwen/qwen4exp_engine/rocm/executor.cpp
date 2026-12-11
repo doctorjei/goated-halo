@@ -785,8 +785,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // contexts. Captured verification still needs all its rows at the maximum
   // context.
   const std::size_t score_stride = std::size_t{e->mask_words_} * 32;
-  const std::size_t score_cap = std::size_t{1024} * 1024 *
-                                (e->options_.long_context_memory ? 128 : 5);
+  const std::size_t score_cap =
+      std::size_t{1024} * 1024 * (e->options_.long_context_memory ? 128 : 5);
   e->select_score_floats_ = std::max(kVecBatch * score_stride,
                                      std::min(score_cap, 512 * score_stride));
   s.scores = f32(e->select_score_floats_ + kSelectScoreExtraFloats);

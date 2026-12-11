@@ -744,9 +744,8 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
     // selection admitted now.
     return std::make_shared<Impl::DeferredChat>(
         [state, request, max_tokens, sampling_config,
-         selection = std::move(selection),
-         warmer = impl_->CurrentWarmer()](const TokenCallback& on_token,
-                                          const CancellationCheck& cancelled) {
+         selection = std::move(selection), warmer = impl_->CurrentWarmer()](
+            const TokenCallback& on_token, const CancellationCheck& cancelled) {
           return Impl::Chat(state, request, selection, max_tokens,
                             sampling_config, cancelled, on_token, warmer);
         },
