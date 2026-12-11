@@ -502,9 +502,8 @@ bool BindPleTable(const core::GgufReader& trunk, std::uint64_t cols,
   if (rows < min_rows)
     return fail(std::string(kName) + " is missing or too short" + where);
   Binder b{*source, error_msg};
-  *table = b.Get(
-      std::string(kName), cols, rows, 1,
-      {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kBF16});
+  *table = b.Get(std::string(kName), cols, rows, 1,
+                 {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kBF16});
   if (!b.ok) {
     if (error_msg != nullptr)
       *error_msg += where;
@@ -526,7 +525,7 @@ std::unique_ptr<NgramTable> OpenPleTable(
     return nullptr;
   }
   return NgramTable::Open(regions[t.shard].file_descriptor, t.file_offset,
-                         t.rows, w.config.ple_head_dim, t.type, error_msg);
+                          t.rows, w.config.ple_head_dim, t.type, error_msg);
 }
 
 TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0, std::uint64_t n,
