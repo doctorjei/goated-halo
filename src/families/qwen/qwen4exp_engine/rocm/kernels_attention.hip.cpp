@@ -216,7 +216,8 @@ __global__ void StoreKvQ8Kernel(const float* src, std::int8_t* codes,
   // Whole waves per iteration: blockDim.x and row_dim are multiples of 32.
   for (std::uint32_t i = threadIdx.x; i < row_dim; i += blockDim.x)
     KvQ8StoreBlock(src[static_cast<std::size_t>(t) * row_dim + i], codes,
-                   scales, static_cast<std::size_t>(*start_pos + t) * row_dim + i);
+                   scales,
+                   static_cast<std::size_t>(*start_pos + t) * row_dim + i);
 }
 
 __global__ void StoreRowsKernel(const float* src, float* dst,
@@ -2010,8 +2011,8 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
                       hipStream_t stream, const qwen::vision::DeviceRope* rope,
                       bool prefill, const YarnRope& yarn) {
   if (d == 0 || d > 256 || rotary_dim == 0 || rotary_dim > d ||
-      (q8.k != nullptr && d % kKvQ8Block != 0) ||
-      rotary_dim % 2 != 0 || kv_heads == 0 ||
+      (q8.k != nullptr && d % kKvQ8Block != 0) || rotary_dim % 2 != 0 ||
+      kv_heads == 0 ||
       stride < static_cast<std::size_t>(2) * (heads + kv_heads) * d) {
     return false;
   }
@@ -2025,11 +2026,11 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
                          k_cache, v_cache, q8, heads, kv_heads, d, rotary_dim,
                          start_pos, theta, eps, rope, yarn);
     } else {
-      hipLaunchKernelGGL((PrepareAttentionKernel<4, true>),
-                         dim3(n_tokens, (heads + kv_heads + 3) / 4),
-                         dim3(kThreads), 0, stream, packed, stride, q_gamma,
-                         k_gamma, q, gate, k_cache, v_cache, q8, heads, kv_heads, d,
-                         rotary_dim, start_pos, theta, eps, rope, yarn);
+      hipLaunchKernelGGL(
+          (PrepareAttentionKernel<4, true>),
+          dim3(n_tokens, (heads + kv_heads + 3) / 4), dim3(kThreads), 0, stream,
+          packed, stride, q_gamma, k_gamma, q, gate, k_cache, v_cache, q8,
+          heads, kv_heads, d, rotary_dim, start_pos, theta, eps, rope, yarn);
     }
   } else {
     if (!prefill && n_tokens < 32) {
@@ -2039,11 +2040,11 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
                          k_cache, v_cache, q8, heads, kv_heads, d, rotary_dim,
                          start_pos, theta, eps, rope, yarn);
     } else {
-      hipLaunchKernelGGL((PrepareAttentionKernel<4, false>),
-                         dim3(n_tokens, (heads + kv_heads + 3) / 4),
-                         dim3(kThreads), 0, stream, packed, stride, q_gamma,
-                         k_gamma, q, gate, k_cache, v_cache, q8, heads, kv_heads, d,
-                         rotary_dim, start_pos, theta, eps, rope, yarn);
+      hipLaunchKernelGGL(
+          (PrepareAttentionKernel<4, false>),
+          dim3(n_tokens, (heads + kv_heads + 3) / 4), dim3(kThreads), 0, stream,
+          packed, stride, q_gamma, k_gamma, q, gate, k_cache, v_cache, q8,
+          heads, kv_heads, d, rotary_dim, start_pos, theta, eps, rope, yarn);
     }
   }
   return true;
@@ -2073,8 +2074,8 @@ void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
 void StoreKvQ8(const float* src, std::int8_t* codes, __half* scales,
                std::uint32_t n_tokens, std::uint32_t row_dim,
                const std::uint32_t* start_pos, hipStream_t stream) {
-  hipLaunchKernelGGL(StoreKvQ8Kernel, dim3(n_tokens), dim3(kThreads), 0,
-                     stream, src, codes, scales, row_dim, start_pos);
+  hipLaunchKernelGGL(StoreKvQ8Kernel, dim3(n_tokens), dim3(kThreads), 0, stream,
+                     src, codes, scales, row_dim, start_pos);
 }
 
 void StoreRows(const float* src, float* dst, std::uint32_t n_tokens,

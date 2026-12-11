@@ -411,9 +411,9 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                 session.mtp_.v_cache,
                 {session.mtp_.k_q8, session.mtp_.v_q8, session.mtp_.k_scale,
                  session.mtp_.v_scale},
-                n, 0, heads.attn_kv, heads.attn_dim,
-                c.rotary_dim, &session.control_->mtp_position, c.rope_theta,
-                c.rms_eps, stream_, session.vision_input_.rope(), false, yarn_))
+                n, 0, heads.attn_kv, heads.attn_dim, c.rotary_dim,
+                &session.control_->mtp_position, c.rope_theta, c.rms_eps,
+                stream_, session.vision_input_.rope(), false, yarn_))
           return Fail(error, "batched MTP cache projection failed");
         StoreRows(base.ik + std::size_t{offsets[i]} * c.indexer_head_dim,
                   session.mtp_.index_k, n, c.indexer_head_dim,
