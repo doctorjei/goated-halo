@@ -92,6 +92,24 @@ per session, whatever the context.
 
 Register a GGUF LoRA with `--lora adapter.gguf`, adding `--lora-init-without-apply` to keep stock defaults, then select it per request with the server's `lora` field, for example `"lora":[{"id":0,"scale":1}]` ([request and default scales](../internal/server.md#text-adapters)). Flash-Next accepts dense factors at three projections in each of its 48 trunk layers: attention output (`attn_output`) on full-attention layers, GDN output (`ssm_out`) on linear-attention layers, and shared-expert down (`ffn_down_shexp`). Adapters that also target routed experts are refused. The MTP head and the DFlash2 drafter keep their original weights; the adapted target verifies their proposals, so greedy output still equals AR. Prism (Hadamard-folded) bases are refused, as are adapters whose metadata declares that basis. Adapted targets run without decode graphs, and requests with different selections decode in separate passes. Each registered file keeps its FP32 factors in device memory, even at scale zero.
 
+## Weight placement
+
+By default the weights are copied into GPU memory at load. With
+`--weights-placement auto`, an integrated GPU reads the tensors it uses as
+stored where the GGUF is mapped: their pages are locked in RAM and registered
+with the GPU, so they are not copied and GTT stays free. Tensors re-encoded at
+load (the F32 router, GDN alpha/beta), stacks whose parts are not adjacent in
+the file, and matrices whose rows are not whole 256-element blocks (the
+routed and shared down projections, the hyper-connection up projections) are
+still copied: the quantized kernels read past such a matrix's end, and only a
+copy has a zeroed tail there. A range is copied as usual when its pages cannot
+be locked (raise the memlock limit, for example `LimitMEMLOCK=infinity` in a
+systemd unit), when locking would leave less than the host reserve available,
+or when the file is on a network filesystem. The load log has one line per
+shard and one line of bytes per reason. While the model is loaded, replace
+its files by rename only; overwriting them in place changes the weights the
+GPU reads.
+
 ## Images
 
 Gufo finds `mmproj-BF16.gguf` next to the target; pass `--mmproj PATH` to use
