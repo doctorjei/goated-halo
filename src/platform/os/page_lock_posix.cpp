@@ -39,6 +39,16 @@ int LockMappedPages(const void* data, std::size_t bytes) noexcept {
     (void)::setrlimit(RLIMIT_MEMLOCK, &limit);
   }
   const auto* begin = reinterpret_cast<const void*>(span.begin);
+#if defined(MLOCK_ONFAULT)
+  // Lock on fault: the limit is checked now, before any page is read.
+  if (::mlock2(begin, span.bytes, MLOCK_ONFAULT) == 0)
+    return 0;
+  if (errno != ENOSYS && errno != EINVAL) {
+    const int error = errno;
+    (void)::munlock(begin, span.bytes);
+    return error;
+  }
+#endif
   if (::mlock(begin, span.bytes) == 0)
     return 0;
   // A failed fault-in leaves the range marked locked; undo that.

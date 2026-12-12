@@ -56,7 +56,7 @@ public:
   InPlaceWeights(const InPlaceWeights&) = delete;
   InPlaceWeights& operator=(const InPlaceWeights&) = delete;
 
-  /// Faults in, locks and registers the pages covering [data, data + bytes)
+  /// Locks, faults in and registers the pages covering [data, data + bytes)
   /// of a mapping of `file`. On any refusal nothing stays locked or
   /// registered.
   [[nodiscard]] InPlaceRefusal Register(const void* data, std::size_t bytes,

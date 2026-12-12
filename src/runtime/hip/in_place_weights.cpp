@@ -109,22 +109,25 @@ InPlaceRefusal InPlaceWeights::Register(const void* data, std::size_t bytes,
   if (span.bytes == 0)
     return InPlaceRefusal::kReadFailed;
   const auto* span_data = reinterpret_cast<const void*>(span.begin);
-  try {
-    // Parallel faults first: mlock alone would fault the range in one thread.
-    platform::PrefaultMappedRange(span_data, span.bytes);
-  } catch (const std::exception&) {
-    return InPlaceRefusal::kReadFailed;
-  }
-  // The faulted pages count as available until locked; locking takes them
-  // out, so the rest must still cover the reserve.
+  // Pages read in to be locked stop counting as available, so the rest must
+  // still cover the reserve.
   const auto available = mem::HostAvailableBytes();
   if (available < span.bytes ||
       available - span.bytes < mem::HostReserveBytes())
     return InPlaceRefusal::kBelowFloor;
+  // Lock before reading: a refused lock costs no reads, and pages are locked
+  // as they fault in.
   if (platform::LockMappedPages(span_data, span.bytes) != 0)
     return InPlaceRefusal::kLockRefused;
   span_begin_ = span.begin;
   span_bytes_ = span.bytes;
+  try {
+    // Parallel faults: a lock that faults the range in uses one thread.
+    platform::PrefaultMappedRange(span_data, span.bytes);
+  } catch (const std::exception&) {
+    Reset();
+    return InPlaceRefusal::kReadFailed;
+  }
 
   std::uint8_t* first = nullptr;
   for (std::size_t offset = 0; offset < span.bytes; offset += kChunkBytes) {
