@@ -32,6 +32,21 @@
       }
     }
   ],
+  "options": [
+    {
+      "name": "--weights-placement",
+      "type": "string",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "qwen27-q4"
+      ],
+      "help": "copy (default) uploads the weights; auto reads the GGUF mapping in place where the pages can be locked on an integrated GPU, and copies otherwise"
+    }
+  ],
   "models": [
     {
       "id": "qwen27-q4",

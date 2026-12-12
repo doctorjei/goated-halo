@@ -1534,8 +1534,15 @@ std::shared_ptr<ext::TextModelRunner> CreateQwenTextRunner(
     return nullptr;
   }
   std::string load_error;
-  auto model =
-      hip::QwenGpuModel::CreateFromGguf(reader, &load_error, std::move(vision));
+  const auto placement =
+      hip::ParseQwenWeightPlacement(options.provider_options, &load_error);
+  if (!placement) {
+    if (error)
+      *error = load_error;
+    return nullptr;
+  }
+  auto model = hip::QwenGpuModel::CreateFromGguf(reader, &load_error,
+                                                 std::move(vision), *placement);
   if (!model) {
     if (error)
       *error = "Failed to create GPU model: " + load_error;

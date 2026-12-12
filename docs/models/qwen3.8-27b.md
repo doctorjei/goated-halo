@@ -56,6 +56,19 @@ Load a GGUF LoRA with `gufo serve llm --model "$MODEL" --lora adapter.gguf`. Add
 
 Both Q4 and Q8 accept dense factors for attention output, recurrent output (`ssm_out`) and FFN down. Recurrent factors use the ordinary GGUF converter’s tiled value-head order. Hadamard-folded checkpoints require a different basis and are rejected. Each registered file occupies device memory for its FP32 factors even at scale zero. Active requests use eager execution with immutable target and draft weights.
 
+## Weight placement
+
+By default the weights are copied into GPU memory at load. With
+`--weights-placement auto`, an integrated GPU reads them where the GGUF is
+mapped instead: the file's pages are locked in RAM and registered with the GPU,
+so nothing is copied and GTT stays free. A shard is copied as usual when its
+pages cannot be locked (raise the memlock limit, for example
+`LimitMEMLOCK=infinity` in a systemd unit), when locking would leave less than
+the host reserve available, or when the file is on a network filesystem. The
+load log names the reason for each shard. While the model is loaded, replace
+its file by rename only; overwriting it in place changes the weights the GPU
+reads.
+
 ## Images
 
 Gufo finds `mmproj-BF16.gguf` next to the target; pass `--mmproj PATH` to use

@@ -1,8 +1,10 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <gufo/ext/experimental/heap_placement.hpp>
+#include <gufo/ext/experimental/in_place_weights.hpp>
 #include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/families/qwen/text/chat_template.hpp>
@@ -23,7 +25,9 @@ namespace {
 
 void ReleaseWeightRegions(std::vector<QwenGpuWeightRegion>& regions) noexcept {
   for (auto& region : regions) {
-    if (region.owns_device_allocation && region.device_data != nullptr) {
+    if (region.in_place.DeviceData() != nullptr) {
+      region.in_place.Reset();
+    } else if (region.owns_device_allocation && region.device_data != nullptr) {
       (void)hipFree(region.device_data);
     } else if (region.host_copy != nullptr) {
       (void)hipHostUnregister(region.host_copy);
@@ -188,9 +192,28 @@ void ReleaseWeightRegions(std::vector<QwenGpuWeightRegion>& regions) noexcept {
   return true;
 }
 
+/// Reads the shard's mapping in place when `placement` allows it and
+/// InPlaceWeights accepts it. Returns the refusal otherwise; the caller then
+/// copies as before.
+[[nodiscard]] InPlaceRefusal MapInPlaceRegion(
+    const core::GgufMappedRegion& source, QwenGpuWeightRegion& destination) {
+  InPlaceWeights in_place;
+  const auto refusal =
+      in_place.Register(source.data, source.size, source.file_descriptor);
+  if (refusal != InPlaceRefusal::kNone)
+    return refusal;
+  destination = {.host_data = source.data,
+                 .device_data = in_place.DeviceData(),
+                 .host_copy = nullptr,
+                 .size = source.size,
+                 .in_place = std::move(in_place)};
+  return InPlaceRefusal::kNone;
+}
+
 [[nodiscard]] bool CreateWeightRegions(
     const core::GgufReader& reader,
-    std::vector<QwenGpuWeightRegion>& weight_regions, std::string* error_msg) {
+    std::vector<QwenGpuWeightRegion>& weight_regions,
+    QwenWeightPlacement placement, std::string* error_msg) {
   const auto source_regions = reader.GetMappedRegions();
   if (source_regions.empty()) {
     if (error_msg != nullptr) {
@@ -205,6 +228,15 @@ void ReleaseWeightRegions(std::vector<QwenGpuWeightRegion>& regions) noexcept {
     const auto& source = source_regions[i];
     auto& destination = weight_regions[i];
     hipError_t map_error;
+    if (placement == QwenWeightPlacement::kAuto) {
+      const auto refusal = MapInPlaceRegion(source, destination);
+      std::fprintf(stderr, "Weights: shard %zu (%.2f GiB) %s%s\n", i,
+                   static_cast<double>(source.size) / (1ULL << 30),
+                   refusal == InPlaceRefusal::kNone ? "" : "copied: ",
+                   DescribeInPlaceRefusal(refusal));
+      if (refusal == InPlaceRefusal::kNone)
+        continue;
+    }
     try {
       // Device memory is not on the kernel's page LRU, so compaction never
       // migrates it. A registered anonymous copy is: every migration makes
@@ -325,9 +357,23 @@ std::size_t QwenGpuModel::GetResidentBytes() const noexcept {
   return total;
 }
 
+std::optional<QwenWeightPlacement> ParseQwenWeightPlacement(
+    const ext::ParsedOptions& options, std::string* error) {
+  const auto* value =
+      ext::FindOption<std::string>(options, "--weights-placement");
+  if (value == nullptr || *value == "copy")
+    return QwenWeightPlacement::kCopy;
+  if (*value == "auto")
+    return QwenWeightPlacement::kAuto;
+  if (error != nullptr)
+    *error = "--weights-placement must be auto or copy, not " + *value;
+  return std::nullopt;
+}
+
 std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
     std::shared_ptr<const core::GgufReader> reader, std::string* error_msg,
-    std::shared_ptr<models::qwen::vision::Encoder> vision) {
+    std::shared_ptr<models::qwen::vision::Encoder> vision,
+    QwenWeightPlacement placement) {
   if (reader == nullptr) {
     if (error_msg != nullptr) {
       *error_msg = "GGUF reader must not be null";
@@ -351,7 +397,7 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
     return nullptr;
 
   std::vector<QwenGpuWeightRegion> weight_regions;
-  if (!CreateWeightRegions(*reader, weight_regions, error_msg)) {
+  if (!CreateWeightRegions(*reader, weight_regions, placement, error_msg)) {
     return nullptr;
   }
 
@@ -413,8 +459,10 @@ std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::Create(
 
 std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::CreateFromGguf(
     std::shared_ptr<const core::GgufReader> reader, std::string* error_msg,
-    std::uint32_t max_context, QwenExecutionPolicy policy) {
-  auto model = QwenGpuModel::CreateFromGguf(std::move(reader), error_msg);
+    std::uint32_t max_context, QwenExecutionPolicy policy,
+    QwenWeightPlacement placement) {
+  auto model =
+      QwenGpuModel::CreateFromGguf(std::move(reader), error_msg, {}, placement);
   if (model == nullptr) {
     return nullptr;
   }

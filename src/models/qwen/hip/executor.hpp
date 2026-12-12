@@ -8,6 +8,7 @@
 #include <functional>
 #include <gufo/ext/families/qwen/text/tokenizer.hpp>
 #include <gufo/ext/model_config.hpp>
+#include <gufo/ext/options.hpp>
 #include <memory>
 #include <optional>
 #include <span>
@@ -27,6 +28,7 @@
 #include <hipblas/hipblas.h>
 
 #include <gufo/ext/experimental/hip_graph_decode_executor.hpp>
+#include <gufo/ext/experimental/in_place_weights.hpp>
 #include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/families/qwen/kernels/ops/token.hpp>
 #include <gufo/ext/families/qwen/vision/device_input.hpp>
@@ -78,7 +80,20 @@ struct QwenGpuWeightRegion {
   // hipMalloc allocation uploaded from the shard, and host_copy stays null.
   // Mapped registration is the fallback when the heap is too small.
   bool owns_device_allocation{false};
+  // With --weights-placement auto: the shard's own mapping, locked and
+  // registered, and device_data points into it; nothing is copied.
+  InPlaceWeights in_place{};
 };
+
+/// Where the shard bytes the GPU reads live. kCopy uploads them into device
+/// memory (or a registered anonymous copy); kAuto reads the file mapping in
+/// place where InPlaceWeights accepts it and copies otherwise.
+enum class QwenWeightPlacement : std::uint8_t { kCopy, kAuto };
+
+/// The value of --weights-placement in `options` ("copy" when absent), or
+/// nullopt with `error` set for any other spelling.
+[[nodiscard]] std::optional<QwenWeightPlacement> ParseQwenWeightPlacement(
+    const ext::ParsedOptions& options, std::string* error);
 
 struct QwenGpuMemoryUsage {
   std::size_t request_state_bytes{0};
@@ -107,7 +122,8 @@ public:
   [[nodiscard]] static std::shared_ptr<const QwenGpuModel> CreateFromGguf(
       std::shared_ptr<const core::GgufReader> reader,
       std::string* error_msg = nullptr,
-      std::shared_ptr<models::qwen::vision::Encoder> vision = {});
+      std::shared_ptr<models::qwen::vision::Encoder> vision = {},
+      QwenWeightPlacement placement = QwenWeightPlacement::kCopy);
 
   [[nodiscard]] const std::shared_ptr<models::qwen::vision::Encoder>&
   VisionEncoder() const noexcept {
@@ -479,7 +495,8 @@ public:
   [[nodiscard]] static std::unique_ptr<QwenGpuExecutor> CreateFromGguf(
       std::shared_ptr<const core::GgufReader> reader,
       std::string* error_msg = nullptr, std::uint32_t max_context = 4096,
-      QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
+      QwenExecutionPolicy policy = QwenExecutionPolicy::Production(),
+      QwenWeightPlacement placement = QwenWeightPlacement::kCopy);
 
   /// Generates tokens auto-regressively on GPU with streaming callback.
   std::vector<tokenization::TokenId> Generate(

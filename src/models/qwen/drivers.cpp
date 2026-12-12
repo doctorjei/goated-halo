@@ -380,8 +380,15 @@ int RunQwenBenchmarkImpl(
   const std::size_t required_context =
       std::max<std::size_t>(4096, max_depth + max_test_tokens);
 
+  const auto placement =
+      hip::ParseQwenWeightPlacement(opt.provider_options, &err);
+  if (!placement) {
+    std::cerr << "Error: " << err << "\n";
+    return 1;
+  }
   auto gpu_exec = hip::QwenGpuExecutor::CreateFromGguf(
-      reader, &err, static_cast<std::uint32_t>(required_context));
+      reader, &err, static_cast<std::uint32_t>(required_context),
+      hip::QwenExecutionPolicy::Production(), *placement);
   if (!gpu_exec) {
     std::cerr << "Error creating Qwen GPU executor: " << err << "\n";
     PrintModelLoadTime(model_load_start, false);
@@ -812,7 +819,14 @@ int RunQwenPromptImpl(const ext::TextPromptOptions& opt,
   int dev_count = 0;
   if (!opt.force_cpu && hipGetDeviceCount(&dev_count) == hipSuccess &&
       dev_count > 0) {
-    auto gpu_exec = gufo::hip::QwenGpuExecutor::CreateFromGguf(reader, &err);
+    const auto placement =
+        hip::ParseQwenWeightPlacement(opt.provider_options, &err);
+    if (!placement) {
+      std::cerr << "Error: " << err << "\n";
+      return 1;
+    }
+    auto gpu_exec = gufo::hip::QwenGpuExecutor::CreateFromGguf(
+        reader, &err, 4096, hip::QwenExecutionPolicy::Production(), *placement);
     if (gpu_exec) {
       PrintModelLoadTime(model_load_start);
       auto prompt_tokens = encode_prompt(gpu_exec->GetTokenizer());
@@ -940,7 +954,15 @@ int RunQwenChatImpl(const ext::TextPromptOptions& opt,
     std::string err;
     auto reader_ptr = std::shared_ptr<const core::GgufReader>(
         std::shared_ptr<const core::GgufReader>{}, &reader);
-    gpu_executor = hip::QwenGpuExecutor::CreateFromGguf(reader_ptr, &err);
+    const auto placement =
+        hip::ParseQwenWeightPlacement(opt.provider_options, &err);
+    if (!placement) {
+      std::cerr << "Error: " << err << '\n';
+      return 1;
+    }
+    gpu_executor = hip::QwenGpuExecutor::CreateFromGguf(
+        reader_ptr, &err, 4096, hip::QwenExecutionPolicy::Production(),
+        *placement);
     if (!gpu_executor) {
       std::cerr << "Error creating Qwen GPU executor: " << err << '\n';
       PrintModelLoadTime(model_load_start, false);
