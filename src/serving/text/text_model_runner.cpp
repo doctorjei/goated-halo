@@ -1331,6 +1331,10 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
       auto bytes = impl_->runner->PrefillCheckpointBytes(
           state, impl_->prompt, impl_->prefill_offset, max_input_tokens,
           candidate.position);
+      // A lease that keeps nothing ends the pass there instead: the same
+      // rows as an in-pass capture, without checkpoint scratch.
+      if (!impl_->lease->keeps_captures())
+        bytes.reset();
       if (bytes && candidate.position == snapshot_position) {
         // Admission happens before the pass, as for the prompt snapshot
         // captured after one; later targets are admitted when captured.

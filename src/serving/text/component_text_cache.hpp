@@ -53,6 +53,9 @@ public:
     [[nodiscard]] double restore_ms() const noexcept;
     [[nodiscard]] bool restored_from_disk() const noexcept;
     [[nodiscard]] bool capturing() const noexcept;
+    /// False when no capture can be kept: the RAM cache is off and there is
+    /// no disk cache. Prefill still ends passes where captures are planned.
+    [[nodiscard]] bool keeps_captures() const noexcept;
     [[nodiscard]] ContinuationLookup lookup() const noexcept;
     [[nodiscard]] bool HasSnapshotFor(std::span<const ContinuationToken>) const;
     [[nodiscard]] bool TryReserveSnapshot(
@@ -78,6 +81,9 @@ public:
     [[nodiscard]] ComponentCacheMetrics Metrics() const;
     /// An optional checkpoint prefill captures on the way. `branch` marks a
     /// point other prompts are expected to share, from `branch_points`.
+    /// When the lease keeps no captures, the boundaries a default RAM cache
+    /// would plan: passes end there all the same, so replies do not depend
+    /// on whether the cache is on.
     struct PlannedCapture {
       std::size_t boundary{0};
       bool branch{false};

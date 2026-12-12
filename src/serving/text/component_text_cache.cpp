@@ -3439,6 +3439,9 @@ bool ComponentTextCache::Lease::restored_from_disk() const noexcept {
 bool ComponentTextCache::Lease::capturing() const noexcept {
   return impl_->capture;
 }
+bool ComponentTextCache::Lease::keeps_captures() const noexcept {
+  return impl_->capture && (impl_->cache->ram_enabled || impl_->cache->queue);
+}
 ContinuationLookup ComponentTextCache::Lease::lookup() const noexcept {
   return impl_->lookup_result;
 }
@@ -4051,9 +4054,13 @@ void ComponentTextCache::Lease::Invalidate() noexcept {
 std::vector<ComponentTextCache::Lease::PlannedCapture>
 ComponentTextCache::Lease::PlannedCaptures(
     std::size_t stable, std::span<const std::size_t> branch_points) const {
-  // Off with no disk cache, or a read-only lease, keeps no checkpoint.
-  if (!impl_->capture || (!impl_->cache->ram_enabled && !impl_->cache->queue))
+  // A read-only lease keeps no checkpoint and plans none.
+  if (!impl_->capture)
     return {};
+  // Off with no disk cache keeps none either, but plans the default RAM
+  // cache's boundaries (any budget large enough for the full grid): its
+  // passes end there too, so cache-off replies match cache-on ones.
+  const bool keeps = keeps_captures();
   const auto& adapter = *impl_->cache->resources->adapter;
   // Checkpoints closer than a window share their window rows, so this bound
   // can only plan fewer captures than RAM holds.
@@ -4069,7 +4076,9 @@ ComponentTextCache::Lease::PlannedCaptures(
        true,
        false,
        {},
-       cache::GridLimit(impl_->cache->budget, private_bytes),
+       keeps ? cache::GridLimit(impl_->cache->budget, private_bytes)
+             : cache::GridLimit(std::numeric_limits<std::size_t>::max(),
+                                private_bytes),
        branches});
   std::vector<PlannedCapture> captures;
   for (const auto& capture : plan)
