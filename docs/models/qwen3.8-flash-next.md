@@ -77,16 +77,11 @@ in the conversation. Change this per request with the
 
 ## Long context
 
-The model's native context is 262,144 tokens. To go further, start the server
-with `--enable-yarn` and a larger `--context`; without the flag, Gufo refuses a
-`--context` above 262,144. The flag is an error at or below 262,144, where it
-would change nothing.
+The model's native context is 262,144 tokens. To go further, start the server with `--enable-yarn` and a larger `--context`; without the flag, Gufo refuses a `--context` above 262,144. The flag is an error at or below 262,144, where it would change nothing.
 
 **YaRN** stretches the model's position encoding to cover more tokens. Requests that stay within 262,144 tokens run unchanged; longer ones use the smallest whole stretch factor that fits, up to context / 262,144 (1.5625 for `--context 409600`). Larger factors change the output more. As of October 2026, multiple-choice accuracy stayed within noise from factor 1.5625 to 3.875.
 
-Memory grows with the context in use: about 27.5 KiB per token with MTP. Gufo
-reserves the configured capacity when it starts. DFlash2 adds a fixed 62 MiB
-per session, whatever the context.
+Memory grows with the context in use: about 27.5 KiB per token with MTP. Gufo reserves the configured capacity when it starts. DFlash2 adds a fixed 62 MiB per session, whatever the context.
 
 ## Text adapters
 
@@ -94,21 +89,7 @@ Register a GGUF LoRA with `--lora adapter.gguf`, adding `--lora-init-without-app
 
 ## Weight placement
 
-By default the weights are copied into GPU memory at load. With
-`--weights-placement auto`, an integrated GPU reads the tensors it uses as
-stored where the GGUF is mapped: their pages are locked in RAM and registered
-with the GPU, so they are not copied and GTT stays free. Tensors re-encoded at
-load (the F32 router, GDN alpha/beta), stacks whose parts are not adjacent in
-the file, and matrices whose rows are not whole 256-element blocks (the
-routed and shared down projections, the hyper-connection up projections) are
-still copied: the quantized kernels read past such a matrix's end, and only a
-copy has a zeroed tail there. A range is copied as usual when its pages cannot
-be locked (raise the memlock limit, for example `LimitMEMLOCK=infinity` in a
-systemd unit), when locking would leave less than the host reserve available,
-or when the file is on a network filesystem. The load log has one line per
-shard and one line of bytes per reason. While the model is loaded, replace
-its files by rename only; overwriting them in place changes the weights the
-GPU reads.
+By default the weights are copied into GPU memory at load. With `--weights-placement auto`, an integrated GPU reads the tensors it uses as stored where the GGUF is mapped: their pages are locked in RAM and registered with the GPU, so they are not copied and GTT stays free. Tensors re-encoded at load (the F32 router, GDN alpha/beta), stacks whose parts are not adjacent in the file, and matrices whose rows are not whole 256-element blocks (the routed and shared down projections, the hyper-connection up projections) are still copied: the quantized kernels read past such a matrix's end, and only a copy has a zeroed tail there. A range is copied as usual when its pages cannot be locked (raise the memlock limit, for example `LimitMEMLOCK=infinity` in a systemd unit), when locking would leave less than the host reserve available, or when the file is on a network filesystem. The load log has one line per shard and one line of bytes per reason. While the model is loaded, replace its files by rename only; overwriting them in place changes the weights the GPU reads.
 
 ## Images
 
