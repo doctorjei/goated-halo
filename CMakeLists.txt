@@ -558,6 +558,7 @@ if (ENGINE_ENABLE_HIP)
     src/runtime/lora/device_lora.cpp
     src/runtime/lora/low_rank.hip
     src/runtime/lora/steering.hip
+    src/runtime/hip/in_place_weights.cpp
     src/runtime/hip/weight_upload.cpp
     src/runtime/speculative/speculative_verifier.cpp
   )
@@ -566,7 +567,7 @@ if (ENGINE_ENABLE_HIP)
     ${HIPCUB_INCLUDE_DIR}
     ${ROCPRIM_INCLUDE_DIR})
   target_link_libraries(gufo_core PUBLIC gufo_hip_host hip::host roc::hipblas
-    roc::hipblaslt roc::rocblas PRIVATE gufo_ext_runtime)
+    roc::hipblaslt roc::rocblas PRIVATE gufo_ext_runtime gufo_mem)
 endif()
 
 # The link contracts for extensions. They add no Gufo include path: the headers
@@ -2459,6 +2460,13 @@ endfunction()
     target_link_libraries(hip_weight_upload_test PRIVATE gufo_core)
     add_test(NAME hip_weight_upload_test COMMAND hip_weight_upload_test)
     set_tests_properties(hip_weight_upload_test PROPERTIES LABELS "hip;gpu;rdna35")
+
+    add_executable(hip_in_place_weights_test
+      tests/runtime/hip/hip_in_place_weights_test.cpp)
+    target_link_libraries(hip_in_place_weights_test PRIVATE gufo_core)
+    add_test(NAME hip_in_place_weights_test COMMAND hip_in_place_weights_test)
+    set_tests_properties(hip_in_place_weights_test PROPERTIES
+      LABELS "hip;gpu;rdna35" SKIP_RETURN_CODE 77)
 
     add_executable(expert_stream_test tests/runtime/hip/expert_stream_test.cpp)
     target_link_libraries(expert_stream_test PRIVATE gufo_expert_stream_hip)

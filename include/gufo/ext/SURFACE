@@ -29,6 +29,7 @@ include/gufo/ext/experimental/hip_graph_decode_executor.hpp
 include/gufo/ext/experimental/hip_utils.hpp
 include/gufo/ext/experimental/hipblaslt_plan_database.hpp
 include/gufo/ext/experimental/host_allocations.hpp
+include/gufo/ext/experimental/in_place_weights.hpp
 include/gufo/ext/experimental/lora_adapter.hpp
 include/gufo/ext/experimental/low_rank.hpp
 include/gufo/ext/experimental/managed_alloc.hpp
@@ -213,6 +214,7 @@ src/runtime/hip/expert_stream/store.hpp
 src/runtime/hip/heap_placement.hpp
 src/runtime/hip/hip_utils.hpp
 src/runtime/hip/host_allocations.hpp
+src/runtime/hip/in_place_weights.hpp
 src/runtime/hip/managed_alloc.hpp
 src/runtime/hip/rocblas_gemm.hpp
 src/runtime/hip/scratch_arena.hpp
