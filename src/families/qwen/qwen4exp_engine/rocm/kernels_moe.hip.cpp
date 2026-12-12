@@ -926,8 +926,8 @@ void MoeSkipContrib(float* weights, const float* norms, std::uint32_t n_tokens,
                     std::uint32_t k, float share, hipStream_t stream) {
   if (n_tokens == 0)
     return;
-  hipLaunchKernelGGL(MoeSkipContribKernel, dim3((n_tokens + 63) / 64),
-                     dim3(64), 0, stream, weights, norms, n_tokens, k, share);
+  hipLaunchKernelGGL(MoeSkipContribKernel, dim3((n_tokens + 63) / 64), dim3(64),
+                     0, stream, weights, norms, n_tokens, k, share);
 }
 
 void MtpHidden(const float* base, const float* alt, const std::int32_t* row,

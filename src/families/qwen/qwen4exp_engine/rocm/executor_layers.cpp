@@ -1706,9 +1706,9 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // A routing trace records the routing with the expert output norms once
   // the experts ran (below); the norms only read their output rows. The
   // skip switch reads them before the weighted sum.
-  float* const trace_norms =
-      trace_.active || route_trace::SkipShare() > 0.0F ? TraceNorms(l, n_tokens)
-                                                       : nullptr;
+  float* const trace_norms = trace_.active || route_trace::SkipShare() > 0.0F
+                                 ? TraceNorms(l, n_tokens)
+                                 : nullptr;
   const TraceNormsScope trace_norms_scope(this, trace_norms, s_.down_e);
   if (ExpertMatrixRows(n_tokens)) {
     counts_tokens_ = n_tokens;
@@ -1883,13 +1883,11 @@ void Executor::TraceRoutes(const DeviceLayer& l, const std::int32_t* ids,
   }
   // GUFO_ROUTE_TRACE_TOPK: the router rows, ranked on the host below.
   const std::uint32_t top = route_trace::TopK();
-  const std::uint32_t m =
-      router != nullptr && top > k
-          ? std::min({top, c.num_experts, k + 255U}) - k
-          : 0U;
-  std::vector<float> host_logits(m != 0 ? std::size_t{n_tokens} *
-                                              (c.num_experts + 1)
-                                        : 0);
+  const std::uint32_t m = router != nullptr && top > k
+                              ? std::min({top, c.num_experts, k + 255U}) - k
+                              : 0U;
+  std::vector<float> host_logits(
+      m != 0 ? std::size_t{n_tokens} * (c.num_experts + 1) : 0);
   if (m != 0 && hipMemcpyAsync(host_logits.data(), router,
                                host_logits.size() * sizeof(float),
                                hipMemcpyDeviceToHost, stream_) != hipSuccess)

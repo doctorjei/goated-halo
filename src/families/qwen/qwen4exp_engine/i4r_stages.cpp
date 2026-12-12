@@ -190,8 +190,8 @@ public:
       if (routing.slot_norms != nullptr) [[unlikely]] {
         (void)rocm::I4rSlotNorms(a, routing.slot_norms, ctx.stream);
         if (const float f = route_trace::SkipShare();
-            f > 0.0F && !rocm::I4rSkipContrib(a, routing.slot_norms, f,
-                                               ctx.stream)) {
+            f > 0.0F &&
+            !rocm::I4rSkipContrib(a, routing.slot_norms, f, ctx.stream)) {
           if (ctx.error != nullptr && ctx.error->empty())
             *ctx.error = "I4R128 expert skip failed";
           return false;

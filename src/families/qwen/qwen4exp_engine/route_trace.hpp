@@ -235,9 +235,8 @@ inline long EnvCount(const char* name) {
 
 /// GUFO_ROUTE_TRACE_TOPK (0 unset): the ranks a traced record covers.
 inline std::uint32_t TopK() {
-  static const auto k =
-      static_cast<std::uint32_t>(std::min(EnvCount("GUFO_ROUTE_TRACE_TOPK"),
-                                          1024L));
+  static const auto k = static_cast<std::uint32_t>(
+      std::min(EnvCount("GUFO_ROUTE_TRACE_TOPK"), 1024L));
   return k;
 }
 
@@ -283,10 +282,9 @@ inline TopKRows RankRows(const float* logits, std::size_t stride,
     });
     const auto take =
         std::min<std::ptrdiff_t>(m, std::distance(order.begin(), end));
-    std::partial_sort(order.begin(), order.begin() + take, end,
-                      [&](int a, int b) {
-                        return p[a] > p[b] || (p[a] == p[b] && a < b);
-                      });
+    std::partial_sort(
+        order.begin(), order.begin() + take, end,
+        [&](int a, int b) { return p[a] > p[b] || (p[a] == p[b] && a < b); });
     for (std::uint32_t j = 0; j < m; ++j) {
       const bool have = static_cast<std::ptrdiff_t>(j) < take;
       out.extra[std::size_t{r} * m + j] = have ? order[j] : -1;

@@ -1083,8 +1083,7 @@ private:
              std::uint8_t flags = 0) const {
       if (e_ != nullptr) [[unlikely]] {
         e_->trace_.runs.push_back(
-            {row, rows, position, route_trace::SessionTag(session), path,
-             flags,
+            {row, rows, position, route_trace::SessionTag(session), path, flags,
              path == route_trace::Path::kVerify
                  ? route_trace::DraftLabels::Get(session)
                  : route_trace::DraftLabel{}});
