@@ -625,9 +625,11 @@ struct TextRunnerPool::Request::Impl {
       }
     }
     snapshot_tokens.reserve(prompt.size());
-    // A runner without prefix reuse, or a read-only request, captures nothing:
-    // an earlier snapshot target would only end the first prefill pass there.
-    if (!runner->Descriptor().capabilities.prefix_reuse || !lease->capturing())
+    // A runner without prefix reuse, or a lease that keeps no capture (read
+    // only, or the cache off), captures nothing: an earlier snapshot target
+    // would only end the first prefill pass there.
+    if (!runner->Descriptor().capabilities.prefix_reuse ||
+        !lease->keeps_captures())
       count = prompt.size();
     snapshot_tokens.assign(prompt.begin(), prompt.begin() + count);
     // A live continuation can already be beyond the desired snapshot point.
@@ -1331,10 +1333,6 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
       auto bytes = impl_->runner->PrefillCheckpointBytes(
           state, impl_->prompt, impl_->prefill_offset, max_input_tokens,
           candidate.position);
-      // A lease that keeps nothing ends the pass there instead: the same
-      // rows as an in-pass capture, without checkpoint scratch.
-      if (!impl_->lease->keeps_captures())
-        bytes.reset();
       if (bytes && candidate.position == snapshot_position) {
         // Admission happens before the pass, as for the prompt snapshot
         // captured after one; later targets are admitted when captured.

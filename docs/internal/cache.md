@@ -465,9 +465,7 @@ checkpoint in RAM, commits no cache backing, and computes no budget. Without
 still works, and the per-response `gufo.component_cache` block stays present
 with zero captures. Off drops every RAM checkpoint, so there is no restore from
 RAM, no shared-prefix or branch checkpoint, and no retained history. Without
-`--cache-disk`, prefill still ends its passes where the default RAM cache would
-capture (the prompt, grid and shared-prefix boundaries, with the full grid), so
-greedy replies to a cold prompt match those with the cache on. With
+`--cache-disk` it plans no capture either, so no capture ends a prefill pass. With
 `--cache-disk`, Qwen and Flash-Next still copy each disk capture through a
 bounded 512 MiB backing, so `backing_prepared` appears in that case only. The
 startup line reports `ram_cache=off capacity_bytes=0`. Disk-only serving also

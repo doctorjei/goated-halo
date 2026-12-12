@@ -523,6 +523,20 @@ void TestSharedPrefixCheckpoint() {
     Expect(stats->prefill_spans == std::vector<std::size_t>({1200}),
            "a disabled cache does not split the pass for a branch point");
   }
+  {
+    // Nor for the stable prefix it could not retain: cache-off passes end
+    // where cache-on ones do, which capture there in place.
+    auto stats = std::make_shared<FakeStats>();
+    TextRunnerPool pool(std::make_shared<LongRunner>(stats), 1, std::nullopt,
+                        TextRunnerRamCacheOptions{.enabled = false});
+    const gufo::sampling::SamplingConfig sampling;
+    auto request = pool.Acquire(prompt, sampling, {}, {}, true, 1150);
+    while (!request.Prefill(4096).decode_ready) {
+    }
+    request.Commit();
+    Expect(stats->prefill_spans == std::vector<std::size_t>({1200}),
+           "a disabled cache does not split the pass for the stable prefix");
+  }
 }
 
 void TestAbandonedRequestRollsBackState() {

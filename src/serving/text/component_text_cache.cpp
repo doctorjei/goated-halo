@@ -4054,13 +4054,9 @@ void ComponentTextCache::Lease::Invalidate() noexcept {
 std::vector<ComponentTextCache::Lease::PlannedCapture>
 ComponentTextCache::Lease::PlannedCaptures(
     std::size_t stable, std::span<const std::size_t> branch_points) const {
-  // A read-only lease keeps no checkpoint and plans none.
-  if (!impl_->capture)
+  // Off with no disk cache, or a read-only lease, keeps no checkpoint.
+  if (!keeps_captures())
     return {};
-  // Off with no disk cache keeps none either, but plans the default RAM
-  // cache's boundaries (any budget large enough for the full grid): its
-  // passes end there too, so cache-off replies match cache-on ones.
-  const bool keeps = keeps_captures();
   const auto& adapter = *impl_->cache->resources->adapter;
   // Checkpoints closer than a window share their window rows, so this bound
   // can only plan fewer captures than RAM holds.
@@ -4076,9 +4072,7 @@ ComponentTextCache::Lease::PlannedCaptures(
        true,
        false,
        {},
-       keeps ? cache::GridLimit(impl_->cache->budget, private_bytes)
-             : cache::GridLimit(std::numeric_limits<std::size_t>::max(),
-                                private_bytes),
+       cache::GridLimit(impl_->cache->budget, private_bytes),
        branches});
   std::vector<PlannedCapture> captures;
   for (const auto& capture : plan)
