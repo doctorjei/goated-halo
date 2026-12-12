@@ -38,9 +38,13 @@ int LockMappedPages(const void* data, std::size_t bytes) noexcept {
     limit.rlim_cur = limit.rlim_max;
     (void)::setrlimit(RLIMIT_MEMLOCK, &limit);
   }
-  return ::mlock(reinterpret_cast<const void*>(span.begin), span.bytes) == 0
-             ? 0
-             : errno;
+  const auto* begin = reinterpret_cast<const void*>(span.begin);
+  if (::mlock(begin, span.bytes) == 0)
+    return 0;
+  // A failed fault-in leaves the range marked locked; undo that.
+  const int error = errno;
+  (void)::munlock(begin, span.bytes);
+  return error;
 }
 
 void UnlockMappedPages(const void* data, std::size_t bytes) noexcept {

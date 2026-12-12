@@ -35,9 +35,9 @@ struct PageSpan {
 /// Keeps the pages of a readable mapping in RAM, faulting in any that are not
 /// resident, so reclaim never drops them while a device reads them in place.
 /// Raises the soft RLIMIT_MEMLOCK to the hard limit first. Returns 0, or the
-/// OS error (EPERM or ENOMEM when the limit refuses the range). Locked pages
-/// can still be migrated by compaction. Windows has no counterpart that
-/// callers use, and returns a nonzero code.
+/// OS error (EPERM or ENOMEM when the limit refuses the range), leaving
+/// nothing locked. Locked pages can still be migrated by compaction. Windows
+/// has no counterpart that callers use, and returns a nonzero code.
 [[nodiscard]] int LockMappedPages(const void* data, std::size_t bytes) noexcept;
 
 /// Undoes LockMappedPages() for the same range. Best effort.
