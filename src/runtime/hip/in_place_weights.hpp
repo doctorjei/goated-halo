@@ -46,6 +46,9 @@ class InPlaceWeights {
 public:
   static constexpr std::size_t kChunkBytes = std::size_t{1} << 30;
 
+  /// The page size Register() rounds ranges out to.
+  [[nodiscard]] static std::size_t PageBytes() noexcept;
+
   InPlaceWeights() = default;
   ~InPlaceWeights();
   InPlaceWeights(InPlaceWeights&& other) noexcept;

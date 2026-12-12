@@ -7,6 +7,7 @@
 #include <bit>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
@@ -14,6 +15,7 @@
 #include <gufo/ext/platform/prefault.hpp>
 #include <initializer_list>
 #include <iomanip>
+#include <optional>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -44,6 +46,31 @@ struct Conversion {
   /// Expands Q8_0 weights to F32 instead of narrowing F32 to F16.
   bool expand_q8{false};
   std::size_t source_bytes{0};
+};
+
+/// Smallest address alignment the kernels load weights at (16-byte vector
+/// loads); GGUF aligns tensors to 32.
+constexpr std::uintptr_t kLoadAlignment = 16;
+/// Ranges of in-place tensors closer than this share one registration; the
+/// copied tensors between them (norms, small F32 vectors) stay locked too.
+constexpr std::size_t kInPlaceMergeGap = std::size_t{4} << 20;
+
+/// File ranges registered for in-place reading (MergeShardRanges output)
+/// and the device address of each range's first byte.
+struct InPlaceIndex {
+  std::vector<ShardRange> ranges;
+  std::vector<std::uint8_t*> device;
+  /// The first shard index with the same mapping, per shard (a reader may
+  /// list one mapping twice).
+  std::vector<std::uint32_t> canonical;
+
+  [[nodiscard]] std::optional<std::size_t> Find(std::uint32_t shard,
+                                                std::uintptr_t begin,
+                                                std::uintptr_t end) const {
+    if (shard >= canonical.size())
+      return std::nullopt;
+    return FindShardRange(ranges, canonical[shard], begin, end);
+  }
 };
 
 /// The trunk and the optional MTP block as one traversal's output.
@@ -80,14 +107,66 @@ struct Uploader {
   std::span<const core::GgufMappedRegion> shards{};
   /// Also encodes a BF16 token embedding as Q8_0 (Uploaded::q8_token_embd).
   bool q8_token_embd{false};
+  /// Registered ranges tensors used as stored point into; null copies all.
+  const InPlaceIndex* in_place{nullptr};
+  /// Planning walk: collects the ranges of tensors that could be in place.
+  std::vector<ShardRange>* plan{nullptr};
+  /// File bytes per placement class, counted by the real walk.
+  PlacementTally* tally{nullptr};
 
   [[nodiscard]] bool Measuring() const noexcept { return weights == nullptr; }
+
+  void Count(PlacementClass c, const TensorRef& t) {
+    if (tally != nullptr && !Measuring())
+      tally->Add(c, t.SizeBytes());
+  }
+
+  /// The device address of `t` read in place where it is stored, or null
+  /// with `reason` set to why it is copied. The planning walk records the
+  /// range of every eligible tensor and returns null.
+  void* InPlace(const TensorRef& t, PlacementClass* reason) {
+    if (t.shard == kHostShard || t.format_state != nullptr) {
+      *reason = PlacementClass::kHost;
+      return nullptr;
+    }
+    if (!ReadsWithinTensor(t)) {
+      *reason = PlacementClass::kPartialRows;
+      return nullptr;
+    }
+    const auto begin = reinterpret_cast<std::uintptr_t>(t.data);
+    if (begin % kLoadAlignment != 0) {
+      *reason = PlacementClass::kUnaligned;
+      return nullptr;
+    }
+    const std::uint32_t shard = shard_base + t.shard;
+    const auto end = begin + t.SizeBytes();
+    *reason = PlacementClass::kRangeRefused;
+    if (plan != nullptr) {
+      plan->push_back({shard, begin, end});
+      return nullptr;
+    }
+    if (in_place == nullptr)
+      return nullptr;
+    const auto i = in_place->Find(shard, begin, end);
+    if (!i)
+      return nullptr;
+    *reason = PlacementClass::kInPlace;
+    return in_place->device[*i] + (begin - in_place->ranges[*i].begin);
+  }
+
+  [[nodiscard]] bool Locked(const TensorRef& t) const noexcept {
+    const auto begin = reinterpret_cast<std::uintptr_t>(t.data);
+    return in_place != nullptr &&
+           in_place->Find(shard_base + t.shard, begin, begin + t.SizeBytes())
+               .has_value();
+  }
 
   /// Drops resident file-view pages for a tensor whose payload was just read
   /// directly on the host, keeping peak working-set growth bounded during the
   /// upload.
   void ReleaseTensorPages(const TensorRef& t) const noexcept {
-    if (t.shard == kHostShard) {
+    // Locked pages cannot be dropped, and are read in place.
+    if (t.shard == kHostShard || Locked(t)) {
       return;
     }
     const std::size_t index = static_cast<std::size_t>(shard_base) + t.shard;
@@ -154,6 +233,7 @@ struct Uploader {
     const qx::Tensor d = source->Upload(t, hint, context);
     if (!ok || Measuring())
       return {};
+    Count(PlacementClass::kHost, t);
     if (d.empty() || d.format_state() == nullptr) {
       Fail("weight source upload failed for " + std::string(t.name));
       return {};
@@ -234,29 +314,40 @@ struct Uploader {
     return Copy(t);
   }
 
-  DeviceTensor Copy(const TensorRef& t) {
+  /// The tensor as stored: read in place where InPlace() allows, else
+  /// copied with a zeroed tail. A `reason` other than kInPlace always copies
+  /// (a conversion source, or a tensor split after upload) and counts the
+  /// bytes under it.
+  DeviceTensor Copy(const TensorRef& t,
+                    PlacementClass reason = PlacementClass::kInPlace) {
     DeviceTensor d;
     if (t.empty() || !ok || RejectFormat(t)) {
       return d;
     }
     const std::size_t size = t.SizeBytes();
-    void* ptr = nullptr;
-    if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
-      FailAllocation(t.name, size + kTailMargin);
+    void* ptr =
+        reason == PlacementClass::kInPlace ? InPlace(t, &reason) : nullptr;
+    if (ptr == nullptr) {
+      if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
+        FailAllocation(t.name, size + kTailMargin);
+        return d;
+      }
+      if (Measuring()) {
+        return d;
+      }
+      allocations.push_back(ptr);
+      bytes += size + kTailMargin;
+      if (!Source(t, size, ptr)) {
+        Fail("upload failed for " + std::string(t.name) +
+             (error != nullptr ? ": " + *error : std::string()));
+        return d;
+      }
+      (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0,
+                           kTailMargin, nullptr);
+    } else if (Measuring()) {
       return d;
     }
-    if (Measuring()) {
-      return d;
-    }
-    allocations.push_back(ptr);
-    bytes += size + kTailMargin;
-    if (!Source(t, size, ptr)) {
-      Fail("upload failed for " + std::string(t.name) +
-           (error != nullptr ? ": " + *error : std::string()));
-      return d;
-    }
-    (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin,
-                         nullptr);
+    Count(reason, t);
     d.data = ptr;
     d.type = t.type;
     d.cols = static_cast<std::uint32_t>(t.cols);
@@ -291,7 +382,8 @@ struct Uploader {
       case HcInjectUpload::kExpandQ8_0:
         break;
     }
-    DeviceTensor d = Copy(t);
+    // The Q8_0 bytes are a conversion source, freed after the expansion.
+    DeviceTensor d = Copy(t, PlacementClass::kReencoded);
     const std::size_t count = t.cols * t.rows * t.experts;
     void* f32 = nullptr;
     if (!ok) {
@@ -431,6 +523,7 @@ struct Uploader {
     std::vector<std::uint8_t> host(size);
     EncodeRowsAsQ8(t, host.data());
     ReleaseTensorPages(t);
+    Count(PlacementClass::kReencoded, t);
     if (hipMemcpy(ptr, host.data(), size, hipMemcpyHostToDevice) !=
             hipSuccess ||
         hipMemset(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin) !=
@@ -514,6 +607,7 @@ struct Uploader {
         thread.join();
       }
       ReleaseTensorPages(*t);
+      Count(PlacementClass::kReencoded, *t);
       if (overflow != 0) {
         Fail(std::string(t->name) + ": " + std::to_string(overflow.load()) +
              " BF16 weights exceed the F16 range");
@@ -566,6 +660,7 @@ struct Uploader {
       WidenBF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
     }
     ReleaseTensorPages(t);
+    Count(PlacementClass::kReencoded, t);
     if (hipMemcpy(f32, host.data(), count * sizeof(float),
                   hipMemcpyHostToDevice) != hipSuccess ||
         hipMemset(static_cast<std::uint8_t*>(f32) + count * sizeof(float), 0,
@@ -590,7 +685,9 @@ struct Uploader {
     // A Q5_K or Q6_K block (the model file's own) is re-encoded as Q8_0 first.
     const bool reencode =
         t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ6_K;
-    const auto combined = reencode ? CopyAsQ8_0(t) : Copy(t);
+    // The combined rows are freed once split.
+    const auto combined =
+        reencode ? CopyAsQ8_0(t) : Copy(t, PlacementClass::kReencoded);
     if (!ok || (!Measuring() && !stager.Finish(error))) {
       Fail("MTP projection upload failed");
       return;
@@ -671,6 +768,41 @@ struct Uploader {
               : k_stack ? t->rows * (t->cols / 32) * 34
                         : t->SizeBytes();
     }
+    // A Q8_0 stack used as stored is read in place when its parts lie back
+    // to back in the file, as one tensor of all their rows.
+    const bool as_stored = type == core::GgmlType::kQ8_0 && !expand_q8;
+    PlacementClass reason =
+        as_stored ? PlacementClass::kInPlace : PlacementClass::kReencoded;
+    if (as_stored) {
+      const TensorRef* previous = nullptr;
+      for (const TensorRef* t : parts) {
+        if (previous != nullptr &&
+            (t->shard != previous->shard ||
+             t->data != static_cast<const std::uint8_t*>(previous->data) +
+                            previous->SizeBytes()))
+          reason = PlacementClass::kStackSplit;
+        previous = t;
+      }
+    }
+    TensorRef whole = **parts.begin();
+    whole.rows = rows;
+    if (void* placed = reason == PlacementClass::kInPlace
+                           ? InPlace(whole, &reason)
+                           : nullptr;
+        placed != nullptr) {
+      if (Measuring())
+        return d;
+      for (const TensorRef* t : parts)
+        Count(reason, *t);
+      d.data = placed;
+      d.type = core::GgmlType::kQ8_0;
+      d.cols = static_cast<std::uint32_t>(whole.cols);
+      d.rows = static_cast<std::uint32_t>(rows);
+      max_q8_cols = std::max<std::size_t>(max_q8_cols, d.cols);
+      return d;
+    }
+    for (const TensorRef* t : parts)
+      Count(reason, *t);
     void* ptr = nullptr;
     if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
       Fail("stacked tensor allocation failed");
@@ -920,11 +1052,124 @@ struct Uploader {
   }
 };
 
+/// Drops the process's resident pages of `shard` outside the locked
+/// `ranges` (MergeShardRanges output); locked pages cannot be dropped.
+void ReleaseUnlockedPages(const core::GgufMappedRegion& shard,
+                          std::uint32_t index,
+                          std::span<const ShardRange> ranges) {
+  const auto base = reinterpret_cast<std::uintptr_t>(shard.data);
+  std::uintptr_t cursor = base;
+  const auto release_to = [&](std::uintptr_t end) {
+    if (end > cursor)
+      platform::ReleaseMappedRange(shard.data, shard.size,
+                                   reinterpret_cast<const void*>(cursor),
+                                   end - cursor);
+  };
+  for (const auto& r : ranges) {
+    if (r.shard != index)
+      continue;
+    release_to(r.begin);
+    cursor = std::max(cursor, r.end);
+  }
+  release_to(base + shard.size);
+}
+
+/// Plans which tensors could be read in place (a measuring walk), then locks
+/// and registers their merged file ranges. A refused range is left out and
+/// its tensors are copied; one line per shard tells what was registered and
+/// why anything was refused. False only on a failed planning walk.
+bool RegisterInPlace(const ModelWeights& w, const MtpWeights* mtp,
+                     std::span<const core::GgufMappedRegion> shards,
+                     std::uint32_t shard_count, const MixerHeads& heads,
+                     qx::WeightSource* source, hip::WeightUpload& stager,
+                     InPlaceIndex& index,
+                     std::vector<hip::InPlaceWeights>& registered_ranges,
+                     std::string* error_msg) {
+  std::vector<ShardRange> planned;
+  {
+    std::vector<Conversion> conversions;
+    std::vector<void*> allocations;
+    std::size_t bytes = 0;
+    std::size_t max_half_cols = 1;
+    std::size_t max_q8_cols = 32;
+    Uploader plan{stager, nullptr,       conversions, allocations,
+                  bytes,  max_half_cols, max_q8_cols, error_msg};
+    plan.source = source;
+    plan.plan = &planned;
+    (void)plan.Model(w, mtp, shard_count, heads);
+    if (source != nullptr)
+      source->UploadDone(true);
+    if (!plan.ok)
+      return false;
+  }
+  index.canonical.resize(shards.size());
+  for (std::uint32_t i = 0; i < shards.size(); ++i) {
+    index.canonical[i] = i;
+    for (std::uint32_t j = 0; j < i; ++j) {
+      if (shards[j].data == shards[i].data &&
+          shards[j].size == shards[i].size) {
+        index.canonical[i] = j;
+        break;
+      }
+    }
+  }
+  for (auto& r : planned)
+    r.shard = index.canonical[r.shard];
+  const auto ranges = MergeShardRanges(
+      std::move(planned), hip::InPlaceWeights::PageBytes(), kInPlaceMergeGap);
+  constexpr double kGib = 1024.0 * 1024.0 * 1024.0;
+  for (std::uint32_t s = 0; s < shards.size(); ++s) {
+    std::size_t locked = 0;
+    std::size_t registered = 0;
+    std::size_t refused = 0;
+    std::size_t refused_bytes = 0;
+    hip::InPlaceRefusal last = hip::InPlaceRefusal::kNone;
+    if (index.canonical[s] != s)
+      continue;
+    for (const auto& r : ranges) {
+      if (r.shard != s)
+        continue;
+      hip::InPlaceWeights weights;
+      const auto refusal =
+          weights.Register(reinterpret_cast<const void*>(r.begin),
+                           r.end - r.begin, shards[s].file_descriptor);
+      if (refusal != hip::InPlaceRefusal::kNone) {
+        ++refused;
+        refused_bytes += r.end - r.begin;
+        last = refusal;
+        continue;
+      }
+      index.ranges.push_back(r);
+      index.device.push_back(static_cast<std::uint8_t*>(weights.DeviceData()));
+      locked += weights.LockedBytes();
+      ++registered;
+      registered_ranges.push_back(std::move(weights));
+    }
+    std::fprintf(stderr,
+                 "Weights: shard %u (%.3f GiB%s): %.3f GiB in place in %zu "
+                 "ranges",
+                 s, static_cast<double>(shards[s].size) / kGib,
+                 s >= shard_count ? ", MTP" : "",
+                 static_cast<double>(locked) / kGib, registered);
+    if (refused != 0)
+      std::fprintf(stderr, "; %zu ranges (%.3f GiB) copied: %s", refused,
+                   static_cast<double>(refused_bytes) / kGib,
+                   hip::DescribeInPlaceRefusal(last));
+    std::fputc('\n', stderr);
+  }
+  return true;
+}
+
 }  // namespace
 
 DeviceModel::~DeviceModel() {
   for (void* p : allocations_) {
     (void)hipFree(p);
+  }
+  if (!in_place_.empty()) {
+    // No kernel may still read a range when it is unregistered.
+    (void)hipDeviceSynchronize();
+    in_place_.clear();
   }
 }
 
@@ -1099,11 +1344,9 @@ void WidenBF16(const std::uint16_t* src, float* dst,
   }
 }
 
-std::unique_ptr<DeviceModel> DeviceModel::Upload(const ModelWeights& w,
-                                                 const MtpWeights* mtp,
-                                                 qx::WeightSource& source,
-                                                 std::string* error_msg,
-                                                 bool q8_token_embd) {
+std::unique_ptr<DeviceModel> DeviceModel::Upload(
+    const ModelWeights& w, const MtpWeights* mtp, qx::WeightSource& source,
+    std::string* error_msg, bool q8_token_embd, WeightPlacement placement) {
   const auto trunk = source.Regions(false);
   std::vector<core::GgufMappedRegion> shards(trunk.begin(), trunk.end());
   const auto shard_count = static_cast<std::uint32_t>(shards.size());
@@ -1112,7 +1355,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(const ModelWeights& w,
     shards.insert(shards.end(), extra.begin(), extra.end());
   }
   return UploadShards(w, mtp, std::move(shards), shard_count, &source,
-                      error_msg, q8_token_embd);
+                      error_msg, q8_token_embd, placement);
 }
 
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
@@ -1132,13 +1375,15 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     shards.insert(shards.end(), extra.begin(), extra.end());
   }
   return UploadShards(w, mtp, std::move(shards), shard_count, nullptr,
-                      error_msg, /*q8_token_embd=*/false);
+                      error_msg, /*q8_token_embd=*/false,
+                      WeightPlacement::kCopy);
 }
 
 std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     const ModelWeights& w, const MtpWeights* mtp,
     std::vector<core::GgufMappedRegion> shards, std::uint32_t shard_count,
-    qx::WeightSource* source, std::string* error_msg, bool q8_token_embd) {
+    qx::WeightSource* source, std::string* error_msg, bool q8_token_embd,
+    WeightPlacement placement) {
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
   m->trunk_heads_ = MixerHeads::All(w.config);
@@ -1146,6 +1391,11 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   if (!stager) {
     return nullptr;
   }
+  InPlaceIndex in_place;
+  if (placement == WeightPlacement::kAuto &&
+      !RegisterInPlace(w, mtp, shards, shard_count, m->trunk_heads_, source,
+                       *stager, in_place, m->in_place_, error_msg))
+    return nullptr;
   // Measure first: the placement is decided once, from the bytes this walk
   // will request of the device heap.
   std::uint64_t measured = 0;
@@ -1159,6 +1409,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
                      bytes,   max_half_cols, max_q8_cols, error_msg};
     measure.source = source;
     measure.q8_token_embd = q8_token_embd;
+    measure.in_place = &in_place;
     (void)measure.Model(w, mtp, shard_count, m->trunk_heads_);
     if (source != nullptr)
       source->UploadDone(true);
@@ -1175,6 +1426,10 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   up.source = source;
   up.shards = shards;
   up.q8_token_embd = q8_token_embd;
+  up.in_place = &in_place;
+  PlacementTally tally;
+  if (placement == WeightPlacement::kAuto)
+    up.tally = &tally;
   Uploaded uploaded = up.Model(w, mtp, shard_count, m->trunk_heads_);
   // The source hears of the walk's end only once its queued region reads
   // have landed, so it may free what they read into.
@@ -1234,8 +1489,11 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
       }
     }
     if (!duplicate)
-      platform::ReleaseMappedPages(shards[i].data, shards[i].size);
+      ReleaseUnlockedPages(shards[i], static_cast<std::uint32_t>(i),
+                           in_place.ranges);
   }
+  if (placement == WeightPlacement::kAuto)
+    std::fprintf(stderr, "Weights: %s\n", tally.Format().c_str());
   return m;
 }
 

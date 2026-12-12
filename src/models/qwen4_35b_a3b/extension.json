@@ -164,6 +164,19 @@
         "qwen4-35b-a3b-q4"
       ],
       "help": "MTP draft model path for speculative decoding"
+    },
+    {
+      "name": "--weights-placement",
+      "type": "string",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "qwen4-35b-a3b-q4"
+      ],
+      "help": "copy (default) uploads the weights; auto reads the GGUF tensors used as stored in place where their pages can be locked on an integrated GPU, and copies the rest"
     }
   ],
   "targets": {

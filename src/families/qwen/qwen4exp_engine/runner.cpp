@@ -974,6 +974,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                           &rope_scaling, error)) {
     return nullptr;
   }
+  const auto placement = ParseWeightPlacement(options.provider_options, error);
+  if (!placement)
+    return nullptr;
   const bool use_mtp =
       options.speculative.backend == ext::TextSpeculativeBackend::kMtp;
   const bool use_dflash =
@@ -1011,6 +1014,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .rope_scaling = rope_scaling,
           .traits = &traits,
           .ops = &ops,
+          .weights_placement = *placement,
       },
       std::move(stages), std::move(weights), &load_error);
   if (!model) {

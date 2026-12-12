@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <gufo/ext/experimental/in_place_weights.hpp>
 #include <gufo/ext/families/qwen/draft_vocab/draft_vocab.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <memory>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/primitives.hpp"
+#include "src/families/qwen/qwen4exp_engine/weight_placement.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
@@ -164,11 +166,14 @@ public:
       std::string* error_msg = nullptr);
   /// Streams tensors from `source`'s regions; tensors with format_state go
   /// through WeightSource::Upload. `q8_token_embd` also keeps a Q8_0 copy of
-  /// a BF16 token embedding (q8_token_embd()).
+  /// a BF16 token embedding (q8_token_embd()). With WeightPlacement::kAuto
+  /// the tensors used as stored are read from the source's mappings in
+  /// place (see UploadShards); the source must outlive the model.
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const MtpWeights* mtp,
       ext::qwen::qwen4exp::WeightSource& source,
-      std::string* error_msg = nullptr, bool q8_token_embd = false);
+      std::string* error_msg = nullptr, bool q8_token_embd = false,
+      WeightPlacement placement = WeightPlacement::kCopy);
 
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
@@ -278,12 +283,15 @@ private:
   friend struct DeviceModelTestAccess;  // synthetic models in GPU tests
   DeviceModel() = default;
   /// Uploads the trunk and the optional MTP block from `shards` (the trunk's
-  /// first `trunk_shards`, then the draft block's).
+  /// first `trunk_shards`, then the draft block's). With kAuto, the file
+  /// ranges of tensors the kernels read as stored are locked and registered
+  /// first (hip::InPlaceWeights) and those tensors point into them; every
+  /// other tensor, and any range the host refuses, is copied as with kCopy.
   static std::unique_ptr<DeviceModel> UploadShards(
       const ModelWeights& weights, const MtpWeights* mtp,
       std::vector<core::GgufMappedRegion> shards, std::uint32_t trunk_shards,
       ext::qwen::qwen4exp::WeightSource* source, std::string* error_msg,
-      bool q8_token_embd);
+      bool q8_token_embd, WeightPlacement placement);
 
   Config config_;
   DeviceTensor token_embd_;
@@ -303,6 +311,8 @@ private:
   bool has_mtp_{false};
   MixerHeads trunk_heads_;
   std::vector<void*> allocations_;
+  /// Registered file ranges tensors read in place; never in allocations_.
+  std::vector<hip::InPlaceWeights> in_place_;
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};
   std::size_t max_q8_cols_{32};

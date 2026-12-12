@@ -24,6 +24,14 @@ set_tests_properties(qwen4exp.weight_source PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_weight_source_test)
 
+add_executable(qwen4exp_weight_placement_test weight_placement_test.cpp)
+target_include_directories(qwen4exp_weight_placement_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_weight_placement_test PRIVATE gufo_qwen_qwen4exp_engine_host)
+add_test(NAME qwen4exp.weight_placement COMMAND qwen4exp_weight_placement_test)
+set_tests_properties(qwen4exp.weight_placement PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_weight_placement_test)
+
 add_executable(qwen4exp_continuation_layout_test continuation_layout_test.cpp)
 target_include_directories(qwen4exp_continuation_layout_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_continuation_layout_test PRIVATE gufo_qwen_qwen4exp_engine_host)

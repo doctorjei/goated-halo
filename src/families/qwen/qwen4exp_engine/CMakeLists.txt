@@ -8,6 +8,7 @@ add_library(gufo_qwen_qwen4exp_engine_host STATIC EXCLUDE_FROM_ALL
   continuation_layout.cpp
   distributed/rdma_gid.cpp
   distributed/tp_partition.cpp
+  weight_placement.cpp
   weight_source.cpp)
 set_target_properties(gufo_qwen_qwen4exp_engine_host PROPERTIES
   POSITION_INDEPENDENT_CODE ON)

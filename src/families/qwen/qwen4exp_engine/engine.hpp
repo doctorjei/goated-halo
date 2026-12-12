@@ -21,6 +21,7 @@
 #include "src/families/qwen/qwen4exp_engine/dflash2.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2_policy.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_policy.hpp"
+#include "src/families/qwen/qwen4exp_engine/weight_placement.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
@@ -87,6 +88,9 @@ struct ModelOptions {
   /// The model's per-launch operator table (required; rocm/qwen4exp_ops.hpp
   /// in qwen4exp_kernels). Outlives the Model.
   const rocm::Qwen4expOps* ops = nullptr;
+  /// --weights-placement: kAuto reads the weights used as stored from the
+  /// GGUF mappings in place where the host allows it (DeviceModel::Upload).
+  WeightPlacement weights_placement = WeightPlacement::kCopy;
 };
 
 class Session;

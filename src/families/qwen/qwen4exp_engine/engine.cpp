@@ -237,7 +237,8 @@ std::shared_ptr<Model> Model::Load(
   }
   const bool dflash = !options.dflash_model_path.empty();
   m->device_ = rocm::DeviceModel::Upload(*m->weights_, m->mtp_weights_.get(),
-                                         *m->source_, error_msg, dflash);
+                                         *m->source_, error_msg, dflash,
+                                         options.weights_placement);
   if (!m->device_) {
     return nullptr;
   }

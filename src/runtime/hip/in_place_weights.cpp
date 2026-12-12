@@ -47,6 +47,10 @@ const char* DescribeInPlaceRefusal(InPlaceRefusal reason) noexcept {
   return "unknown";
 }
 
+std::size_t InPlaceWeights::PageBytes() noexcept {
+  return platform::PageSizeBytes();
+}
+
 InPlaceWeights::~InPlaceWeights() {
   Reset();
 }

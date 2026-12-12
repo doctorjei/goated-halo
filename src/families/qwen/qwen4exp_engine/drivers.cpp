@@ -204,6 +204,12 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
     std::cerr << "Unsupported " << name << " chat template: " << error << '\n';
     return nullptr;
   }
+  const auto placement =
+      models::qwen4exp::ParseWeightPlacement(opt.provider_options, &error);
+  if (!placement) {
+    std::cerr << "Error: " << error << '\n';
+    return nullptr;
+  }
   auto model = models::qwen4exp::Model::Load(
       opt.model_path,
       {.max_context = kDefaultContext,
@@ -216,7 +222,8 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
        .max_draft_tokens = opt.draft_tokens,
        .vision_model_path = opt.vision_model_path,
        .traits = &traits,
-       .ops = &ops},
+       .ops = &ops,
+       .weights_placement = *placement},
       &error);
   PrintModelLoadTime(load_start, model != nullptr);
   if (!model)
@@ -361,6 +368,12 @@ int RunQwen4expBenchmarkImpl(
   }
 
   std::string error;
+  const auto placement =
+      qfn::ParseWeightPlacement(options.provider_options, &error);
+  if (!placement) {
+    std::cerr << "Error: " << error << '\n';
+    return 1;
+  }
   auto model = qfn::Model::Load(
       options.model_path,
       qfn::ModelOptions{
@@ -371,6 +384,7 @@ int RunQwen4expBenchmarkImpl(
           .rope_scaling = rope_scaling,
           .traits = &traits,
           .ops = &ops,
+          .weights_placement = *placement,
       },
       &error);
   if (model == nullptr) {
