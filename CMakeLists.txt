@@ -2462,8 +2462,8 @@ endfunction()
     set_tests_properties(hip_weight_upload_test PROPERTIES LABELS "hip;gpu;rdna35")
 
     add_executable(hip_in_place_weights_test
-      tests/runtime/hip/hip_in_place_weights_test.cpp)
-    target_link_libraries(hip_in_place_weights_test PRIVATE gufo_core)
+      tests/runtime/hip/hip_in_place_weights_test.hip)
+    target_link_libraries(hip_in_place_weights_test PRIVATE gufo_core hip::host)
     add_test(NAME hip_in_place_weights_test COMMAND hip_in_place_weights_test)
     set_tests_properties(hip_in_place_weights_test PROPERTIES
       LABELS "hip;gpu;rdna35" SKIP_RETURN_CODE 77)

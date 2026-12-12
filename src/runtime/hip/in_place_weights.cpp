@@ -14,11 +14,33 @@
 namespace gufo::hip {
 namespace {
 
-void UnregisterChunks(std::uintptr_t begin, std::size_t chunks) noexcept {
-  for (std::size_t i = 0; i < chunks; ++i) {
-    (void)hipHostUnregister(
-        reinterpret_cast<void*>(begin + i * InPlaceWeights::kChunkBytes));
-  }
+/// Registration chunks of [0, bytes): kChunkBytes pieces of [0, split), then
+/// of [split, bytes); a zero split is no boundary.
+template<typename Visit>
+bool ForEachChunk(std::size_t bytes, std::size_t split, Visit&& visit) {
+  const auto pieces = [&](std::size_t from, std::size_t to) {
+    for (std::size_t offset = from; offset < to;
+         offset += InPlaceWeights::kChunkBytes) {
+      if (!visit(offset, std::min(InPlaceWeights::kChunkBytes, to - offset)))
+        return false;
+    }
+    return true;
+  };
+  return split == 0 || split >= bytes
+             ? pieces(0, bytes)
+             : pieces(0, split) && pieces(split, bytes);
+}
+
+void UnregisterChunks(std::uintptr_t begin, std::size_t bytes,
+                      std::size_t split, std::size_t chunks) noexcept {
+  std::size_t done = 0;
+  (void)ForEachChunk(bytes, split, [&](std::size_t offset, std::size_t) {
+    if (done == chunks)
+      return false;
+    (void)hipHostUnregister(reinterpret_cast<void*>(begin + offset));
+    ++done;
+    return true;
+  });
 }
 
 }  // namespace
@@ -59,7 +81,8 @@ InPlaceWeights::InPlaceWeights(InPlaceWeights&& other) noexcept
     : span_begin_(std::exchange(other.span_begin_, 0)),
       span_bytes_(std::exchange(other.span_bytes_, 0)),
       registered_chunks_(std::exchange(other.registered_chunks_, 0)),
-      device_data_(std::exchange(other.device_data_, nullptr)) {}
+      device_data_(std::exchange(other.device_data_, nullptr)),
+      view_(std::exchange(other.view_, {})) {}
 
 InPlaceWeights& InPlaceWeights::operator=(InPlaceWeights&& other) noexcept {
   if (this != &other) {
@@ -68,16 +91,20 @@ InPlaceWeights& InPlaceWeights::operator=(InPlaceWeights&& other) noexcept {
     span_bytes_ = std::exchange(other.span_bytes_, 0);
     registered_chunks_ = std::exchange(other.registered_chunks_, 0);
     device_data_ = std::exchange(other.device_data_, nullptr);
+    view_ = std::exchange(other.view_, {});
   }
   return *this;
 }
 
 void InPlaceWeights::Reset() noexcept {
-  if (span_bytes_ == 0)
-    return;
-  UnregisterChunks(span_begin_, registered_chunks_);
-  platform::UnlockMappedPages(reinterpret_cast<const void*>(span_begin_),
-                              span_bytes_);
+  if (span_bytes_ != 0) {
+    UnregisterChunks(span_begin_, span_bytes_, view_.file_bytes,
+                     registered_chunks_);
+    platform::UnlockMappedPages(reinterpret_cast<const void*>(span_begin_),
+                                span_bytes_);
+  }
+  platform::UnmapZeroTailedView(view_);
+  view_ = {};
   span_begin_ = 0;
   span_bytes_ = 0;
   registered_chunks_ = 0;
@@ -93,6 +120,59 @@ InPlaceRefusal InPlaceWeights::Register(const void* data, std::size_t bytes,
   static_cast<void>(file);
   return InPlaceRefusal::kNoCoarseGrained;
 #else
+  if (!platform::IsLocalFile(file))
+    return InPlaceRefusal::kFileNotLocal;
+  const auto span =
+      platform::PageAlignedSpan(data, bytes, platform::PageSizeBytes());
+  if (span.bytes == 0)
+    return InPlaceRefusal::kReadFailed;
+  const auto refusal = LockAndRegister(span.begin, span.bytes, 0);
+  if (refusal == InPlaceRefusal::kNone)
+    device_data_ = static_cast<std::uint8_t*>(device_data_) +
+                   (reinterpret_cast<std::uintptr_t>(data) - span.begin);
+  return refusal;
+#endif
+}
+
+InPlaceRefusal InPlaceWeights::RegisterZeroTailed(platform::PlatformFile file,
+                                                  std::uint64_t offset,
+                                                  std::size_t bytes,
+                                                  std::size_t zero_bytes) {
+  Reset();
+#if !defined(hipExtHostRegisterCoarseGrained)
+  static_cast<void>(file);
+  static_cast<void>(offset);
+  static_cast<void>(bytes);
+  static_cast<void>(zero_bytes);
+  return InPlaceRefusal::kNoCoarseGrained;
+#else
+  if (!platform::IsLocalFile(file))
+    return InPlaceRefusal::kFileNotLocal;
+  platform::ZeroTailedView view;
+  if (platform::MapZeroTailedView(file, offset, bytes, zero_bytes, &view) != 0)
+    return InPlaceRefusal::kReadFailed;
+  view_ = view;
+  // Each registration covers either file pages or private pages, never both.
+  const auto refusal = LockAndRegister(view.begin, view.bytes, view.file_bytes);
+  if (refusal != InPlaceRefusal::kNone) {
+    Reset();
+    return refusal;
+  }
+  device_data_ =
+      static_cast<std::uint8_t*>(device_data_) + (view.data - view.begin);
+  return InPlaceRefusal::kNone;
+#endif
+}
+
+InPlaceRefusal InPlaceWeights::LockAndRegister(std::uintptr_t begin,
+                                               std::size_t bytes,
+                                               std::size_t split) {
+#if !defined(hipExtHostRegisterCoarseGrained)
+  static_cast<void>(begin);
+  static_cast<void>(bytes);
+  static_cast<void>(split);
+  return InPlaceRefusal::kNoCoarseGrained;
+#else
   int device = 0;
   int integrated = 0;
   if (hipGetDevice(&device) != hipSuccess ||
@@ -102,57 +182,54 @@ InPlaceRefusal InPlaceWeights::Register(const void* data, std::size_t bytes,
     (void)hipGetLastError();
     return InPlaceRefusal::kNotIntegrated;
   }
-  if (!platform::IsLocalFile(file))
-    return InPlaceRefusal::kFileNotLocal;
-  const auto span =
-      platform::PageAlignedSpan(data, bytes, platform::PageSizeBytes());
-  if (span.bytes == 0)
-    return InPlaceRefusal::kReadFailed;
-  const auto* span_data = reinterpret_cast<const void*>(span.begin);
+  const auto* span_data = reinterpret_cast<const void*>(begin);
   // Pages read in to be locked stop counting as available, so the rest must
   // still cover the reserve.
   const auto available = mem::HostAvailableBytes();
-  if (available < span.bytes ||
-      available - span.bytes < mem::HostReserveBytes())
+  if (available < bytes || available - bytes < mem::HostReserveBytes())
     return InPlaceRefusal::kBelowFloor;
   // Lock before reading: a refused lock costs no reads, and pages are locked
   // as they fault in.
-  if (platform::LockMappedPages(span_data, span.bytes) != 0)
+  if (platform::LockMappedPages(span_data, bytes) != 0)
     return InPlaceRefusal::kLockRefused;
-  span_begin_ = span.begin;
-  span_bytes_ = span.bytes;
+  span_begin_ = begin;
+  span_bytes_ = bytes;
   try {
     // Parallel faults: a lock that faults the range in uses one thread.
-    platform::PrefaultMappedRange(span_data, span.bytes);
+    platform::PrefaultMappedRange(span_data, bytes);
   } catch (const std::exception&) {
     Reset();
     return InPlaceRefusal::kReadFailed;
   }
 
   std::uint8_t* first = nullptr;
-  for (std::size_t offset = 0; offset < span.bytes; offset += kChunkBytes) {
-    auto* chunk = reinterpret_cast<void*>(span.begin + offset);
-    const auto length = std::min(kChunkBytes, span.bytes - offset);
-    if (hipHostRegister(chunk, length,
-                        hipHostRegisterMapped |
-                            hipExtHostRegisterCoarseGrained) != hipSuccess) {
-      (void)hipGetLastError();
-      Reset();
-      return InPlaceRefusal::kRegisterFailed;
-    }
-    ++registered_chunks_;
-    void* device_chunk = nullptr;
-    // Tensors may straddle chunks, so the chunks must be one device range.
-    if (hipHostGetDevicePointer(&device_chunk, chunk, 0) != hipSuccess ||
-        (offset != 0 && device_chunk != first + offset)) {
-      (void)hipGetLastError();
-      Reset();
-      return InPlaceRefusal::kRegisterFailed;
-    }
-    if (offset == 0)
-      first = static_cast<std::uint8_t*>(device_chunk);
+  const bool registered =
+      ForEachChunk(bytes, split, [&](std::size_t offset, std::size_t length) {
+        auto* chunk = reinterpret_cast<void*>(begin + offset);
+        if (hipHostRegister(
+                chunk, length,
+                hipHostRegisterMapped | hipExtHostRegisterCoarseGrained) !=
+            hipSuccess) {
+          (void)hipGetLastError();
+          return false;
+        }
+        ++registered_chunks_;
+        void* device_chunk = nullptr;
+        // Tensors may straddle chunks, so the chunks must be one device range.
+        if (hipHostGetDevicePointer(&device_chunk, chunk, 0) != hipSuccess ||
+            (offset != 0 && device_chunk != first + offset)) {
+          (void)hipGetLastError();
+          return false;
+        }
+        if (offset == 0)
+          first = static_cast<std::uint8_t*>(device_chunk);
+        return true;
+      });
+  if (!registered) {
+    Reset();
+    return InPlaceRefusal::kRegisterFailed;
   }
-  device_data_ = first + (reinterpret_cast<std::uintptr_t>(data) - span.begin);
+  device_data_ = first;
   return InPlaceRefusal::kNone;
 #endif
 }

@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "src/platform/os/mapped_file.hpp"
+#include "src/platform/os/page_lock.hpp"
 
 namespace gufo::hip {
 
@@ -62,6 +63,15 @@ public:
   [[nodiscard]] InPlaceRefusal Register(const void* data, std::size_t bytes,
                                         platform::PlatformFile file);
 
+  /// As Register(), for [offset, offset + bytes) of `file` followed by at
+  /// least `zero_bytes` zero bytes the device may read past the range: a
+  /// platform::ZeroTailedView this object owns, which copies at most the
+  /// range's last page.
+  [[nodiscard]] InPlaceRefusal RegisterZeroTailed(platform::PlatformFile file,
+                                                  std::uint64_t offset,
+                                                  std::size_t bytes,
+                                                  std::size_t zero_bytes);
+
   /// Device address of `data` from Register(); null when not registered.
   [[nodiscard]] void* DeviceData() const noexcept { return device_data_; }
   [[nodiscard]] std::size_t LockedBytes() const noexcept { return span_bytes_; }
@@ -69,10 +79,17 @@ public:
   void Reset() noexcept;
 
 private:
+  /// Locks, faults in and registers the page-aligned [begin, begin + bytes),
+  /// with a registration boundary at `split` bytes when nonzero.
+  [[nodiscard]] InPlaceRefusal LockAndRegister(std::uintptr_t begin,
+                                               std::size_t bytes,
+                                               std::size_t split);
+
   std::uintptr_t span_begin_{0};
   std::size_t span_bytes_{0};
   std::size_t registered_chunks_{0};
   void* device_data_{nullptr};
+  platform::ZeroTailedView view_{};
 };
 
 }  // namespace gufo::hip
