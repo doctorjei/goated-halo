@@ -26,3 +26,9 @@ add_executable(platform_pages_test
 target_link_libraries(platform_pages_test PRIVATE Threads::Threads)
 add_test(NAME platform_pages_test COMMAND platform_pages_test)
 set_tests_properties(platform_pages_test PROPERTIES LABELS "cpu;platform")
+add_executable(platform_page_lock_test
+  tests/platform/os/platform_page_lock_test.cpp
+  "$<$<NOT:$<PLATFORM_ID:Windows>>:src/platform/os/page_lock_posix.cpp>"
+  "$<$<PLATFORM_ID:Windows>:src/platform/os/page_lock_windows.cpp>")
+add_test(NAME platform_page_lock_test COMMAND platform_page_lock_test)
+set_tests_properties(platform_page_lock_test PROPERTIES LABELS "cpu;platform")
