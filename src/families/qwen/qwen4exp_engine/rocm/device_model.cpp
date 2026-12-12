@@ -19,6 +19,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -60,6 +61,11 @@ constexpr std::size_t kInPlaceMergeGap = std::size_t{4} << 20;
 struct InPlaceIndex {
   std::vector<ShardRange> ranges;
   std::vector<std::uint8_t*> device;
+  /// Tensors whose kernels read past their end (ReadsWithinTensor false),
+  /// each registered on its own with a zeroed tail, and their device
+  /// addresses.
+  std::vector<ShardRange> tailed;
+  std::vector<std::uint8_t*> tailed_device;
   /// The first shard index with the same mapping, per shard (a reader may
   /// list one mapping twice).
   std::vector<std::uint32_t> canonical;
@@ -70,6 +76,19 @@ struct InPlaceIndex {
     if (shard >= canonical.size())
       return std::nullopt;
     return FindShardRange(ranges, canonical[shard], begin, end);
+  }
+
+  [[nodiscard]] std::uint8_t* FindTailed(std::uint32_t shard,
+                                         std::uintptr_t begin,
+                                         std::uintptr_t end) const {
+    if (shard >= canonical.size())
+      return nullptr;
+    for (std::size_t i = 0; i < tailed.size(); ++i) {
+      const auto& r = tailed[i];
+      if (r.shard == canonical[shard] && r.begin == begin && r.end == end)
+        return tailed_device[i];
+    }
+    return nullptr;
   }
 };
 
@@ -111,6 +130,8 @@ struct Uploader {
   const InPlaceIndex* in_place{nullptr};
   /// Planning walk: collects the ranges of tensors that could be in place.
   std::vector<ShardRange>* plan{nullptr};
+  /// Planning walk: the ranges of those that need a zeroed tail.
+  std::vector<ShardRange>* tailed_plan{nullptr};
   /// File bytes per placement class, counted by the real walk.
   PlacementTally* tally{nullptr};
 
@@ -129,10 +150,6 @@ struct Uploader {
       *reason = PlacementClass::kHost;
       return nullptr;
     }
-    if (!ReadsWithinTensor(t)) {
-      *reason = PlacementClass::kPartialRows;
-      return nullptr;
-    }
     const auto begin = reinterpret_cast<std::uintptr_t>(t.data);
     if (begin % kLoadAlignment != 0) {
       *reason = PlacementClass::kUnaligned;
@@ -140,6 +157,21 @@ struct Uploader {
     }
     const std::uint32_t shard = shard_base + t.shard;
     const auto end = begin + t.SizeBytes();
+    if (!ReadsWithinTensor(t)) {
+      // Read where it is stored, followed by kTailMargin zero bytes as a
+      // copy would be.
+      *reason = PlacementClass::kPartialRows;
+      if (tailed_plan != nullptr) {
+        tailed_plan->push_back({shard, begin, end});
+        return nullptr;
+      }
+      if (in_place == nullptr)
+        return nullptr;
+      auto* device = in_place->FindTailed(shard, begin, end);
+      if (device != nullptr)
+        *reason = PlacementClass::kInPlace;
+      return device;
+    }
     *reason = PlacementClass::kRangeRefused;
     if (plan != nullptr) {
       plan->push_back({shard, begin, end});
@@ -156,9 +188,10 @@ struct Uploader {
 
   [[nodiscard]] bool Locked(const TensorRef& t) const noexcept {
     const auto begin = reinterpret_cast<std::uintptr_t>(t.data);
+    const auto end = begin + t.SizeBytes();
     return in_place != nullptr &&
-           in_place->Find(shard_base + t.shard, begin, begin + t.SizeBytes())
-               .has_value();
+           (in_place->Find(shard_base + t.shard, begin, end).has_value() ||
+            in_place->FindTailed(shard_base + t.shard, begin, end) != nullptr);
   }
 
   /// Drops resident file-view pages for a tensor whose payload was just read
@@ -1086,6 +1119,7 @@ bool RegisterInPlace(const ModelWeights& w, const MtpWeights* mtp,
                      std::vector<hip::InPlaceWeights>& registered_ranges,
                      std::string* error_msg) {
   std::vector<ShardRange> planned;
+  std::vector<ShardRange> tailed;
   {
     std::vector<Conversion> conversions;
     std::vector<void*> allocations;
@@ -1096,6 +1130,7 @@ bool RegisterInPlace(const ModelWeights& w, const MtpWeights* mtp,
                   bytes,  max_half_cols, max_q8_cols, error_msg};
     plan.source = source;
     plan.plan = &planned;
+    plan.tailed_plan = &tailed;
     (void)plan.Model(w, mtp, shard_count, heads);
     if (source != nullptr)
       source->UploadDone(true);
@@ -1115,6 +1150,19 @@ bool RegisterInPlace(const ModelWeights& w, const MtpWeights* mtp,
   }
   for (auto& r : planned)
     r.shard = index.canonical[r.shard];
+  for (auto& r : tailed)
+    r.shard = index.canonical[r.shard];
+  // A tensor the walk visits twice is registered once.
+  std::sort(tailed.begin(), tailed.end(), [](const auto& a, const auto& b) {
+    return std::tie(a.shard, a.begin, a.end) <
+           std::tie(b.shard, b.begin, b.end);
+  });
+  tailed.erase(std::unique(tailed.begin(), tailed.end(),
+                           [](const auto& a, const auto& b) {
+                             return a.shard == b.shard && a.begin == b.begin &&
+                                    a.end == b.end;
+                           }),
+               tailed.end());
   const auto ranges = MergeShardRanges(
       std::move(planned), hip::InPlaceWeights::PageBytes(), kInPlaceMergeGap);
   constexpr double kGib = 1024.0 * 1024.0 * 1024.0;
@@ -1141,6 +1189,27 @@ bool RegisterInPlace(const ModelWeights& w, const MtpWeights* mtp,
       }
       index.ranges.push_back(r);
       index.device.push_back(static_cast<std::uint8_t*>(weights.DeviceData()));
+      locked += weights.LockedBytes();
+      ++registered;
+      registered_ranges.push_back(std::move(weights));
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(shards[s].data);
+    for (const auto& r : tailed) {
+      if (r.shard != s)
+        continue;
+      hip::InPlaceWeights weights;
+      const auto refusal =
+          weights.RegisterZeroTailed(shards[s].file_descriptor, r.begin - base,
+                                     r.end - r.begin, kTailMargin);
+      if (refusal != hip::InPlaceRefusal::kNone) {
+        ++refused;
+        refused_bytes += r.end - r.begin;
+        last = refusal;
+        continue;
+      }
+      index.tailed.push_back(r);
+      index.tailed_device.push_back(
+          static_cast<std::uint8_t*>(weights.DeviceData()));
       locked += weights.LockedBytes();
       ++registered;
       registered_ranges.push_back(std::move(weights));

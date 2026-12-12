@@ -30,7 +30,8 @@ inline constexpr std::uint64_t kWholeRowElements = 256;
 /// tier reads whole 256-element k-iterations, so the last row of a tensor
 /// whose rows are not whole iterations over-reads past its end; a copy
 /// carries a zeroed tail for that, the file mapping has the next tensor's
-/// bytes there.
+/// bytes there, so such a tensor is read in place through a view of its own
+/// with a zeroed tail.
 [[nodiscard]] constexpr bool ReadsWithinTensor(const TensorRef& t) noexcept {
   return t.cols % kWholeRowElements == 0;
 }
@@ -40,7 +41,8 @@ enum class PlacementClass : std::uint8_t {
   kInPlace,
   /// Its range could not be locked or registered (the shard line says why).
   kRangeRefused,
-  /// Rows are not whole k-iterations (ReadsWithinTensor).
+  /// Rows are not whole k-iterations (ReadsWithinTensor) and its view with
+  /// a zeroed tail could not be mapped, locked or registered.
   kPartialRows,
   kUnaligned,
   /// Re-encoded, widened, narrowed, expanded or split at load.

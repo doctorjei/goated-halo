@@ -98,8 +98,9 @@ int main() {
   tally.Add(qfn::PlacementClass::kInPlace, std::uint64_t{3} << 30);
   tally.Add(qfn::PlacementClass::kPartialRows, std::uint64_t{1} << 30);
   const auto line = tally.Format();
-  Check(line.find("3.000 GiB in place (1 tensors), 1.000 GiB copied: rows "
-                  "not whole 256-element k-iterations 1.000 GiB (1)") == 0,
+  Check(line.find("3.000 GiB in place (1 tensors), 1.000 GiB copied: "
+                  "zero-tailed view not mapped, locked or registered "
+                  "1.000 GiB (1)") == 0,
         line.c_str());
   return failures == 0 ? 0 : 1;
 }

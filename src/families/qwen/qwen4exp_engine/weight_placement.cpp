@@ -25,7 +25,7 @@ const char* DescribePlacementClass(PlacementClass c) noexcept {
     case PlacementClass::kRangeRefused:
       return "range not locked or registered";
     case PlacementClass::kPartialRows:
-      return "rows not whole 256-element k-iterations";
+      return "zero-tailed view not mapped, locked or registered";
     case PlacementClass::kUnaligned:
       return "unaligned";
     case PlacementClass::kReencoded:
