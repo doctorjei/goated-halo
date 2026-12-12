@@ -2892,12 +2892,10 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
               attention.query[tok * width + head * dim + col] = v[c];
             else if (gate)
               attention.gate[tok * width + head * dim + col] = v[c];
-            else if (attention.q8.k != nullptr)
-              // The wave holds one token: c selects an aligned block.
-              KvQ8StoreBlock(v[c], key ? attention.q8.k : attention.q8.v,
-                             key ? attention.q8.k_scale : attention.q8.v_scale,
-                             std::size_t(*attention.position + tok) * kvwidth +
-                                 head * dim + col);
+            else if (attention.q8.k != nullptr)  // one token per wave
+              KvQ8Store(attention.q8, key, v[c],
+                        std::size_t(*attention.position + tok) * kvwidth +
+                            head * dim + col);
             else if (key)
               attention.keys[std::size_t(*attention.position + tok) * kvwidth +
                              head * dim + col] = __float2half_rn(v[c]);
@@ -3160,10 +3158,7 @@ bool AttentionF16GemmImpl(const void* weights, const __half* input,
       hidden % 32 != 0 || n_tokens == 0 || weights == nullptr ||
       input == nullptr || q_gamma == nullptr || k_gamma == nullptr ||
       query == nullptr || gate == nullptr ||
-      (q8.k == nullptr && (keys == nullptr || values == nullptr)) ||
-      (q8.k != nullptr &&
-       (q8.v == nullptr || q8.k_scale == nullptr || q8.v_scale == nullptr)) ||
-      position == nullptr)
+      !KvOutputsValid(keys, values, q8) || position == nullptr)
     return false;
   const AttentionProjectionOutput output{q_gamma, k_gamma, query,    gate,
                                          keys,    values,  position, theta,

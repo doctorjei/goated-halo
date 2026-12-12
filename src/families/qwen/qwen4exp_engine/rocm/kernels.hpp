@@ -310,6 +310,15 @@ struct KvQ8Rows {
   __half* v_scale{};
 };
 
+/// Whether a projection has a cache to write: f16 keys and values, or a
+/// complete set of q8_0 planes.
+inline bool KvOutputsValid(const __half* keys, const __half* values,
+                           const KvQ8Rows& q8) {
+  return q8.k == nullptr ? keys != nullptr && values != nullptr
+                         : q8.v != nullptr && q8.k_scale != nullptr &&
+                               q8.v_scale != nullptr;
+}
+
 /// Weight rows of the dense F16 WMMA routes (AttentionF16Gemm, DenseF16Gemm,
 /// DenseF16SsmGemm): Q8_0 codes decoded to F16
 /// in LDS, or F16 rows staged as they are (a BF16 projection uploaded as

@@ -37,6 +37,13 @@ __device__ inline void KvQ8StoreBlock(float x, std::int8_t* __restrict__ codes,
     scales[index / kKvQ8Block] = quantized.scale;
 }
 
+/// KvQ8StoreBlock into the K (key) or V planes of a q8_0 cache (KvQ8Rows).
+template<class Rows>
+__device__ inline void KvQ8Store(const Rows& q8, bool key, float x,
+                                 std::size_t index) {
+  KvQ8StoreBlock(x, key ? q8.k : q8.v, key ? q8.k_scale : q8.v_scale, index);
+}
+
 /// A stored value as readers see it.
 __device__ inline float KvQ8Value(std::int8_t code, __half scale) {
   return static_cast<float>(code) * __half2float(scale);
