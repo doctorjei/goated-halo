@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -84,6 +85,14 @@ std::optional<std::uint64_t> ParseBuddyinfoPageBlocks(
   if (!any)
     return std::nullopt;
   return bytes;
+}
+
+bool MemoryFloor() {
+  static const bool floor = [] {
+    const char* v = std::getenv("GUFO_MEMORY_FLOOR");
+    return v != nullptr && std::string_view(v) == "1";
+  }();
+  return floor;
 }
 
 std::uint64_t HostFreeFloorBytes() {

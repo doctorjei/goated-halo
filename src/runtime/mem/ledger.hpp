@@ -247,6 +247,12 @@ inline void SetHostReserveBytes(std::optional<std::uint64_t> bytes) noexcept {
 /// queues for about 1 s per round (11-15 GB free: none).
 [[nodiscard]] std::uint64_t HostFreeFloorBytes();
 
+/// GUFO_MEMORY_FLOOR=1, for measuring the memory floor: the state page pool
+/// makes no pages ahead (no warm-up, no free pages kept) and the wide scratch
+/// set is mapped only for wide passes. Outputs are unchanged; pages are made
+/// when written, and every wide pass maps its set again. Read once.
+[[nodiscard]] bool MemoryFloor();
+
 /// Whether `bytes` of 2 MiB pages can be made from free blocks as they are:
 /// free pages stay above HostFreeFloorBytes() and free 2 MiB blocks cover
 /// them with a margin. Free pages alone are not enough: fragmented, they still

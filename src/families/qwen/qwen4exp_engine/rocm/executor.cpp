@@ -995,7 +995,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Map the wide scratch set now, not at the first wide prompt (which then
   // waited for it); it stays mapped while ReleaseWidePasses() finds the
   // minimum buffer free, as after any wide pass.
-  if (e->scratch_arena_)
+  // At the memory floor, only wide passes map it.
+  if (e->scratch_arena_ && !gufo::mem::MemoryFloor())
     (void)e->AcquireWidePasses();
   return e;
 }
@@ -1211,8 +1212,10 @@ bool Executor::AcquireWidePasses() const {
 
 std::size_t Executor::WideKeepMargin() {
   // GUFO_WIDE_KEEP_GIB (default 8); a value above installed memory never
-  // keeps the set.
+  // keeps the set, as at the memory floor.
   static const std::size_t margin = [] {
+    if (gufo::mem::MemoryFloor())
+      return static_cast<std::size_t>(1e9 * 0x1p30);
     const char* v = std::getenv("GUFO_WIDE_KEEP_GIB");
     const double gib = v != nullptr ? std::strtod(v, nullptr) : 8.0;
     return static_cast<std::size_t>(std::clamp(gib, 0.0, 1e9) * 0x1p30);

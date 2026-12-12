@@ -68,6 +68,12 @@ creates up to 8 GiB of pages ahead (the expected working set, at load, before
 memory fragments), then keeps 256-512 free pages. It never holds more free
 pages than regions may still map.
 
+For measuring the memory floor only, `GUFO_MEMORY_FLOOR=1` turns the pages
+made ahead off: no warm-up and no free pages kept, so writers make each page
+when they first write it. It also maps the wide scratch set only for wide
+passes (as a `GUFO_WIDE_KEEP_GIB` above installed memory). Outputs do not
+change; speed does.
+
 Creating a 2 MiB page with a few GiB free forces compaction, and compaction
 that touches GPU-visible pages evicts all of the process's GPU queues. So
 while serving, the pool makes pages only from free 2 MiB blocks

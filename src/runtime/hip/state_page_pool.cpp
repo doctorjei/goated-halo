@@ -1141,6 +1141,8 @@ void PagePool::MapAhead(const std::shared_ptr<Region>& region,
 }
 
 void PagePool::Warm(std::size_t bytes) {
+  if (MemoryFloor())
+    return;
   {
     std::lock_guard lock(mutex_);
     warm_bytes_ = std::min(kWarmCapBytes, warm_bytes_ + bytes);
@@ -1156,7 +1158,10 @@ void PagePool::Drain() {
 std::size_t PagePool::TargetFreePages() {
   // Refill from the low to the high watermark, plus any warm-up still owed,
   // but never beyond the pages regions may still map: demand mapping must
-  // not commit more than allocating every region whole did.
+  // not commit more than allocating every region whole did. At the memory
+  // floor, none: writers make their pages.
+  if (MemoryFloor())
+    return 0;
   const std::size_t free = free_.size() + recycled_.size();
   if (free < kLowPages)
     refilling_ = true;
@@ -1299,8 +1304,9 @@ void PagePool::Run() {
     warm_bytes_ = 0;
     // Pages of released regions that no region promises any more go back to
     // the driver, on this thread only: a release may wait for the device.
+    // At the memory floor, none are kept.
     const std::size_t keep =
-        StateLedger::Process().UnmappedBytes() / kPageBytes;
+        MemoryFloor() ? 0 : StateLedger::Process().UnmappedBytes() / kPageBytes;
     if (jobs_.empty() && free_.size() + recycled_.size() > keep) {
       auto& list = recycled_.empty() ? free_ : recycled_;
       const auto handle = list.back();
