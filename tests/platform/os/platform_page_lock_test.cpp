@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -80,6 +81,69 @@ void TestLockFileView() {
   Check(!gufo::platform::IsLocalFile(gufo::platform::kInvalidFile),
         "an invalid handle is not local");
 }
+
+// The view holds the file's bytes of the range, then zeros, and its file
+// part is the file's own pages.
+void CheckZeroTailedView(int fd, const std::vector<char>& data,
+                         std::size_t offset, std::size_t bytes,
+                         const char* what) {
+  constexpr std::size_t kZeros = 4096;
+  const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+  gufo::platform::ZeroTailedView view;
+  const int error =
+      gufo::platform::MapZeroTailedView(fd, offset, bytes, kZeros, &view);
+  Check(error == 0, what);
+  if (error != 0)
+    return;
+  const auto* seen = reinterpret_cast<const char*>(view.data);
+  Check(view.begin % page == 0 && view.bytes % page == 0 &&
+            view.file_bytes % page == 0 && view.file_bytes <= view.bytes,
+        "the view is whole pages");
+  Check(view.data - view.begin == offset % page, "the range keeps its offset");
+  Check(view.data + bytes + kZeros <= view.begin + view.bytes,
+        "the view covers the zeros");
+  Check(std::equal(seen, seen + bytes, data.begin() + offset),
+        "the view holds the range");
+  Check(std::all_of(seen + bytes, seen + bytes + kZeros,
+                    [](char c) { return c == 0; }),
+        "zeros follow the range");
+  Check((offset % page + bytes) / page * page == view.file_bytes,
+        "only the last partial page is private");
+  const int lock = gufo::platform::LockMappedPages(seen, bytes + kZeros);
+  Check(lock == 0 || lock == EPERM || lock == ENOMEM,
+        "the view locks or reports the limit");
+  if (lock == 0)
+    gufo::platform::UnlockMappedPages(seen, bytes + kZeros);
+  gufo::platform::UnmapZeroTailedView(view);
+}
+
+void TestZeroTailedView() {
+  const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+  const std::size_t bytes = 5 * page + 777;
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("gufo_zero_tail_test_" + std::to_string(::getpid()));
+  std::vector<char> data(bytes);
+  for (std::size_t i = 0; i < bytes; ++i)
+    data[i] = static_cast<char>(1 + i % 251);
+  {
+    std::ofstream file(path, std::ios::binary);
+    file.write(data.data(), static_cast<std::streamsize>(data.size()));
+  }
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  Check(fd >= 0, "open the zero-tail test file");
+  if (fd >= 0) {
+    CheckZeroTailedView(fd, data, 100, 3 * page, "a range inside the file");
+    CheckZeroTailedView(fd, data, page + 64, bytes - page - 64,
+                        "a range to the file end");
+    CheckZeroTailedView(fd, data, 2 * page + 8, 16, "a range in one page");
+    CheckZeroTailedView(fd, data, page, 2 * page, "whole pages");
+    gufo::platform::ZeroTailedView view;
+    Check(gufo::platform::MapZeroTailedView(fd, 0, 0, 4096, &view) != 0,
+          "an empty range is refused");
+    ::close(fd);
+  }
+  std::filesystem::remove(path);
+}
 #endif
 
 }  // namespace
@@ -93,6 +157,7 @@ int main() {
         "Windows never reads views in place");
 #else
   TestLockFileView();
+  TestZeroTailedView();
 #endif
   if (failures == 0)
     std::puts("platform_page_lock_test: ok");

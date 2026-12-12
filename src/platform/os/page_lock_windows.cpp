@@ -10,6 +10,13 @@ int LockMappedPages(const void*, std::size_t) noexcept {
 
 void UnlockMappedPages(const void*, std::size_t) noexcept {}
 
+int MapZeroTailedView(PlatformFile, std::uint64_t, std::size_t, std::size_t,
+                      ZeroTailedView*) noexcept {
+  return 1;
+}
+
+void UnmapZeroTailedView(const ZeroTailedView&) noexcept {}
+
 bool IsLocalFile(PlatformFile) noexcept {
   return false;
 }

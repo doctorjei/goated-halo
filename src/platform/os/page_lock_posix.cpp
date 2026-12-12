@@ -4,6 +4,8 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdint>
+#include <limits>
 
 #include "src/platform/os/page_lock.hpp"
 
@@ -55,6 +57,65 @@ int LockMappedPages(const void* data, std::size_t bytes) noexcept {
   const int error = errno;
   (void)::munlock(begin, span.bytes);
   return error;
+}
+
+int MapZeroTailedView(PlatformFile file, std::uint64_t offset,
+                      std::size_t bytes, std::size_t zero_bytes,
+                      ZeroTailedView* view) noexcept {
+  if (view == nullptr || file < 0 || bytes == 0)
+    return EINVAL;
+  const std::size_t page = PageBytes();
+  const std::size_t lead = static_cast<std::size_t>(offset % page);
+  const std::uint64_t file_offset = offset - lead;
+  const std::size_t max = std::numeric_limits<std::size_t>::max() - page;
+  if (bytes > max - lead || zero_bytes > max - lead - bytes)
+    return EOVERFLOW;
+  const std::size_t end = lead + bytes;
+  const std::size_t file_bytes = end & ~(page - 1);
+  const std::size_t total = (end + zero_bytes + page - 1) & ~(page - 1);
+  // Reserve the whole view, then place the file pages and the private pages
+  // in it, so the two are adjacent.
+  void* base = ::mmap(nullptr, total, PROT_NONE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (base == MAP_FAILED)
+    return errno;
+  auto* bytes_base = static_cast<std::uint8_t*>(base);
+  const auto fail = [&](int error) {
+    (void)::munmap(base, total);
+    return error;
+  };
+  if (file_bytes != 0 &&
+      ::mmap(base, file_bytes, PROT_READ, MAP_SHARED | MAP_FIXED, file,
+             static_cast<off_t>(file_offset)) == MAP_FAILED)
+    return fail(errno);
+  void* tail = bytes_base + file_bytes;
+  if (::mmap(tail, total - file_bytes, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+    return fail(errno);
+  // The last partial page of the range, copied; the rest stays zero.
+  std::size_t copied = 0;
+  while (copied < end - file_bytes) {
+    const ssize_t n = ::pread(
+        file, bytes_base + file_bytes + copied, end - file_bytes - copied,
+        static_cast<off_t>(file_offset + file_bytes + copied));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return fail(n < 0 ? errno : EIO);
+    copied += static_cast<std::size_t>(n);
+  }
+  if (::mprotect(tail, total - file_bytes, PROT_READ) != 0)
+    return fail(errno);
+  *view = {.begin = reinterpret_cast<std::uintptr_t>(base),
+           .file_bytes = file_bytes,
+           .bytes = total,
+           .data = reinterpret_cast<std::uintptr_t>(base) + lead};
+  return 0;
+}
+
+void UnmapZeroTailedView(const ZeroTailedView& view) noexcept {
+  if (view.bytes != 0)
+    (void)::munmap(reinterpret_cast<void*>(view.begin), view.bytes);
 }
 
 void UnlockMappedPages(const void* data, std::size_t bytes) noexcept {

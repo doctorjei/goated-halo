@@ -46,6 +46,31 @@ struct PageSpan {
 /// Undoes LockMappedPages() for the same range. Best effort.
 void UnlockMappedPages(const void* data, std::size_t bytes) noexcept;
 
+/// A read-only view of `bytes` bytes of a file at `offset`, followed by at
+/// least `zero_bytes` zero bytes, for readers that may read past the end of
+/// the range. The file's whole pages are mapped shared, so they are its cached
+/// pages and not a copy; the page holding the range's last bytes and the zeros
+/// are private anonymous pages, the last bytes copied from the file.
+struct ZeroTailedView {
+  /// Page-aligned start of the view.
+  std::uintptr_t begin{0};
+  /// Leading bytes of the view mapped from the file (whole pages).
+  std::size_t file_bytes{0};
+  /// The whole view, a whole number of pages.
+  std::size_t bytes{0};
+  /// The range's first byte.
+  std::uintptr_t data{0};
+};
+
+/// Maps a ZeroTailedView of [offset, offset + bytes) of `file`. Returns 0, or
+/// the OS error with nothing mapped. Windows returns a nonzero code.
+[[nodiscard]] int MapZeroTailedView(PlatformFile file, std::uint64_t offset,
+                                    std::size_t bytes, std::size_t zero_bytes,
+                                    ZeroTailedView* view) noexcept;
+
+/// Unmaps a view from MapZeroTailedView(). Unlock and unregister it first.
+void UnmapZeroTailedView(const ZeroTailedView& view) noexcept;
+
 /// True when `file` lives on a local filesystem whose cached pages only this
 /// host changes. Network and user-space filesystems (NFS, SMB, FUSE, 9p, Ceph)
 /// may drop or replace cached pages at any time, so weights read in place
