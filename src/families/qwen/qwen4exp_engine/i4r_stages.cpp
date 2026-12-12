@@ -13,6 +13,7 @@ namespace gufo::ext::qwen::qwen4exp {
 namespace {
 
 namespace rocm = ::gufo::models::qwen4exp::rocm;
+namespace route_trace = ::gufo::models::qwen4exp::route_trace;
 using ::gufo::models::qwen4exp::EncodedDense;
 
 const I4rExperts* State(const Tensor& t) {
