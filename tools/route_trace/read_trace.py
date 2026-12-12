@@ -6,8 +6,14 @@ little-endian header per record, then int32 ids[n][k] and float32
 weights[n][k]; version 2 records add, by payload bit, float32 norms[n][k]
 (each chosen expert's output L2 norm before its router weight) and float32
 shared_norm[n] and shared_logit[n] (the shared expert's output norm before
-its gate, and the gate's pre-sigmoid logit). Version 1 files still read.
-Request markers (path "request") carry no payload.
+its gate, and the gate's pre-sigmoid logit). Version 3 records may add
+(GUFO_ROUTE_TRACE_TOPK=K) the router's pre-renormalization softmax probs of
+the k chosen experts and of ranks k+1..K, those ranks' expert ids and each
+row's logit log-sum-exp; version 3 also writes one "pass" record per traced
+pass and run, with steady-clock start and end nanoseconds and, for a verify
+pass, the sources (mtp, lookup, grammar, dflash) and counts of its drafted
+tokens. Versions 1 and 2 still read. Request markers (path "request") carry
+no payload.
 
     python3 read_trace.py TRACE                       # summary by path
     python3 read_trace.py TRACE --npz out.npz         # decode rows, [T, L, k]
@@ -16,7 +22,9 @@ Request markers (path "request") carry no payload.
 The npz holds ids [T, L, k] int32, w [T, L, k] float32 and, when the trace
 has norms, ynorm [T, L, k] float32 aligned with ids (the layout of
 moe-expert-sets' routing files: contribution = w * ynorm), shared_norm and
-shared_logit [T, L] float32 (NaN where a record had none). It also holds
+shared_logit [T, L] float32 (NaN where a record had none), and with a
+top-K trace extra_ids [T, L, K-k] int32 and probs [T, L, K] float32
+(chosen slots first, then ranks k+1..K). It also holds
 pos [T] (absolute cache position) and path [T] (the path code of each row's
 record). A row is a cache position
 of one session: when a position is computed more than once (rejected drafts
@@ -35,14 +43,21 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 MAGIC = 0x31545247
-VERSION = 2
-VERSIONS = (1, 2)
-PAYLOAD = {"norms": 1 << 0, "shared": 1 << 1}
+VERSION = 3
+VERSIONS = (1, 2, 3)
+PAYLOAD = {"norms": 1 << 0, "shared": 1 << 1, "topk": 1 << 2, "pass": 1 << 3}
+TOPK_SHIFT = 16
+# A pass record's info: run path, sources, model/lookup/grammar drafts, start
+# and end (steady-clock ns).
+PASSINFO = struct.Struct("<BBHHHqq")
+assert PASSINFO.size == 24
+SOURCES = {"mtp": 1 << 0, "lookup": 1 << 1, "grammar": 1 << 2, "dflash": 1 << 3}
 NAN = float("nan")
 HEADER = struct.Struct("<IHBBiiiIqQQ")
 assert HEADER.size == 48
 
-PATHS = ("prefill", "decode", "verify", "draft", "request")
+PATHS = ("prefill", "decode", "verify", "draft", "request", "pass")
+MARKERS = ("request", "pass")  # records without routing
 PATH_CODE = {name: code for code, name in enumerate(PATHS)}
 FLAGS = {
     "last_only": 1 << 0,
@@ -72,6 +87,15 @@ class Record:
     ynorm: array = field(default_factory=lambda: array("f"))
     shared_norm: array = field(default_factory=lambda: array("f"))
     shared_logit: array = field(default_factory=lambda: array("f"))
+    # Version 3 top-K payload (m = 0 without): probs [n][k + m], extra ids
+    # [n][m], lse [n].
+    m: int = 0
+    probs: array = field(default_factory=lambda: array("f"))
+    extra_ids: array = field(default_factory=lambda: array("i"))
+    lse: array = field(default_factory=lambda: array("f"))
+    # A pass record's info: (run path, sources, model, lookup, grammar,
+    # start_ns, end_ns); None otherwise.
+    info: tuple = None
 
     def row(self, r):
         """Expert ids of row r (a tuple of k ints)."""
@@ -94,6 +118,27 @@ class Record:
 
     def has(self, flag):
         return bool(self.flags & FLAGS[flag])
+
+    def extra(self, r):
+        """Expert ids of row r's ranks k+1..k+m (empty without top-K)."""
+        return tuple(self.extra_ids[r * self.m:(r + 1) * self.m])
+
+    def rank_probs(self, r):
+        """Row r's router probs: the k chosen slots, then ranks k+1..k+m
+        (NaN when the record has no top-K payload)."""
+        if not self.probs:
+            return (NAN,) * self.k
+        w = self.k + self.m
+        return tuple(self.probs[r * w:(r + 1) * w])
+
+    def pass_info(self):
+        """A pass record's info as a dict (None for other records)."""
+        if self.info is None:
+            return None
+        path, sources, model, lookup, grammar, start, end = self.info
+        return {"path": PATHS[path], "sources": {s for s, b in SOURCES.items() if sources & b},
+                "model": model, "lookup": lookup, "grammar": grammar, "start_ns": start,
+                "end_ns": end}
 
 
 def _floats(data, at, count):
@@ -122,15 +167,19 @@ def read(path):
         if version == 1:
             payload = 0  # reserved, always 0
         at += HEADER.size
-        count = n * k if code != PATH_CODE["request"] else 0
+        count = n * k if PATHS[code] not in MARKERS else 0
         ids, w = array("i"), array("f")
         ynorm, shared_norm, shared_logit = array("f"), array("f"), array("f")
+        m = (payload >> TOPK_SHIFT) & 0xFF if payload & PAYLOAD["topk"] else 0
+        probs, extra_ids, lse, info = array("f"), array("i"), array("f"), None
         if count:
             size = 8 * count
             if payload & PAYLOAD["norms"]:
                 size += 4 * count
             if payload & PAYLOAD["shared"]:
                 size += 8 * n
+            if m:
+                size += 4 * (n * (k + m) + n * m + n)
             if at + size > len(data):
                 raise ValueError(f"truncated payload at byte {at}")
             ids.frombytes(data[at:at + 4 * count])
@@ -145,14 +194,29 @@ def read(path):
                 shared_norm = _floats(data, at, n)
                 shared_logit = _floats(data, at + 4 * n, n)
                 at += 8 * n
+            if m:
+                probs = _floats(data, at, n * (k + m))
+                at += 4 * n * (k + m)
+                extra_ids.frombytes(data[at:at + 4 * n * m])
+                if sys.byteorder != "little":
+                    extra_ids.byteswap()
+                at += 4 * n * m
+                lse = _floats(data, at, n)
+                at += 4 * n
+        if payload & PAYLOAD["pass"]:
+            if at + PASSINFO.size > len(data):
+                raise ValueError(f"truncated pass info at byte {at}")
+            info = PASSINFO.unpack_from(data, at)
+            at += PASSINFO.size
         out.append(Record(PATHS[code], flags, layer, n, k, pos, pass_id, session, ids, w,
-                          len(out), ynorm, shared_norm, shared_logit))
+                          len(out), ynorm, shared_norm, shared_logit, m, probs, extra_ids, lse,
+                          info))
     return out
 
 
 def write(path, records, version=VERSION):
     """Writes records (for tests and synthetic traces); version 1 drops the
-    norms."""
+    norms, versions before 3 the top-K payload (pass records need 3)."""
     def put(f, values, kind):
         a = array(kind, values)
         if sys.byteorder != "little":
@@ -162,11 +226,17 @@ def write(path, records, version=VERSION):
     with open(path, "ab") as f:
         for r in records:
             code = PATH_CODE[r.path]
-            routed = code != PATH_CODE["request"]
+            routed = r.path not in MARKERS
             payload = 0
             if version >= 2 and routed:
                 payload = ((PAYLOAD["norms"] if r.ynorm else 0)
                            | (PAYLOAD["shared"] if r.shared_norm else 0))
+            if version >= 3 and routed and r.m:
+                payload |= PAYLOAD["topk"] | r.m << TOPK_SHIFT
+            if r.info is not None:
+                if version < 3:
+                    raise ValueError("pass records need version 3")
+                payload |= PAYLOAD["pass"]
             f.write(HEADER.pack(MAGIC, version, code, r.flags, r.layer, r.n, r.k, payload,
                                 r.pos, r.pass_id, r.session))
             if routed:
@@ -177,6 +247,12 @@ def write(path, records, version=VERSION):
                 if payload & PAYLOAD["shared"]:
                     put(f, r.shared_norm, "f")
                     put(f, r.shared_logit, "f")
+                if payload & PAYLOAD["topk"]:
+                    put(f, r.probs, "f")
+                    put(f, r.extra_ids, "i")
+                    put(f, r.lse, "f")
+            if payload & PAYLOAD["pass"]:
+                f.write(PASSINFO.pack(*r.info))
 
 
 def by_path(records):
@@ -204,8 +280,8 @@ def segments(records):
 
 def positions(records, paths, session=None, layers=None):
     """{(session, segment): {layer: {pos: (ids, weights, path, norms,
-    (shared norm, shared logit))}}}, latest record winning within a segment
-    (see segments())."""
+    (shared norm, shared logit), (extra ids, rank probs))}}}, latest record
+    winning within a segment (see segments())."""
     out = defaultdict(lambda: defaultdict(dict))
     for r, seg in zip(records, segments(records)):
         if r.path not in paths or r.pos < 0:
@@ -218,7 +294,7 @@ def positions(records, paths, session=None, layers=None):
             if i == 0 and r.has("pad_first"):
                 continue  # a padding copy of the next row
             out[seg][r.layer][r.pos + i] = (r.row(i), r.weights(i), r.path, r.norms(i),
-                                             r.shared(i))
+                                             r.shared(i), (r.extra(i), r.rank_probs(i)))
     return out
 
 
@@ -234,16 +310,22 @@ def summary(records):
                          f"(prompt tokens {sum(r.n for r in rs)}, "
                          f"resets {sum(r.has('reset') for r in rs)})")
             continue
+        if name == "pass":
+            runs = Counter(r.pass_info()["path"] for r in rs)
+            lines.append(f"pass records: {len(rs)} ({dict(runs)})")
+            continue
         layers = sorted({r.layer for r in rs})
         passes = len({(r.session, r.pass_id) for r in rs})
         rows = sum(r.n for r in rs)
         k = sorted({r.k for r in rs})
         flags = Counter(f for r in rs for f in FLAGS if r.has(f))
         normed = sum(1 for r in rs if r.ynorm)
+        ranked = Counter(r.k + r.m for r in rs if r.m)
         lines.append(f"{name}: {len(rs)} records, {passes} passes, {rows} layer-rows, k {k}, "
                      f"layers {layers[0]}..{layers[-1]} ({len(layers)})"
                      + (f", flags {dict(flags)}" if flags else "")
-                     + f", with norms {normed}")
+                     + f", with norms {normed}"
+                     + (f", top-K {dict(ranked)}" if ranked else ""))
     sessions = {r.session for r in records}
     lines.append(f"sessions: {len(sessions)}")
     return "\n".join(lines)
@@ -264,7 +346,8 @@ def export(records, paths, session=None):
         session = max(rows, key=rows.get)
     segs = sorted(seg for seg in table if seg[0] == session)
     layers = sorted({l for seg in segs for l in table[seg]})
-    out = {name: [] for name in ("ids", "w", "ynorm", "shared", "pos", "path", "seg")}
+    out = {name: [] for name in ("ids", "w", "ynorm", "shared", "ranks", "pos", "path",
+                                 "seg")}
     for seg in segs:
         per_layer = table[seg]
         if any(l not in per_layer for l in layers):
@@ -275,6 +358,7 @@ def export(records, paths, session=None):
             out["w"].append([c[1] for c in cells])
             out["ynorm"].append([c[3] for c in cells])
             out["shared"].append([c[4] for c in cells])
+            out["ranks"].append([c[5] for c in cells])
             out["pos"].append(p)
             out["path"].append(PATH_CODE[cells[0][2]])
             out["seg"].append(seg[1])
@@ -294,6 +378,10 @@ def save_npz(out, records, paths, session=None):
         shared = np.asarray(e["shared"], np.float32).reshape(len(e["pos"]), len(e["layers"]), 2)
         arrays["shared_norm"] = shared[..., 0]
         arrays["shared_logit"] = shared[..., 1]
+    widths = {len(c[0]) for row in e["ranks"] for c in row}
+    if len(widths) == 1 and widths != {0}:
+        arrays["extra_ids"] = np.asarray([[c[0] for c in row] for row in e["ranks"]], np.int32)
+        arrays["probs"] = np.asarray([[c[1] for c in row] for row in e["ranks"]], np.float32)
     np.savez_compressed(out, **arrays)
     return len(e["pos"]), len(e["layers"]), e["session"]
 

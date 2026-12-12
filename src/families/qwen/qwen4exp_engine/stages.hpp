@@ -140,7 +140,9 @@ struct MoeRouting {
   /// runs the routed experts itself writes here, on ctx.stream, the L2 norm
   /// of each (token, slot) expert output before its router weight
   /// ([n_tokens][used] F32; entries left unwritten read as NaN). It must
-  /// not change anything else. The default routes fill it themselves.
+  /// not change anything else, except under GUFO_MOE_SKIP_CONTRIB (which
+  /// also sets it): then the override zeroes the skipped weights before its
+  /// weighted sum (route_trace.hpp). The default routes fill it themselves.
   float* slot_norms{nullptr};
 };
 

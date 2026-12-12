@@ -1704,8 +1704,11 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
                  stream_);
   // A routing trace records the routing with the expert output norms once
-  // the experts ran (below); the norms only read their output rows.
-  float* const trace_norms = trace_.active ? TraceNorms(l, n_tokens) : nullptr;
+  // the experts ran (below); the norms only read their output rows. The
+  // skip switch reads them before the weighted sum.
+  float* const trace_norms =
+      trace_.active || route_trace::SkipShare() > 0.0F ? TraceNorms(l, n_tokens)
+                                                       : nullptr;
   const TraceNormsScope trace_norms_scope(this, trace_norms, s_.down_e);
   if (ExpertMatrixRows(n_tokens)) {
     counts_tokens_ = n_tokens;
@@ -1772,13 +1775,16 @@ std::int32_t Executor::TraceLayer(const DeviceLayer& l) const {
 
 float* Executor::TraceNorms(const DeviceLayer& l,
                             std::uint32_t n_tokens) const {
-  if (!trace_.active || capturing_ || n_tokens == 0 ||
-      !route_trace::LayerWanted(TraceLayer(l)))
+  const bool skip = route_trace::SkipShare() > 0.0F;
+  if (capturing_ || n_tokens == 0 || !(trace_.active || skip) ||
+      (!skip && !route_trace::LayerWanted(TraceLayer(l))))
     return nullptr;
   const std::size_t count =
       std::size_t{n_tokens} * (config().num_experts_used + 1);
   if (count > trace_norms_capacity_) {
-    // Earlier traced calls synchronized stream_ before returning.
+    // Earlier traced calls synchronized stream_ before returning; skip-only
+    // calls did not.
+    (void)hipStreamSynchronize(stream_);
     (void)hipFree(trace_norms_buffer_);
     trace_norms_buffer_ = nullptr;
     trace_norms_capacity_ = 0;
@@ -1804,8 +1810,41 @@ void Executor::TraceSlotNorms(std::uint32_t n_tokens, bool half) const {
   // s_ may be a row window of the traced call's scratch (RowScratch).
   const auto row =
       static_cast<std::size_t>(s_.down_e - trace_down_base_) / row_floats;
-  RowNorms(s_.down_e, half, n_tokens * c.num_experts_used, c.hidden_size,
-           trace_norms_ + row * c.num_experts_used, stream_);
+  float* const norms = trace_norms_ + row * c.num_experts_used;
+  RowNorms(s_.down_e, half, n_tokens * c.num_experts_used, c.hidden_size, norms,
+           stream_);
+  if (const float f = route_trace::SkipShare(); f > 0.0F) [[unlikely]]
+    MoeSkipContrib(s_.weights, norms, n_tokens, c.num_experts_used, f, stream_);
+}
+
+void Executor::TracePassEnd() const {
+  // Measurement only: the pass's end is when its queued work finished.
+  if (!capturing_)
+    (void)hipStreamSynchronize(stream_);
+  const std::int64_t end = route_trace::NowNs();
+  for (const auto& run : trace_.added) {
+    const route_trace::PassInfo info{static_cast<std::uint8_t>(run.path),
+                                     run.draft.sources,
+                                     run.draft.model,
+                                     run.draft.lookup,
+                                     run.draft.grammar,
+                                     trace_.start_ns,
+                                     end};
+    const route_trace::Header h{
+        route_trace::kMagic,
+        route_trace::kVersion,
+        static_cast<std::uint8_t>(route_trace::Path::kPass),
+        run.flags,
+        -1,
+        static_cast<std::int32_t>(run.rows),
+        0,
+        route_trace::kPassInfo,
+        run.position,
+        trace_.pass,
+        run.session};
+    route_trace::Append(h, nullptr, nullptr, nullptr, nullptr, &info,
+                        sizeof(info));
+  }
 }
 
 void Executor::TraceRoutes(const DeviceLayer& l, const std::int32_t* ids,
@@ -1842,14 +1881,34 @@ void Executor::TraceRoutes(const DeviceLayer& l, const std::int32_t* ids,
                          stream_) != hipSuccess)
       host_norms.clear();
   }
+  // GUFO_ROUTE_TRACE_TOPK: the router rows, ranked on the host below.
+  const std::uint32_t top = route_trace::TopK();
+  const std::uint32_t m =
+      router != nullptr && top > k
+          ? std::min({top, c.num_experts, k + 255U}) - k
+          : 0U;
+  std::vector<float> host_logits(m != 0 ? std::size_t{n_tokens} *
+                                              (c.num_experts + 1)
+                                        : 0);
+  if (m != 0 && hipMemcpyAsync(host_logits.data(), router,
+                               host_logits.size() * sizeof(float),
+                               hipMemcpyDeviceToHost, stream_) != hipSuccess)
+    return;
   if (hipMemcpyAsync(host_ids.data(), ids, count * sizeof(std::int32_t),
                      hipMemcpyDeviceToHost, stream_) != hipSuccess ||
       hipMemcpyAsync(host_weights.data(), weights, count * sizeof(float),
                      hipMemcpyDeviceToHost, stream_) != hipSuccess ||
       hipStreamSynchronize(stream_) != hipSuccess)
     return;
+  const auto ranked =
+      m != 0 ? route_trace::RankRows(host_logits.data(), c.num_experts + 1,
+                                     c.num_experts, host_ids.data(), k, m,
+                                     n_tokens)
+             : route_trace::TopKRows{};
   const std::uint32_t payload =
-      host_norms.empty() ? 0U : route_trace::kNorms | route_trace::kShared;
+      (host_norms.empty() ? 0U : route_trace::kNorms | route_trace::kShared) |
+      (m != 0 ? route_trace::kTopK | (m << route_trace::kTopKShift) : 0U);
+  std::vector<std::byte> extra;
   // Per record: its rows' shared norms, then their logits.
   std::vector<float> shared;
   const std::uint32_t lo = trace_.row_offset;
@@ -1872,15 +1931,29 @@ void Executor::TraceRoutes(const DeviceLayer& l, const std::int32_t* ids,
         trace_.pass,
         run.session};
     const std::size_t at = std::size_t{first - lo} * k;
-    if (payload != 0) {
+    if (!host_norms.empty()) {
       const float* norm_rows = host_norms.data() + count;
       shared.assign(norm_rows + (first - lo), norm_rows + (end - lo));
       shared.insert(shared.end(), norm_rows + n_tokens + (first - lo),
                     norm_rows + n_tokens + (end - lo));
     }
+    const bool normed = !host_norms.empty();
+    if (m != 0) {
+      // Per record: its rows' probs, then extra ids, then lse.
+      const auto put = [&](const auto* v, std::size_t from, std::size_t n) {
+        const auto* b = reinterpret_cast<const std::byte*>(v + from);
+        extra.insert(extra.end(), b, b + n * sizeof(*v));
+      };
+      const std::size_t rows = end - first, row = first - lo;
+      extra.clear();
+      put(ranked.probs.data(), row * (k + m), rows * (k + m));
+      put(ranked.extra.data(), row * m, rows * m);
+      put(ranked.lse.data(), row, rows);
+    }
     route_trace::Append(h, host_ids.data() + at, host_weights.data() + at,
-                        payload != 0 ? host_norms.data() + at : nullptr,
-                        payload != 0 ? shared.data() : nullptr);
+                        normed ? host_norms.data() + at : nullptr,
+                        normed ? shared.data() : nullptr, extra.data(),
+                        extra.size());
   }
 }
 

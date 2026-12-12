@@ -12,8 +12,9 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& pass, std::string* error_msg,
                    bool synchronize) const {
   // A routing trace (GUFO_ROUTE_TRACE) reads each layer's routing on the
-  // host, so its passes run eagerly: the same launches a graph records.
-  if (!allow_decode_graphs_ || route_trace::On()) [[unlikely]]
+  // host, so its passes run eagerly: the same launches a graph records. The
+  // skip switch (GUFO_MOE_SKIP_CONTRIB) allocates its norms eagerly too.
+  if (!allow_decode_graphs_ || route_trace::Eager()) [[unlikely]]
     graph = false;
   // Every pass (and so every capture) ends with its weight prefetches joined.
   const auto body = [&] {

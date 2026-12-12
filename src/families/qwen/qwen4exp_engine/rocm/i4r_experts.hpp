@@ -84,6 +84,12 @@ struct I4rExpertArgs {
 /// router weight. Reads down_part and sv_down; writes only `norms`.
 [[nodiscard]] bool I4rSlotNorms(const I4rExpertArgs& a, float* norms,
                                 hipStream_t stream);
+/// Research switch (GUFO_MOE_SKIP_CONTRIB), after I4rSlotNorms filled
+/// `norms`: zeroes the skipped slots' weights (MoeSkipContrib; a.weights is
+/// the executor's routing scratch) and, unless rotated_slots leaves the sum
+/// to the caller's epilogue, writes out again with them.
+[[nodiscard]] bool I4rSkipContrib(const I4rExpertArgs& a, const float* norms,
+                                  float share, hipStream_t stream);
 /// Moves the codes of n_blocks GGUF blocks (66 bytes) to the front of dst and
 /// their scales behind them. src and dst do not overlap.
 [[nodiscard]] bool I4rRepack(const void* src, void* dst, std::size_t n_blocks,

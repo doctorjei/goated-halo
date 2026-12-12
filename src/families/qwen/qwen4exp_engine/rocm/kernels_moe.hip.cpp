@@ -887,6 +887,49 @@ void RowNorms(const void* rows, bool f16, std::uint32_t n_rows,
   }
 }
 
+// One thread per token row; k <= 32 slots.
+__global__ void MoeSkipContribKernel(float* weights, const float* norms,
+                                     std::uint32_t n_tokens, std::uint32_t k,
+                                     float share) {
+  const std::uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n_tokens || k > 32)
+    return;
+  float* w = weights + static_cast<std::size_t>(t) * k;
+  const float* n = norms + static_cast<std::size_t>(t) * k;
+  float c[32];
+  float sum = 0.0f;
+  for (std::uint32_t s = 0; s < k; ++s) {
+    c[s] = w[s] * n[s];
+    if (!(c[s] >= 0.0f))
+      return;  // a slot without a norm (its experts did not run)
+    sum += c[s];
+  }
+  if (!(sum > 0.0f))
+    return;
+  std::uint32_t dropped = 0;
+  float acc = 0.0f;
+  for (std::uint32_t round = 0; round < k; ++round) {
+    std::uint32_t low = k;
+    for (std::uint32_t s = 0; s < k; ++s) {
+      if (((dropped >> s) & 1U) == 0 && (low == k || c[s] <= c[low]))
+        low = s;
+    }
+    if (low == k || (acc + c[low]) / sum >= share)
+      break;
+    acc += c[low];
+    dropped |= 1U << low;
+    w[low] = 0.0f;
+  }
+}
+
+void MoeSkipContrib(float* weights, const float* norms, std::uint32_t n_tokens,
+                    std::uint32_t k, float share, hipStream_t stream) {
+  if (n_tokens == 0)
+    return;
+  hipLaunchKernelGGL(MoeSkipContribKernel, dim3((n_tokens + 63) / 64),
+                     dim3(64), 0, stream, weights, norms, n_tokens, k, share);
+}
+
 void MtpHidden(const float* base, const float* alt, const std::int32_t* row,
                float* dst, std::uint32_t n_tokens, std::uint32_t width,
                hipStream_t stream) {

@@ -1036,6 +1036,22 @@ bool I4rSlotNorms(const I4rExpertArgs& a, float* norms, hipStream_t stream) {
   return hipGetLastError() == hipSuccess;
 }
 
+bool I4rSkipContrib(const I4rExpertArgs& a, const float* norms, float share,
+                    hipStream_t stream) {
+  MoeSkipContrib(const_cast<float*>(a.weights), norms, a.n_tokens, a.used,
+                 share, stream);
+  if (a.rotated_slots)
+    return hipGetLastError() == hipSuccess;
+  // The slot rows I4rDown left (see I4rSlotNorms), summed again.
+  const bool half = PromptTile(a) != 0 && !ExactNumerics();
+  const int total = a.n_tokens * (a.hidden / 128);
+  if (half)
+    CombineKernel<_Float16><<<(total + 7) / 8, 256, 0, stream>>>(a, total);
+  else
+    CombineKernel<float><<<(total + 7) / 8, 256, 0, stream>>>(a, total);
+  return hipGetLastError() == hipSuccess;
+}
+
 bool I4rRepack(const void* src, void* dst, std::size_t n_blocks,
                hipStream_t stream) {
   if (n_blocks == 0)

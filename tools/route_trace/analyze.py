@@ -22,13 +22,21 @@ version 2 trace with norms). --cover P keeps of each row only its fewest
 picks reaching share P (largest first), so union, carry and replay count the
 experts that carry P of the row; mass hit rates still count every pick.
 
+A version 3 trace's pass records add per pass timings: passes and mean and
+median ms per pass by path, verify passes by draft source (mtp, lookup,
+grammar, dflash) with their drafted tokens, and the gap from the end of the
+session's latest draft pass to each verify pass's start (ms; the lead a
+draft-driven prefetch would have).
+
     python3 analyze.py TRACE [--layers 0,1,2] [--budgets 64,128] [--per-layer]
     python3 analyze.py TRACE --measure contribution --cover 0.9
     python3 analyze.py --self-test
 """
 
 import argparse
+import bisect
 import os
+import statistics
 import sys
 import tempfile
 from collections import Counter, OrderedDict, defaultdict
@@ -124,7 +132,7 @@ def carry_tokens(records, path, layers=None, measure="pick", cover=None):
     for per_layer in table.values():
         for layer, rows in per_layer.items():
             def kept(p):
-                ids, w, _, norms, _ = rows[p]
+                ids, w, _, norms = rows[p][:4]
                 if measure == "contribution" and any(x != x for x in norms):
                     return None
                 return picks(ids, w, norms, measure, cover)[1]
@@ -264,6 +272,51 @@ def report(res, budgets, per_layer=False, measure="pick", cover=None):
     return "\n".join(lines)
 
 
+def pass_stats(records):
+    """Pass timings from version 3 pass records (see the module doc)."""
+    infos = [(r, r.pass_info()) for r in records if r.path == "pass"]
+    ms = defaultdict(list)
+    sources, drafted = Counter(), Counter()
+    drafts = defaultdict(list)  # session: sorted draft end times
+    for r, i in infos:
+        ms[i["path"]].append((i["end_ns"] - i["start_ns"]) / 1e6)
+        if i["path"] == "draft":
+            drafts[r.session].append(i["end_ns"])
+    for ends in drafts.values():
+        ends.sort()
+    gaps = []
+    for r, i in infos:
+        if i["path"] != "verify":
+            continue
+        sources["+".join(sorted(i["sources"])) or "none"] += 1
+        for name in ("model", "lookup", "grammar"):
+            drafted[name] += i[name]
+        ends = drafts.get(r.session, [])
+        j = bisect.bisect_right(ends, i["start_ns"])
+        if j:
+            gaps.append((i["start_ns"] - ends[j - 1]) / 1e6)
+    return {"ms": dict(ms), "sources": sources, "drafted": drafted, "gaps": gaps}
+
+
+def pass_report(st):
+    lines = ["== passes (ms per pass: mean, median)"]
+    for path, v in sorted(st["ms"].items()):
+        lines.append(f"  {path:>7}: {len(v)} passes, {statistics.fmean(v):.3f}, "
+                     f"{statistics.median(v):.3f}")
+    if st["sources"]:
+        lines.append("  verify by draft source: " + ", ".join(
+            f"{k} {v}" for k, v in sorted(st["sources"].items())))
+        lines.append("  verify drafted tokens: " + ", ".join(
+            f"{k} {v}" for k, v in sorted(st["drafted"].items())))
+    g = st["gaps"]
+    if g:
+        q = statistics.quantiles(g, n=10) if len(g) > 1 else [g[0]] * 9
+        lines.append(f"  draft end -> verify start (ms): n {len(g)}, mean "
+                     f"{statistics.fmean(g):.3f}, median {statistics.median(g):.3f}, "
+                     f"p10 {q[0]:.3f}, p90 {q[-1]:.3f}")
+    return "\n".join(lines)
+
+
 def self_test():
     """Synthetic trace with hand-computed answers; also reads a trace the C++
     writer produced when a compiler is available (route_trace_selftest.cpp)."""
@@ -389,6 +442,45 @@ def self_test():
     except ValueError:
         pass
 
+    # Version 3: a top-K payload and pass records (timings, draft sources).
+    S = read_trace.SOURCES
+    v3 = [
+        R("draft", 0, 2, 1, k, 7, 30, 7, [1, 2], [.5, .5], m=2,
+          probs=read_trace.array("f", [.4, .3, .2, .1]),
+          extra_ids=read_trace.array("i", [5, 6]), lse=read_trace.array("f", [1.5])),
+        R("pass", 0, -1, 1, 0, 7, 30, 7,
+          info=(read_trace.PATH_CODE["draft"], 0, 0, 0, 0, 1_000_000, 3_000_000)),
+        R("pass", 0, -1, 3, 0, 8, 31, 7,
+          info=(read_trace.PATH_CODE["verify"], S["mtp"] | S["lookup"], 1, 1, 0,
+                4_500_000, 9_000_000)),
+        R("pass", 0, -1, 2, 0, 8, 32, 7,
+          info=(read_trace.PATH_CODE["verify"], S["mtp"], 1, 0, 0, 9_500_000, 10_000_000)),
+    ]
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "v3.bin")
+        read_trace.write(path, v3)
+        got = read_trace.read(path)
+        try:
+            read_trace.write(os.path.join(d, "v2.bin"), v3[1:2], version=2)
+            raise AssertionError("pass records need version 3")
+        except ValueError:
+            pass
+    assert got[0].m == 2 and got[0].extra(0) == (5, 6) and got[0].k == 2
+    assert [round(x, 6) for x in got[0].rank_probs(0)] == [.4, .3, .2, .1]
+    assert got[0].lse[0] == 1.5 and got[1].n == 1 and not got[1].ids
+    info = got[2].pass_info()
+    assert info["path"] == "verify" and info["sources"] == {"mtp", "lookup"}, info
+    e = read_trace.export(got, {"draft"})
+    assert e["ranks"][0][0] == ((5, 6), got[0].rank_probs(0))
+    st = pass_stats(got)
+    # Draft 2 ms; verifies 4.5 and 0.5 ms; gaps from the draft's end (3 ms):
+    # 1.5 and 6.5 ms.
+    assert st["ms"]["draft"] == [2.0] and st["ms"]["verify"] == [4.5, 0.5], st
+    assert st["sources"] == {"lookup+mtp": 1, "mtp": 1} and st["gaps"] == [1.5, 6.5], st
+    assert st["drafted"] == {"model": 2, "lookup": 1, "grammar": 0}
+    pass_report(st)
+    assert analyze(got, [1]).keys() == {"draft"}  # pass records are not routing
+
     cpp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "route_trace_selftest.cpp")
     cxx = os.environ.get("CXX", "c++")
     from shutil import which
@@ -404,7 +496,7 @@ def self_test():
         env = dict(os.environ, GUFO_ROUTE_TRACE=trace, GUFO_ROUTE_TRACE_LAYERS="3,40")
         subprocess.run([exe], check=True, env=env)
         got = read_trace.read(trace)
-    assert [(r.path, r.layer, r.n, r.k, r.pos, r.pass_id, r.flags) for r in got] == [
+    assert [(r.path, r.layer, r.n, r.k, r.pos, r.pass_id, r.flags) for r in got[:3]] == [
         ("request", -1, 12, 0, 4, 0, F["reset"]),
         ("verify", 3, 2, 3, 100, 9, F["wide"]),
         ("draft", 40, 1, 3, 101, 10, F["kv_only"]),
@@ -413,6 +505,19 @@ def self_test():
     assert got[1].row(1) == (4, 5, 6) and abs(got[1].weights(1)[2] - 0.25) < 1e-6
     assert got[1].norms(1) == (4., 5., 6.) and got[1].shared(1) == (8., -2.)
     assert not got[2].ynorm and not got[2].shared_norm  # written without norms
+    # RankRows: logits 0..7 (k = 2 chose 7 and 6), m = 3 ranks 5, 4, 3.
+    import math
+    z = sum(math.exp(x) for x in range(8))
+    top = got[3]
+    assert top.m == 3 and top.extra(0) == (5, 4, 3), top.extra(0)
+    want = [math.exp(x) / z for x in (7, 6, 5, 4, 3)]
+    assert all(abs(a - b) < 1e-6 for a, b in zip(top.rank_probs(0), want))
+    assert abs(top.lse[0] - math.log(z)) < 1e-5
+    # Row 2 chose 0 and 1, so ranks 7, 6, 5 follow.
+    assert top.extra(1) == (7, 6, 5) and abs(top.rank_probs(1)[0] - 1 / z) < 1e-6
+    info = got[4].pass_info()
+    assert got[4].path == "pass" and info["path"] == "verify" and info["lookup"] == 2
+    assert info["sources"] == {"mtp", "lookup"} and info["end_ns"] - info["start_ns"] == 5
     print("self-test ok (Python and C++ writer)")
 
 
@@ -439,6 +544,8 @@ def main():
     print(read_trace.summary(records))
     res = analyze(records, budgets, layers, args.measure, args.cover)
     print(report(res, budgets, args.per_layer, args.measure, args.cover))
+    if any(r.path == "pass" for r in records):
+        print(pass_report(pass_stats(records)))
 
 
 if __name__ == "__main__":

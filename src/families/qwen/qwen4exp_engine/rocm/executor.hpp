@@ -1037,6 +1037,7 @@ private:
     std::uint64_t session;
     route_trace::Path path;
     std::uint8_t flags;
+    route_trace::DraftLabel draft;  ///< a verify chain's drafted tokens
   };
   struct RouteTraceState {
     bool active{false};
@@ -1044,6 +1045,8 @@ private:
     std::uint32_t row_offset{0};  ///< pass row of the current MoE row 0
     std::uint8_t flags{0};        ///< added to every record of the call
     std::vector<RouteTraceRun> runs;
+    std::vector<RouteTraceRun> added;  ///< the runs as added (pass records)
+    std::int64_t start_ns{0};
   };
   mutable RouteTraceState trace_;
   mutable std::uint64_t trace_passes_{0};
@@ -1064,21 +1067,29 @@ private:
         e_->trace_ = {};
         e_->trace_.active = true;
         e_->trace_.pass = ++e_->trace_passes_;
+        e_->trace_.start_ns = route_trace::NowNs();
       }
     }
     RouteTraceScope(const RouteTraceScope&) = delete;
     RouteTraceScope& operator=(const RouteTraceScope&) = delete;
     ~RouteTraceScope() {
-      if (e_ != nullptr) [[unlikely]]
+      if (e_ != nullptr) [[unlikely]] {
+        e_->TracePassEnd();
         e_->trace_ = std::move(saved_);
+      }
     }
     void Add(std::uint32_t row, std::uint32_t rows, std::int64_t position,
              const void* session, route_trace::Path path,
              std::uint8_t flags = 0) const {
-      if (e_ != nullptr) [[unlikely]]
-        e_->trace_.runs.push_back({row, rows, position,
-                                   route_trace::SessionTag(session), path,
-                                   flags});
+      if (e_ != nullptr) [[unlikely]] {
+        e_->trace_.runs.push_back(
+            {row, rows, position, route_trace::SessionTag(session), path,
+             flags,
+             path == route_trace::Path::kVerify
+                 ? route_trace::DraftLabels::Get(session)
+                 : route_trace::DraftLabel{}});
+        e_->trace_.added.push_back(e_->trace_.runs.back());
+      }
     }
 
   private:
@@ -1113,12 +1124,16 @@ private:
     std::uint32_t offset_{0};
     std::uint8_t flags_{0};
   };
+  /// Writes the pass records of the traced pass ending now (after
+  /// draining stream_).
+  void TracePassEnd() const;
   /// The trace layer number of `l` (the MTP block is num_layers).
   std::int32_t TraceLayer(const DeviceLayer& l) const;
-  /// A traced MoE call of `n_tokens` rows of a wanted layer: device room for
-  /// its expert output norms ([n_tokens][k] routed, then [n_tokens] shared),
-  /// filled with NaN on stream_; null otherwise (tracing off, a layer not
-  /// traced, or no memory). Trace-only memory: no pass reads it.
+  /// A traced MoE call of `n_tokens` rows of a wanted layer, or any MoE call
+  /// under GUFO_MOE_SKIP_CONTRIB: device room for its expert output norms
+  /// ([n_tokens][k] routed, then [n_tokens] shared), filled with NaN on
+  /// stream_; null otherwise (neither on, a layer not traced, or no
+  /// memory). Only the trace and the skip switch read it.
   float* TraceNorms(const DeviceLayer& l, std::uint32_t n_tokens) const;
   /// Routes the routed expert output norms of the MoE call that sets it
   /// (MoeExperts' rows), for this scope; no-op with `norms` null.
@@ -1148,7 +1163,8 @@ private:
     const float* base_{nullptr};
   };
   /// Queues the norms of the routed down rows MoeExperts just wrote to
-  /// s_.down_e (F16 when `half`), into their rows of trace_norms_.
+  /// s_.down_e (F16 when `half`), into their rows of trace_norms_, and
+  /// under GUFO_MOE_SKIP_CONTRIB zeroes the skipped weights of s_.weights.
   void TraceSlotNorms(std::uint32_t n_tokens, bool half) const;
   /// Writes the routing of `n_tokens` MoE rows of layer `l` (device ids and
   /// weights, k per row) after synchronizing stream_. Traced passes only.

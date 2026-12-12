@@ -961,7 +961,9 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
              c.num_experts, c.num_experts_used, stream_);
   // A routing trace records the routing with the expert output norms once
   // the experts ran; the norms only read their output rows.
-  float* const trace_norms = trace_.active ? TraceNorms(l, rows) : nullptr;
+  const float skip = route_trace::SkipShare();
+  float* const trace_norms =
+      trace_.active || skip > 0.0F ? TraceNorms(l, rows) : nullptr;
   const TraceNormsScope trace_norms_scope(this, trace_norms, base.down_e);
   const auto trace = [&] {
     if (trace_.active) [[unlikely]]
@@ -999,6 +1001,9 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     if (trace_norms != nullptr) [[unlikely]]
       RowNorms(base.down_e, false, rows * c.num_experts_used, c.hidden_size,
                trace_norms, stream_);
+    if (trace_norms != nullptr && skip > 0.0F) [[unlikely]]
+      MoeSkipContrib(base.weights, trace_norms, rows, c.num_experts_used, skip,
+                     stream_);
     MoeEpilogue(base.down_e, base.weights, base.shexp_out,
                 base.router + c.num_experts, c.num_experts + 1, out, rows,
                 c.num_experts_used, c.hidden_size, stream_);

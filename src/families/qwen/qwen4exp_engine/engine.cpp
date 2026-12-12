@@ -30,6 +30,24 @@
 namespace gufo::models::qwen4exp {
 namespace {
 
+/// GUFO_ROUTE_TRACE: the sources of a pending verify chain's drafts.
+template<class Pending>
+route_trace::DraftLabel TraceDraftLabel(const Pending& p) {
+  if (!p.speculative || p.chain.size() < 2)
+    return {};
+  const auto drafted = static_cast<std::uint32_t>(p.chain.size() - 1);
+  const std::uint32_t copied = std::min(drafted, p.lookup + p.grammar_draft);
+  const std::uint32_t model = drafted - copied;
+  const auto sources = static_cast<std::uint8_t>(
+      (model > p.d2_drafts ? route_trace::kSourceMtp : 0) |
+      (p.d2_drafts != 0 ? route_trace::kSourceDflash : 0) |
+      (p.lookup != 0 ? route_trace::kSourceLookup : 0) |
+      (p.grammar_draft != 0 ? route_trace::kSourceGrammar : 0));
+  return {sources, static_cast<std::uint16_t>(model),
+          static_cast<std::uint16_t>(p.lookup),
+          static_cast<std::uint16_t>(p.grammar_draft)};
+}
+
 // The narrow prompt pass is the weight source's PreferredPrefillChunk():
 // 4096 rows for GGUF. gfx1151, served repository prompts: 4096-token chunks
 // prefill 24K-102K tokens 6-11% faster than 2048 (pp4096 +5% at d0, +6% at
@@ -2507,6 +2525,8 @@ bool Session::DecodeStep(std::size_t max_tokens,
   auto& exec = *model_->executor_;
   if (D2Enabled())
     exec.ClearDflashFeatures(false);
+  route_trace::DraftScope draft_label;
+  draft_label.Add(session_.get(), TraceDraftLabel(pending));
   if (pending.chain.size() > exec.max_verify()) {
     // A wide copy (PrepareDecode).
     if (!pending.gpu_verification)
@@ -2822,11 +2842,13 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     }
   }
   std::vector<rocm::Executor::BatchItem> items;
+  route_trace::DraftScope draft_labels;
   for (std::size_t i = 0; i < requests.size(); ++i) {
     const auto& r = requests[i];
     if (!r.session->session_->Cancelled() && !pending[i].chain.empty()) {
       items.push_back({r.session->session_.get(), pending[i].chain,
                        pending[i].speculative});
+      draft_labels.Add(r.session->session_.get(), TraceDraftLabel(pending[i]));
     }
   }
   if (requests.front().session->D2Enabled())

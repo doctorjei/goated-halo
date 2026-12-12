@@ -877,6 +877,15 @@ void MoeEpilogueVec4F16(const __half* expert_out, const float* weights,
 void RowNorms(const void* rows, bool f16, std::uint32_t n_rows,
               std::uint32_t dim, float* norms, hipStream_t stream);
 
+/// Research switch (GUFO_MOE_SKIP_CONTRIB, route_trace.hpp): per token row,
+/// with contribution c_s = weights[t][s] * norms[t][s] over its k slots,
+/// zeroes weights[t][s] of the lowest contributions (ties to the higher
+/// slot) while their cumulative share of the row's sum stays below
+/// `share`; the rest are left as they are. Rows with a NaN norm or no
+/// positive sum are left unchanged.
+void MoeSkipContrib(float* weights, const float* norms, std::uint32_t n_tokens,
+                    std::uint32_t k, float share, hipStream_t stream);
+
 /// dst[t] = *row < 0 ? alt[t] : base[*row + t] (rows of `width` floats).
 void MtpHidden(const float* base, const float* alt, const std::int32_t* row,
                float* dst, std::uint32_t n_tokens, std::uint32_t width,

@@ -7,6 +7,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/ht_stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp"
+#include "src/families/qwen/qwen4exp_engine/route_trace.hpp"
 
 namespace gufo::ext::qwen::qwen4exp {
 namespace {
@@ -184,8 +185,17 @@ public:
     if (rocm::I4rGateUp(a, ctx.stream) && ctx.defaults.JoinSide(ctx) &&
         rocm::I4rDown(a, ctx.stream)) {
       // A routing trace reads the slot rows; a failed launch leaves NaN.
-      if (routing.slot_norms != nullptr) [[unlikely]]
+      // The skip switch then drops the lowest contributions and sums again.
+      if (routing.slot_norms != nullptr) [[unlikely]] {
         (void)rocm::I4rSlotNorms(a, routing.slot_norms, ctx.stream);
+        if (const float f = route_trace::SkipShare();
+            f > 0.0F && !rocm::I4rSkipContrib(a, routing.slot_norms, f,
+                                               ctx.stream)) {
+          if (ctx.error != nullptr && ctx.error->empty())
+            *ctx.error = "I4R128 expert skip failed";
+          return false;
+        }
+      }
       // Rotated f16 slot rows take the default epilogue, which the following
       // combine runs in its own pass.
       if (a.rotated_slots)
