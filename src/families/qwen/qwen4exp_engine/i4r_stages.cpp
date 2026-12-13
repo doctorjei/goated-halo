@@ -2,6 +2,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -287,6 +288,15 @@ Tensor UploadI4rExperts(const TensorRef& t, UploadContext& upload) {
 
 std::unique_ptr<Stages> CreateI4rStages() {
   return std::make_unique<DefaultWithI4r>();
+}
+
+std::unique_ptr<Stages> CreateDefaultStages(const ModelWeights& weights,
+                                            const MtpWeights* mtp) {
+  const bool rotated =
+      std::any_of(weights.layers.begin(), weights.layers.end(),
+                  [](const auto& l) { return l.rotation.rotated; }) ||
+      (mtp != nullptr && mtp->block.rotation.rotated);
+  return rotated ? CreateI4rStages() : std::make_unique<Stages>();
 }
 
 }  // namespace gufo::ext::qwen::qwen4exp

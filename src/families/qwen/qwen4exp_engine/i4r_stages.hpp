@@ -38,6 +38,11 @@ std::unique_ptr<WeightSource> WithI4rExperts(
     std::unique_ptr<WeightSource> inner);
 /// The GGUF stages, which also run the MoE FFN of I4R128 expert layers.
 std::unique_ptr<Stages> CreateI4rStages();
+/// The GGUF stages, or CreateI4rStages() when a trunk layer or the MTP draft
+/// block (`mtp`, may be null) has I4R128 experts: the executor keeps its
+/// deferred rollback only for these two.
+std::unique_ptr<Stages> CreateDefaultStages(const ModelWeights& weights,
+                                            const MtpWeights* mtp);
 
 }  // namespace gufo::ext::qwen::qwen4exp
 

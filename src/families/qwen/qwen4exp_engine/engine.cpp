@@ -170,7 +170,6 @@ std::shared_ptr<Model> Model::Load(
                        : ext::qwen::qwen4exp::WithI4rExperts(
                              ext::qwen::qwen4exp::CreateGgufWeightSource(
                                  std::string(options.traits->display_name())));
-  m->stages_ = std::move(stages);
   m->prefill_chunk_ = m->source_->PreferredPrefillChunk();
   if (m->prefill_chunk_ == 0) {
     AssignError(error_msg, "weight source prefill chunk must be positive");
@@ -236,17 +235,9 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     }
   }
-  // The default stages unless a layer (the MTP draft block too) has I4R128
-  // experts: the executor keeps its deferred rollback only for those.
-  if (!m->stages_) {
-    const auto& layers = m->weights_->layers;
-    const bool rotated =
-        std::any_of(layers.begin(), layers.end(),
-                    [](const auto& l) { return l.rotation.rotated; }) ||
-        (m->mtp_weights_ && m->mtp_weights_->block.rotation.rotated);
-    m->stages_ = rotated ? ext::qwen::qwen4exp::CreateI4rStages()
-                         : std::make_unique<ext::qwen::qwen4exp::Stages>();
-  }
+  m->stages_ = stages ? std::move(stages)
+                      : ext::qwen::qwen4exp::CreateDefaultStages(
+                            *m->weights_, m->mtp_weights_.get());
   const bool dflash = !options.dflash_model_path.empty();
   m->device_ = rocm::DeviceModel::Upload(*m->weights_, m->mtp_weights_.get(),
                                          *m->source_, error_msg, dflash);
