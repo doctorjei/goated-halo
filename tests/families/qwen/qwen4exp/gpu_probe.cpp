@@ -4,12 +4,15 @@
 // gpu_probe --model FIRST_SHARD.gguf --prompt TEXT [--reference]
 //           [--batch T] [--context N] [--kv-cache q8_0|f16] [--yarn-factor F]
 //           [--dump logits.bin]
-//           [--logit-rows N] [--nll nll.bin]
+//           [--logit-rows N] [--nll nll.bin [--nll-segments]]
 //           [--kld-base base.kld --kld-out rows.bin]
 // The dump holds the last 64 rows of the final prefill pass, or with
 // --logit-rows the last N rows of every pass in position order. --nll
 // writes each position's negative log likelihood of the next prompt token
-// (float32, tokens - 1 values) and prints the mean. --kld-base scores the
+// (float32, tokens - 1 values) and prints the mean. With --nll-segments the
+// prompt file is split at ASCII record separators (0x1E) and each segment is
+// scored in its own fresh session (segment length - 1 values per segment,
+// concatenated in order); the probe loads the model once. --kld-base scores the
 // windows of a llama-perplexity --kl-divergence-base file the way
 // llama-perplexity --kl-divergence does (fresh context per window, rows
 // n_ctx/2 .. n_ctx-2) and writes float32 [kl, nll, base nll, same top,
@@ -108,6 +111,7 @@ int main(int argc, char** argv) {
   std::string dump_path;
   std::uint32_t every_pass_rows = 0;  ///< --logit-rows: rows kept per pass
   std::string nll_path;
+  bool nll_segments = false;  ///< --nll-segments: fresh session per 0x1E part
   std::string kld_base;  ///< llama-perplexity --kl-divergence-base file
   std::string kld_out;
   std::string mtp_path;
@@ -232,6 +236,8 @@ int main(int argc, char** argv) {
       every_pass_rows = rows;
     } else if (arg == "--nll") {
       nll_path = next();
+    } else if (arg == "--nll-segments") {
+      nll_segments = true;
     } else if (arg == "--kld-base") {
       kld_base = next();
     } else if (arg == "--kld-out") {
@@ -263,6 +269,10 @@ int main(int argc, char** argv) {
         reference || decode || cost_audit || mtp_audit))) {
     std::fprintf(stderr,
                  "--kld-base needs --kld-out and no other probe options\n");
+    return 2;
+  }
+  if (nll_segments && (nll_path.empty() || decode)) {
+    std::fprintf(stderr, "--nll-segments needs --nll and no --decode-file\n");
     return 2;
   }
   if (!nll_path.empty() && (every_pass_rows != 0 || !dump_path.empty())) {
@@ -566,6 +576,86 @@ int main(int argc, char** argv) {
         count, skl / count, snll / count, snllb / count,
         static_cast<double>(same) / count);
     return res ? 0 : 1;
+  }
+  if (nll_segments) {
+    // Each segment in a fresh session, as separate requests would be served.
+    std::vector<float> nll;
+    std::size_t start = 0;
+    for (std::size_t seg = 0;; ++seg) {
+      const std::size_t stop =
+          std::min(prompt.find('\x1e', start), prompt.size());
+      std::vector<std::int32_t> tokens;
+      for (auto id : tokenizer->Encode(prompt.substr(start, stop - start)))
+        tokens.push_back(static_cast<std::int32_t>(id));
+      if (tokens.size() < 2 || tokens.size() > context) {
+        std::fprintf(stderr, "segment %zu must contain 2..%u tokens\n", seg,
+                     context);
+        return 2;
+      }
+      auto s = executor->CreateSession(gufo::core::SessionMode::kAutoregressive,
+                                       context, &error);
+      if (!s) {
+        std::fprintf(stderr, "session failed: %s\n", error.c_str());
+        return 1;
+      }
+      const std::size_t base = nll.size();
+      nll.resize(base + tokens.size() - 1);
+      for (std::size_t off = 0; off < tokens.size(); off += batch) {
+        const std::size_t n = std::min<std::size_t>(batch, tokens.size() - off);
+        std::vector<float> out(n * c.vocab_size);
+        const std::size_t next_n =
+            std::min<std::size_t>(batch, tokens.size() - off - n);
+        if (!executor->Forward(
+                *s, std::span<const std::int32_t>(tokens.data() + off, n),
+                static_cast<std::uint32_t>(n), out.data(),
+                q::rocm::Executor::ForwardMode::kPrefill, &error, {},
+                std::span<const std::int32_t>(tokens.data() + off + n,
+                                              next_n))) {
+          std::fprintf(stderr, "prefill failed: %s\n", error.c_str());
+          return 1;
+        }
+        // Row i predicts token off + i + 1; the segment's last row scores none.
+        const std::size_t scored = off + n == tokens.size() ? n - 1 : n;
+        const unsigned workers =
+            std::max(1U, std::min(16U, std::thread::hardware_concurrency()));
+        std::vector<std::thread> pool;
+        for (unsigned w = 0; w < workers; ++w) {
+          pool.emplace_back([&, w] {
+            for (std::size_t i = w; i < scored; i += workers) {
+              const float* row = out.data() + i * c.vocab_size;
+              const float peak = *std::max_element(row, row + c.vocab_size);
+              double sum = 0.0;
+              for (std::size_t v = 0; v < c.vocab_size; ++v)
+                sum += std::exp(static_cast<double>(row[v]) - peak);
+              const auto target =
+                  static_cast<std::size_t>(tokens[off + i + 1]);
+              nll[base + off + i] = static_cast<float>(
+                  std::log(sum) - (static_cast<double>(row[target]) - peak));
+            }
+          });
+        }
+        for (auto& t : pool)
+          t.join();
+      }
+      const double part = std::accumulate(nll.begin() + base, nll.end(), 0.0);
+      std::printf("segment %zu tokens %zu nll mean %.6f\n", seg, tokens.size(),
+                  part / static_cast<double>(tokens.size() - 1));
+      if (stop == prompt.size())
+        break;
+      start = stop + 1;
+    }
+    std::ofstream file(nll_path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(nll.data()),
+               static_cast<std::streamsize>(nll.size() * sizeof(float)));
+    if (!file) {
+      std::fprintf(stderr, "cannot write %s\n", nll_path.c_str());
+      return 1;
+    }
+    const double total = std::accumulate(nll.begin(), nll.end(), 0.0);
+    std::printf("nll %zu positions mean %.6f ppl %.4f\n", nll.size(),
+                total / static_cast<double>(nll.size()),
+                std::exp(total / static_cast<double>(nll.size())));
+    return 0;
   }
   auto session = executor->CreateSession(
       gufo::core::SessionMode::kAutoregressive, context, &error);
