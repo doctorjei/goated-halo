@@ -78,6 +78,36 @@ kernels.
 - Tool calls glued to a closing code fence parse correctly (merged upstream
   as [#1687](https://github.com/gufo-org/gufo/pull/1687)).
 
+## Goated release weights
+
+On this runtime, the recommended weights for Flash-Next are our own release,
+[doctorjei/Goated-Qw3.8FN-I4R-HT4](https://huggingface.co/doctorjei/Goated-Qw3.8FN-I4R-HT4):
+rotated 4-bit experts (I4R128), a 4-bit trunk (HT4), the n-gram table in IQ4_NL
+in its own file (read from disk as needed), and a matching MTP head. It needs
+this runtime, tag `goated-0.1.20261211` or later; stock Gufo and llama.cpp can't
+load it. The model card has the speed and memory numbers.
+
+| File | Needed for |
+| --- | --- |
+| `Goated-Qw3.8FN-I4R-HT4-0000{1..4}-of-00004.gguf` | Text |
+| `Goated-Qw3.8FN-I4R-HT4-ngram-IQ4_NL.gguf` | Text (n-gram table) |
+| `mmproj-BF16.gguf` | Images |
+| `MTP/mtp-Goated-Qw3.8FN-I4R-HT4.gguf` | MTP (optional, recommended) |
+
+Keep all files in one folder; the first shard names the n-gram table, and the
+runtime finds the other shards and the image projector beside it.
+
+```sh
+hf download doctorjei/Goated-Qw3.8FN-I4R-HT4 --local-dir Goated-Qw3.8FN
+cd Goated-Qw3.8FN
+gufo serve llm --model Goated-Qw3.8FN-I4R-HT4-00001-of-00004.gguf \
+  --speculative mtp --mtp-model MTP/mtp-Goated-Qw3.8FN-I4R-HT4.gguf
+```
+
+Use MTP drafting with these weights; DFlash2 has not been measured with them.
+The stock Q4 GGUF in the [Flash-Next page](docs/models/qwen3.8-flash-next.md)
+also runs here.
+
 ## Settings
 
 | Setting | Default | Meaning |
