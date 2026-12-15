@@ -178,10 +178,15 @@ in one launch, radix top-k, the candidate-path selector).
 - **Width.** `dflash2_policy.hpp`: the drafter's probability of each draft,
   through a per-session acceptance calibration (priors measured on this
   drafter with every draft verified, updated by every observed draft), gives each prefix's survival; the width
-  maximises expected tokens per cost with a fixed measured table of
-  verification costs by rows, sessions and context (this model's
-  `ModelTraits::dflash2_policy`, `src/models/qwen38_flash_next/traits.cpp`) (never timings, so seeded
-  sampled requests replay). Context costs little here: at 30K tokens a
+  maximizes expected tokens per cost with a table of verification costs by
+  rows and sessions and the drafter's pass, measured when the model loads on
+  scratch sessions and kept in the cost cache (`dflash2_costs.cpp`:
+  `<--cache-disk or ~/.cache/gufo>/draft-costs-v1/`, keyed by the GPU, its
+  driver and runtime, the executable and the model and drafter files), so every
+  load on a machine uses the same table (never request timings, so seeded
+  sampled requests replay). The priors are this model's
+  `ModelTraits::dflash2_priors` (`src/models/qwen38_flash_next/traits.cpp`).
+  Context costs little here: at 30K tokens a
   session's verification pass takes about 1 ms more at any width. Batched steps add rows one at a time to the
   session most likely to keep them, with at most 32 / sessions drafts each.
 - **Cache.** DFlash2 sessions use the autoregressive continuation components

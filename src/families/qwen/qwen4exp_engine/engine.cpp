@@ -403,7 +403,7 @@ std::shared_ptr<Model> Model::Load(
   if (!m->executor_) {
     return nullptr;
   }
-  if (m->dflash_ && !m->MeasureDflash2Costs(error_msg))
+  if (m->dflash_ && !m->MeasureDflash2Costs(model_path, error_msg))
     return nullptr;
   return m;
 }
@@ -690,11 +690,10 @@ Session::Session(std::shared_ptr<Model> model,
                     model_->options_.max_draft_tokens,
                     model_->DecodeConcurrency()),
       draft_vocab_(speculative::kDraftVocabExtraRows - model_->draft_specials_),
-      d2_adapted_(
-          std::make_unique<hip::SelectionFeedback<D2Estimates>>(D2Estimates{
-              Dflash2Calibration{model_->traits().dflash2_policy(), false},
-              Dflash2Calibration{Dflash2ChainPrior()},
-              Dflash2Rate{d2_costs_}})) {
+      d2_adapted_(std::make_unique<hip::SelectionFeedback<D2Estimates>>(
+          D2Estimates{Dflash2Calibration{model_->d2_policy_, false},
+                      Dflash2Calibration{Dflash2ChainPrior()},
+                      Dflash2Rate{d2_costs_}})) {
   logits_.resize(model_->VocabSize());
 }
 
