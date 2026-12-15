@@ -420,7 +420,7 @@ std::shared_ptr<Model> Model::Load(
   if (!m->executor_) {
     return nullptr;
   }
-  if (m->dflash_ && !m->MeasureDflash2Costs(error_msg))
+  if (m->dflash_ && !m->MeasureDflash2Costs(model_path, error_msg))
     return nullptr;
   return m;
 }
