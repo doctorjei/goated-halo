@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <gufo/ext/prompt_lookup.hpp>
 #include <gufo/ext/sampling.hpp>
@@ -64,6 +65,10 @@ struct ModelOptions {
   /// Optional DFlash2 draft model (incoai's Q4_K_M GGUF, dflash2.hpp); the
   /// alternative to `mtp_model_path`.
   std::string dflash_model_path;
+  /// Where measured drafter costs are kept (dflash2_costs.cpp): the disk
+  /// cache's directory, else the user cache's gufo directory; empty measures
+  /// them on every load.
+  std::filesystem::path cost_cache_directory;
   /// Maximum proposals per cycle; acceptance history selects the length.
   std::uint32_t max_draft_tokens = kMaxMtpDraftTokens;
   std::string vision_model_path;
@@ -220,9 +225,11 @@ private:
   /// The drafter's cycle costs on this machine, measured when the model
   /// loads (MeasureDflash2Costs), and the model's acceptance priors.
   Dflash2PolicyTable d2_policy_{};
-  /// Times verification passes and drafter passes on scratch sessions and
-  /// fills d2_policy_'s costs (dflash2_costs.cpp). Needs the executor.
-  [[nodiscard]] bool MeasureDflash2Costs(std::string* error_msg);
+  /// Fills d2_policy_'s costs: read from the cost cache when this machine,
+  /// build, model and drafter were measured before, else timed on scratch
+  /// sessions and saved (dflash2_costs.cpp). Needs the executor.
+  [[nodiscard]] bool MeasureDflash2Costs(const std::string& model_path,
+                                         std::string* error_msg);
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::int32_t think_end_token_{-1};
   // Per token: bit 0 line break, bit 1 blank (filled on first use).

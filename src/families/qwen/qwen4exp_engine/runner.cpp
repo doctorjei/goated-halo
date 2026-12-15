@@ -22,6 +22,7 @@
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host.hpp"
 #include "gufo/ext/host_budget.hpp"
+#include "gufo/ext/platform/fs.hpp"
 #include "gufo/ext/sha256.hpp"
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
 #include "src/families/qwen/qwen4exp_engine/continuation_adapter.hpp"
@@ -890,6 +891,15 @@ namespace {
 
 using Fingerprints = Qwen4expCacheIdentities;
 
+/// Where measured drafter costs are kept, as the warm system prompt's file:
+/// the disk cache's directory, else the user cache's gufo directory.
+std::filesystem::path CostCacheDirectory(const ext::TextDiskCacheConfig& disk) {
+  if (!disk.directory.empty())
+    return disk.directory;
+  const auto user = platform::UserCacheDirectory();
+  return user.empty() ? user : user / "gufo";
+}
+
 /// What the GGUF and non-GGUF entry points share once the artifact's native
 /// context and draft path are known. `fingerprints` fills the disk cache
 /// identities the options leave empty, after the model has loaded.
@@ -963,6 +973,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .mtp_model_path = use_mtp ? mtp_path : std::string{},
           .dflash_model_path =
               use_dflash ? options.speculative.draft_model_path : std::string{},
+          .cost_cache_directory = CostCacheDirectory(options.disk_cache),
           .vision_model_path = options.vision_model_path,
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),
