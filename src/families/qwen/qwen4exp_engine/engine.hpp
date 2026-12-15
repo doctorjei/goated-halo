@@ -255,6 +255,12 @@ private:
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
   std::unique_ptr<Dflash2> dflash_;
+  /// The drafter's cycle costs on this machine, measured when the model
+  /// loads (MeasureDflash2Costs), and the model's acceptance priors.
+  Dflash2PolicyTable d2_policy_{};
+  /// Times verification passes and drafter passes on scratch sessions and
+  /// fills d2_policy_'s costs (dflash2_costs.cpp). Needs the executor.
+  [[nodiscard]] bool MeasureDflash2Costs(std::string* error_msg);
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::int32_t think_end_token_{-1};
   // Per token: bit 0 line break, bit 1 blank (filled on first use).
@@ -664,9 +670,9 @@ private:
   /// requests; sampled per request, so a seeded request replays the same
   /// widths).
   Dflash2::State d2_{};
-  Dflash2Costs d2_costs_{model_->traits().dflash2_policy()};
-  Dflash2Calibration d2_cal_{model_->traits().dflash2_policy(), false};
-  Dflash2Calibration d2_cal_sampled_{model_->traits().dflash2_policy(), true};
+  Dflash2Costs d2_costs_{model_->d2_policy_};
+  Dflash2Calibration d2_cal_{model_->d2_policy_, false};
+  Dflash2Calibration d2_cal_sampled_{model_->d2_policy_, true};
   Dflash2Rate d2_rate_{d2_costs_};
   Dflash2Rate d2_rate_sampled_{d2_costs_};
   /// P(every DFlash2 draft survives | its calibrated estimate), observed on
@@ -688,8 +694,7 @@ private:
   std::unique_ptr<hip::SelectionFeedback<D2Estimates>> d2_adapted_;
   /// Sampled widths learn within the request only.
   void ResetSampledDraftPolicy() {
-    d2_cal_sampled_ =
-        Dflash2Calibration{model_->traits().dflash2_policy(), true};
+    d2_cal_sampled_ = Dflash2Calibration{model_->d2_policy_, true};
     d2_rate_sampled_ = Dflash2Rate{d2_costs_};
     d2_chain_cal_sampled_ = Dflash2Calibration{Dflash2ChainPrior()};
     d2_free_sampled_ = Dflash2ChainRatio{};

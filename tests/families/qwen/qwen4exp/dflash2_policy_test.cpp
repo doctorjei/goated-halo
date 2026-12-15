@@ -85,7 +85,8 @@ qfn::Dflash2::Request Block(int n, bool sampled, float u = 0.5f) {
 }
 }  // namespace
 
-// A model's table (ModelTraits::dflash2_policy): Flash-Next's.
+// A fixed table (the costs Flash-Next measured on gfx1151; an engine measures
+// its own when the model loads): the policy rules under known costs.
 constexpr qfn::Dflash2PolicyTable kTable{
     .one = {0.0, 31.6, 37.0, 41.7, 45.9, 50.0, 53.5, 58.3, 63.0},
     .base = {0.0, 31.6, 46.8, 53.4, 65.0, 76.7, 85.6, 94.5, 95.5},
