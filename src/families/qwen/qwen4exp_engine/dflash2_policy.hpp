@@ -8,9 +8,10 @@
 // Dflash2PolicyTable::long_run_rate): the drafter's probability of its top
 // candidate at each position, mapped through an acceptance calibration that
 // keeps learning from the outcomes, gives the chance that a prefix survives.
-// The costs are the model's fixed table (ModelTraits::dflash2_policy), never
-// request timings, so a seeded sampled request replays the same widths
-// (MtpLengthController's rule). None of this
+// The costs are measured once when the model loads (Model::MeasureDflash2Costs,
+// on this machine) and fixed after that, never request timings, so a seeded
+// sampled request replays the same widths (MtpLengthController's rule). None
+// of this
 // changes a greedy token: verification is exact. A sampled width must also
 // leave the distribution exact: whether a draft is verified may depend only
 // on what was known before it was drawn (the earlier drafts and its
@@ -30,6 +31,26 @@
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 
 namespace gufo::models::qwen4exp {
+
+/// DFlash2 cycle costs in milliseconds, measured when the model loads, and the
+/// model's acceptance priors (ModelTraits::dflash2_priors).
+struct Dflash2PolicyTable {
+  /// One session's verification pass over 1..8 rows ([0] unused).
+  std::array<double, 9> one;
+  /// Passes of several sessions: `s` sessions of one row each ([s], s =
+  /// 1..8; [0] unused), then each further row at up to 3, 4 and more
+  /// sessions.
+  std::array<double, 9> base;
+  std::array<double, 3> slope;
+  /// The drafter's pass over one session's block, and each further
+  /// session's.
+  double draft;
+  double draft_per_session;
+  /// Dflash2Priors::greedy_prior, sampled_prior and long_run_rate.
+  std::array<double, 14> greedy_prior;
+  std::array<double, 14> sampled_prior;
+  bool long_run_rate = false;
+};
 
 /// P(accepted | the drafter's probability), as running counts that start
 /// from a measured prior. Tenths below 0.9, then bins by how close to 1.
@@ -102,12 +123,12 @@ private:
   double observed_{1.0}, estimated_{1.0};
 };
 
-/// Cycle costs in milliseconds: the model's table (Dflash2PolicyTable), a
+/// Cycle costs in milliseconds: the measured table (Dflash2PolicyTable), a
 /// verification pass over `rows` rows of `sessions` sessions and the
 /// drafter's pass over the sessions' blocks. Context costs little (GDN layers
 /// and sparse attention): at 30K tokens one session's pass takes about 1 ms
-/// more at any width, four sessions' a few ms (Flash-Next's term, every
-/// model's).
+/// more at any width, four sessions' a few ms (Flash-Next's term on gfx1151,
+/// not measured at load: it would need a deep context).
 class Dflash2Costs {
 public:
   static constexpr int kMaxRows = 64;

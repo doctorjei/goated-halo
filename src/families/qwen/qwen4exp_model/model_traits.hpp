@@ -65,22 +65,9 @@ struct MtpCostTable {
   float sampled_subset[3][8];
 };
 
-/// A model's DFlash2 cycle costs on gfx1151, in milliseconds, and its
-/// drafter's acceptance priors (dflash2_policy.hpp chooses verification
-/// widths with them). Fixed, never request timings: a seeded sampled request
-/// replays the same widths.
-struct Dflash2PolicyTable {
-  /// One session's verification pass over 1..8 rows ([0] unused).
-  std::array<double, 9> one;
-  /// Passes of several sessions: `s` sessions of one row each ([s], s =
-  /// 1..8; [0] unused), then each further row at up to 3, 4 and more
-  /// sessions.
-  std::array<double, 9> base;
-  std::array<double, 3> slope;
-  /// The drafter's pass over one session's block, and each further
-  /// session's.
-  double draft;
-  double draft_per_session;
+/// A model's DFlash2 drafter acceptance priors (dflash2_policy.hpp chooses
+/// verification widths with them and the costs the engine measures at load).
+struct Dflash2Priors {
   /// P(accepted | the drafter's top probability) per calibration bin (tenths
   /// below 0.9, then up to 0.95, 0.98, 0.99, 0.998 and above), measured with
   /// every draft verified: greedy, and at the model's sampling defaults.
@@ -119,9 +106,9 @@ public:
   /// This model's measured MTP cycle costs (mtp_policy.hpp prices drafts
   /// with them).
   [[nodiscard]] virtual const MtpCostTable& mtp_costs() const noexcept = 0;
-  /// This model's DFlash2 costs and priors (dflash2_policy.hpp), used when a
+  /// This model's DFlash2 acceptance priors (dflash2_policy.hpp), used when a
   /// drafter is attached.
-  [[nodiscard]] virtual const Dflash2PolicyTable& dflash2_policy()
+  [[nodiscard]] virtual const Dflash2Priors& dflash2_priors()
       const noexcept = 0;
   /// Whether wide prefill passes keep the hyper-connection residual as BF16
   /// between their combines (half the combine traffic; Loom's layout), a
