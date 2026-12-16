@@ -235,7 +235,7 @@ std::shared_ptr<Model> Model::Load(
   }
   const bool dflash = !options.dflash_model_path.empty();
   m->device_ = rocm::DeviceModel::Upload(*m->weights_, m->mtp_weights_.get(),
-                                         *m->source_, error_msg, dflash);
+                                         *m->source_, error_msg);
   if (!m->device_) {
     return nullptr;
   }
@@ -303,8 +303,14 @@ std::shared_ptr<Model> Model::Load(
     }
   }
   if (dflash) {
-    const auto& embd = m->device_->q8_token_embd();
-    rocm::DeviceTensor head = m->device_->output();
+    // The drafter reads the trunk's own rows: a BF16 embedding as stored
+    // (else the trunk's Q8_0 copy) and a Q6_K head as stored (else the
+    // Q8_0 output()).
+    const auto& embd = m->device_->token_embd();
+    const bool embd_bf16 = embd.type == core::GgmlType::kBF16;
+    const bool head_q6k = !m->device_->output_q6k().empty();
+    rocm::DeviceTensor head =
+        head_q6k ? m->device_->output_q6k() : m->device_->output();
     if (head.format_state != nullptr) {
       // The drafter scores Q8_0 head rows: the source's GGUF copy of a head
       // the kernels read in its own format.
@@ -314,17 +320,22 @@ std::shared_ptr<Model> Model::Load(
       if (!copy.empty())
         head = rocm::FromTensor(copy);
     }
-    if (embd.type != core::GgmlType::kQ8_0 ||
-        head.type != core::GgmlType::kQ8_0 || head.format_state != nullptr ||
-        embd.cols != c.hidden_size || head.cols != c.hidden_size) {
+    if ((!embd_bf16 && embd.type != core::GgmlType::kQ8_0) ||
+        head.type !=
+            (head_q6k ? core::GgmlType::kQ6_K : core::GgmlType::kQ8_0) ||
+        head.format_state != nullptr || embd.cols != c.hidden_size ||
+        head.cols != c.hidden_size) {
       AssignError(error_msg,
-                  "DFlash2 needs the Q8_0 token embedding and output head");
+                  "DFlash2 needs a BF16 or Q8_0 token embedding and a Q6_K or "
+                  "Q8_0 output head");
       return nullptr;
     }
     m->dflash_ = Dflash2::Open(
         options.dflash_model_path,
         {.token_embd = embd.data,
          .output = head.data,
+         .embd_bf16 = embd_bf16,
+         .head_q6k = head_q6k,
          .width = static_cast<int>(c.hidden_size),
          .layers = static_cast<int>(c.num_layers),
          .vocab = static_cast<int>(c.vocab_size),
