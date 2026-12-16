@@ -257,6 +257,10 @@ private:
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
   std::unique_ptr<Dflash2> dflash_;
+  /// Opens the DFlash2 drafter at `path` over the trunk's embedding and head
+  /// rows (dflash2_attach.cpp). Needs the device model and weight source.
+  [[nodiscard]] bool OpenDflash2(const std::string& path,
+                                 std::string* error_msg);
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::int32_t think_end_token_{-1};
   // Per token: bit 0 line break, bit 1 blank (filled on first use).
