@@ -34,6 +34,18 @@ template<class F>
 void AtShape(const Shape& sh, F&& f) {
   AtShape(sh, f, std::make_index_sequence<std::size(kShapes)>{});
 }
+template<class F>
+void AtFormat(RowFormat fmt, F&& f) {
+  switch (fmt) {
+    case RowFormat::kQ8_0:
+      return f.template operator()<RowFormat::kQ8_0>();
+    case RowFormat::kQ6_K:
+      return f.template operator()<RowFormat::kQ6_K>();
+    case RowFormat::kBF16:
+      return f.template operator()<RowFormat::kBF16>();
+  }
+  throw std::runtime_error("dflash2: row format");
+}
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
@@ -57,6 +69,37 @@ __device__ __forceinline__ float bsum256(float v, float* red) {
 
 __device__ __forceinline__ void act_q32(const KqOut& q, _Float16 h, int row,
                                         int b, int nb);
+
+// Value c of a target row (the head or the embedding) in the format the
+// target keeps it: Q8_0 (34-byte blocks of 32), Q6_K (210-byte superblocks of
+// 256: ql[128], qh[64], int8 scales[16], F16 d) or BF16. Row bytes of `k`
+// values: RowBytes.
+template<RowFormat F>
+__host__ __device__ constexpr size_t row_bytes(int k) {
+  return F == RowFormat::kQ8_0   ? (size_t)k / 32 * 34
+         : F == RowFormat::kQ6_K ? (size_t)k / 256 * 210
+                                 : (size_t)k * 2;
+}
+template<RowFormat F>
+__device__ __forceinline__ float row_val(const uint8_t* __restrict__ row,
+                                         int c) {
+  if constexpr (F == RowFormat::kQ8_0) {
+    const uint8_t* blk = row + (size_t)(c / 32) * 34;
+    return __half2float(*(const __half*)blk) * (float)(int8_t)blk[2 + c % 32];
+  } else if constexpr (F == RowFormat::kQ6_K) {
+    const uint8_t* sb = row + (size_t)(c / 256) * 210;
+    const int i = c % 256, half = i / 128, quad = (i % 128) / 32, l = i % 32;
+    const uint8_t lo = sb[half * 64 + l + (quad & 1) * 32];
+    const int q = ((quad < 2 ? lo & 0xF : lo >> 4) |
+                   (((sb[128 + half * 32 + l] >> (2 * quad)) & 3) << 4)) -
+                  32;
+    const int sc = (int8_t)sb[192 + half * 8 + l / 16 + 2 * quad];
+    return __half2float(*(const __half*)(sb + 208)) * (float)sc * (float)q;
+  } else {
+    const uint32_t bits = (uint32_t)((const uint16_t*)row)[c] << 16;
+    return __uint_as_float(bits);
+  }
+}
 
 // ---- RMS norm: block per row ---------------------------------------------
 template<Shape S>
@@ -188,8 +231,8 @@ __global__ void __launch_bounds__(256)
     act_q32(q, y, i / kFf, (i % kFf) / 32, kFf / 32);
 }
 
-// Embed: block per row (8 per session); row 0 the anchor's embedding (Q8_0)
-template<Shape S>
+// Embed: block per row (8 per session); row 0 the anchor's embedding (row_val)
+template<Shape S, RowFormat F>
 __global__ void __launch_bounds__(256)
     k_embed(const uint8_t* __restrict__ emb, const int* __restrict__ anchor,
             const float* __restrict__ mask, const float* __restrict__ w,
@@ -199,13 +242,10 @@ __global__ void __launch_bounds__(256)
   const int row = blockIdx.x, r = row % kBlock, g = row / kBlock;
   float v[kE256], ss = 0.f;
   if (r == 0) {
-    const uint8_t* er = emb + (size_t)anchor[g] * (kEmbd / 32) * 34;
+    const uint8_t* er = emb + (size_t)anchor[g] * row_bytes<F>(kEmbd);
 #pragma unroll
     for (int t = 0; t < kE256; ++t) {
-      const int c = threadIdx.x + 256 * t, b = c / 32, i = c % 32;
-      const uint8_t* blk = er + (size_t)b * 34;
-      const float d = __half2float(*(const __half*)blk);
-      v[t] = d * (float)(int8_t)blk[2 + i];
+      v[t] = row_val<F>(er, threadIdx.x + 256 * t);
       ss += v[t] * v[t];
     }
   } else {
@@ -229,16 +269,14 @@ __global__ void __launch_bounds__(256)
       act_q32(q, (_Float16)y, row, c / 32, kEmbd / 32);
   }
 }
-template<Shape S>
+template<Shape S, RowFormat F>
 __global__ void __launch_bounds__(256)
     k_embed_row(const uint8_t* __restrict__ emb, const int* __restrict__ id,
                 float* x) {
   constexpr int kEmbd = S.embd;
-  const uint8_t* er = emb + (size_t)*id * (kEmbd / 32) * 34;
-  for (int c = threadIdx.x; c < kEmbd; c += 256) {
-    const uint8_t* blk = er + (size_t)(c / 32) * 34;
-    x[c] = __half2float(*(const __half*)blk) * (float)(int8_t)blk[2 + c % 32];
-  }
+  const uint8_t* er = emb + (size_t)*id * row_bytes<F>(kEmbd);
+  for (int c = threadIdx.x; c < kEmbd; c += 256)
+    x[c] = row_val<F>(er, c);
 }
 
 // QuantF32: thread per value (k % 256 == 0: whole waves of one 32-value block)
@@ -1236,7 +1274,7 @@ __global__ void __launch_bounds__(NW * 32)
 // group scale (<= 45) is the int8 operand, so one chained pair of WMMAs per
 // block gives sum(sc q a); the minimum term is dmin (m0 sum(x0..15) + m1
 // sum(x16..31)).
-// The drafter's Q2_K head is stored tiled (d2::Q8ToQ2K): per 16-row block
+// The drafter's Q2_K head is stored tiled (d2::HeadToQ2K): per 16-row block
 // and superblock, 1344 bytes: the 2-bit values of half n of the 16 rows
 // ([n][row][32]), their scale bytes ([n][row][8]) and d, dmin ([row][4]).
 // A wave's load of one half of 16 rows reads 512 contiguous bytes.
@@ -1434,10 +1472,12 @@ __global__ void __launch_bounds__(NW * 32)
   reduce_store_mt<NW, MT, MAX_I>(acc, set.y[mi], set.m[mi], r0, nrows);
 }
 
-// Q8_0 -> Q2_K, block per superblock, thread per value: group of 16 = value /
-// 16 (scale (max - min) / 3, minimum -min, both 4-bit against d and dmin).
+// Head rows -> Q2_K, block per superblock, thread per value: group of 16 =
+// value / 16 (scale (max - min) / 3, minimum -min, both 4-bit against d and
+// dmin).
+template<RowFormat F>
 __global__ void __launch_bounds__(256)
-    k_q8_to_q2k(const uint8_t* __restrict__ src, int k, uint8_t* dst) {
+    k_head_to_q2k(const uint8_t* __restrict__ src, int k, uint8_t* dst) {
   __shared__ float scale[16], mins[16];
   __shared__ int scq[16], mq[16];
   __shared__ float dd[2];
@@ -1445,9 +1485,7 @@ __global__ void __launch_bounds__(256)
   const int nsb = k / 256;
   const size_t row = blockIdx.x / nsb;
   const int sb = blockIdx.x % nsb, t = threadIdx.x, g = t / 16;
-  const uint8_t* b8 = src + (row * (k / 32) + sb * 8 + t / 32) * 34;
-  const float x =
-      __half2float(*(const __half*)b8) * (float)(int8_t)b8[2 + t % 32];
+  const float x = row_val<F>(src + row * row_bytes<F>(k), sb * 256 + t);
   float mn = x, mx = x;
 #pragma unroll
   for (int o = 8; o > 0; o >>= 1) {
@@ -1499,8 +1537,8 @@ __global__ void __launch_bounds__(256)
 }
 
 // Exact rescoring of shortlisted head rows: wave per (row, candidate), the
-// Q8_0 head row against the F16 hidden row.
-template<Shape S>
+// head row (row_val) against the F16 hidden row.
+template<Shape S, RowFormat F>
 __global__ void __launch_bounds__(256)
     k_rescore(const uint8_t* __restrict__ head, const _Float16* __restrict__ h,
               const int* __restrict__ ids, int per_row, int total,
@@ -1510,21 +1548,18 @@ __global__ void __launch_bounds__(256)
   if (wid >= total)
     return;
   const int r = wid / per_row;
-  const uint8_t* w = head + (size_t)ids[wid] * (kEmbd / 32) * 34;
+  const uint8_t* w = head + (size_t)ids[wid] * row_bytes<F>(kEmbd);
   const _Float16* x = h + (size_t)r * kEmbd;
   float acc = 0.f;
-  for (int b = 0; b < kEmbd / 32; ++b) {
-    const uint8_t* blk = w + b * 34;
-    acc += __half2float(*(const __half*)blk) * (float)(int8_t)blk[2 + l] *
-           (float)x[b * 32 + l];
-  }
+  for (int b = 0; b < kEmbd / 32; ++b)
+    acc += row_val<F>(w, b * 32 + l) * (float)x[b * 32 + l];
   acc = wsum(acc);
   if (l == 0)
     out[wid] = acc;
 }
 
 // The table rows' exact scores: wave per (row, table entry).
-template<Shape S>
+template<Shape S, RowFormat F>
 __global__ void __launch_bounds__(256)
     k_rescore_table(const uint8_t* __restrict__ head,
                     const _Float16* __restrict__ h, TableBatch tb,
@@ -1536,14 +1571,11 @@ __global__ void __launch_bounds__(256)
   if (wid >= q.rows * q.count)
     return;
   const int r = q.row0 + wid / q.count, c = wid % q.count;
-  const uint8_t* w = head + (size_t)q.ids[c] * (kEmbd / 32) * 34;
+  const uint8_t* w = head + (size_t)q.ids[c] * row_bytes<F>(kEmbd);
   const _Float16* x = h + (size_t)r * kEmbd;
   float acc = 0.f;
-  for (int b = 0; b < kEmbd / 32; ++b) {
-    const uint8_t* blk = w + b * 34;
-    acc += __half2float(*(const __half*)blk) * (float)(int8_t)blk[2 + l] *
-           (float)x[b * 32 + l];
-  }
+  for (int b = 0; b < kEmbd / 32; ++b)
+    acc += row_val<F>(w, b * 32 + l) * (float)x[b * 32 + l];
   acc = wsum(acc);
   if (l == 0)
     out[(size_t)r * kTableRows + c] = acc;
@@ -1619,20 +1651,25 @@ void RmsNorm(hipStream_t s, const Shape& sh, const float* x, const float* w,
   Chk("rms");
 }
 void Embed(hipStream_t s, const Shape& sh, const void* token_embd,
-           const int* anchor, const float* mask, const float* w, float* x,
-           float* h, _Float16* h16, int sessions, float eps, const KqOut& q) {
+           RowFormat fmt, const int* anchor, const float* mask, const float* w,
+           float* x, float* h, _Float16* h16, int sessions, float eps,
+           const KqOut& q) {
   AtShape(sh, [&]<Shape S>() {
-    k_embed<S><<<kBlock * sessions, 256, 0, s>>>(
-        static_cast<const uint8_t*>(token_embd), anchor, mask, w, x, h, h16,
-        eps, q);
+    AtFormat(fmt, [&]<RowFormat F>() {
+      k_embed<S, F><<<kBlock * sessions, 256, 0, s>>>(
+          static_cast<const uint8_t*>(token_embd), anchor, mask, w, x, h, h16,
+          eps, q);
+    });
   });
   Chk("embed");
 }
 void EmbedRow(hipStream_t s, const Shape& sh, const void* token_embd,
-              const int* id, float* x) {
+              RowFormat fmt, const int* id, float* x) {
   AtShape(sh, [&]<Shape S>() {
-    k_embed_row<S>
-        <<<1, 256, 0, s>>>(static_cast<const uint8_t*>(token_embd), id, x);
+    AtFormat(fmt, [&]<RowFormat F>() {
+      k_embed_row<S, F>
+          <<<1, 256, 0, s>>>(static_cast<const uint8_t*>(token_embd), id, x);
+    });
   });
   Chk("embed row");
 }
@@ -2134,19 +2171,24 @@ namespace gufo::models::qwen4exp::d2 {
 }  // namespace gufo::models::qwen4exp::d2
 
 namespace gufo::models::qwen4exp::d2 {
-void Q8ToQ2K(hipStream_t s, const void* src, int rows, int k, void* dst) {
-  if (k % 256 != 0 || rows < 1 || rows % 16 != 0)
+void HeadToQ2K(hipStream_t s, const void* src, RowFormat fmt, int rows, int k,
+               void* dst) {
+  if (k % 256 != 0 || rows < 1 || rows % 16 != 0 || fmt == RowFormat::kBF16)
     throw std::runtime_error("dflash2: q2k requant shape");
-  k_q8_to_q2k<<<rows*(k / 256), 256, 0, s>>>(static_cast<const uint8_t*>(src),
-                                             k, static_cast<uint8_t*>(dst));
+  AtFormat(fmt, [&]<RowFormat F>() {
+    k_head_to_q2k<F><<<rows * (k / 256), 256, 0, s>>>(
+        static_cast<const uint8_t*>(src), k, static_cast<uint8_t*>(dst));
+  });
   Chk("q2k requant");
 }
-void Rescore(hipStream_t s, const Shape& sh, const void* head,
+void Rescore(hipStream_t s, const Shape& sh, const void* head, RowFormat fmt,
              const _Float16* h, const int* ids, int rows, float* out) {
   const int total = rows * kShortlist;
   AtShape(sh, [&]<Shape S>() {
-    k_rescore<S><<<(total + 7) / 8, 256, 0, s>>>(
-        static_cast<const uint8_t*>(head), h, ids, kShortlist, total, out);
+    AtFormat(fmt, [&]<RowFormat F>() {
+      k_rescore<S, F><<<(total + 7) / 8, 256, 0, s>>>(
+          static_cast<const uint8_t*>(head), h, ids, kShortlist, total, out);
+    });
   });
   Chk("rescore");
 }
@@ -2157,7 +2199,8 @@ void Top16OfList(hipStream_t s, const float* v, const int* id, int rows,
   Chk("top16 of list");
 }
 void RescoreTable(hipStream_t s, const Shape& sh, const void* head,
-                  const _Float16* h, const TableBatch& b, float* out) {
+                  RowFormat fmt, const _Float16* h, const TableBatch& b,
+                  float* out) {
   if (b.count < 1 || b.count > kMaxSelect)
     throw std::runtime_error("dflash2: bad table batch");
   int waves = 0;
@@ -2170,8 +2213,10 @@ void RescoreTable(hipStream_t s, const Shape& sh, const void* head,
   if (waves == 0)
     return;
   AtShape(sh, [&]<Shape S>() {
-    k_rescore_table<S><<<dim3((waves + 7) / 8, b.count), 256, 0, s>>>(
-        static_cast<const uint8_t*>(head), h, b, out);
+    AtFormat(fmt, [&]<RowFormat F>() {
+      k_rescore_table<S, F><<<dim3((waves + 7) / 8, b.count), 256, 0, s>>>(
+          static_cast<const uint8_t*>(head), h, b, out);
+    });
   });
   Chk("rescore table");
 }
