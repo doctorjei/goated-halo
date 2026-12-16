@@ -895,13 +895,18 @@ struct Uploader {
     u.token_embd = CopyAsQ8_0(w.token_embd);
     const bool tied =
         w.output.format_state == nullptr && w.output.data == w.token_embd.data;
-    u.output = tied                               ? u.token_embd
-               : w.output.format_state == nullptr ? CopyAsQ8_0(w.output)
-                                                  : Projection(w.output);
-    if (!tied && w.output.format_state == nullptr &&
-        w.output.type == core::GgmlType::kQ6_K) {
+    const bool q6k_head = !tied && w.output.format_state == nullptr &&
+                          w.output.type == core::GgmlType::kQ6_K;
+    if (q6k_head) {
       u.output_q6k = Copy(w.output);
     }
+    // A Q6_K head is projected as stored (Executor::HeadQ6K); only the MTP
+    // draft step reads Q8_0 head rows (its draft tables and prefix), so
+    // without MTP output() is the Q6_K head itself.
+    u.output = tied                               ? u.token_embd
+               : q6k_head && mtp == nullptr       ? u.output_q6k
+               : w.output.format_state == nullptr ? CopyAsQ8_0(w.output)
+                                                  : Projection(w.output);
     u.hc_head = Mixer(w.hc_head);
     u.layers.reserve(w.layers.size());
     for (const auto& l : w.layers) {
