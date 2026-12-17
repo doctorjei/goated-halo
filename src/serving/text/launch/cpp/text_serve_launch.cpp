@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -384,6 +385,23 @@ std::optional<ServeResult> TextLaunch::Run() {
                                                      config_.dflash_model_path,
                                                      config_.dspark_model_path);
   }
+  // No drafter chosen: the model's own default drafter, if it names one.
+  std::string dflash_model_path = config_.dflash_model_path;
+  if (speculative_backend_.empty()) {
+    std::string warning;
+    try {
+      if (const auto drafter =
+              MetadataDefaultDrafter(config_.model, &warning)) {
+        speculative_backend_ = drafter->backend;
+        dflash_model_path = drafter->path;
+      }
+    } catch (const std::invalid_argument& exception) {
+      std::cerr << "Error: " << exception.what() << "\n";
+      return ServeResult{.exit_code = 2};
+    }
+    if (!warning.empty())
+      std::cerr << "Warning: " << warning << "\n";
+  }
   std::vector<GufoServeBytes> names;
   for (const auto& name : config_.served_model_names)
     names.push_back(ServeBytes(name));
@@ -416,7 +434,7 @@ std::optional<ServeResult> TextLaunch::Run() {
       .preserve_thinking = ServeBytes(config_.preserve_thinking),
       .reasoning_budget = config_.reasoning_budget,
       .speculative_backend = ServeBytes(speculative_backend_),
-      .dflash_model_path = ServeBytes(config_.dflash_model_path),
+      .dflash_model_path = ServeBytes(dflash_model_path),
       .dspark_model_path = ServeBytes(config_.dspark_model_path),
       .mtp_model_path = ServeBytes(config_.mtp_model_path),
       .prefill_chunk_given = config_.prefill_chunk_given,

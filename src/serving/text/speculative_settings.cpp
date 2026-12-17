@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -134,6 +135,49 @@ std::string DefaultMtpModelPathForFile(std::string_view backend,
   if (!reader)
     return mtp_model_path;
   return DefaultMtpModelPath(backend, *reader, model_path, mtp_model_path);
+}
+
+std::optional<DefaultDrafter> MetadataDefaultDrafter(
+    const std::string& model_path, std::string* warning) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(model_path, ec))
+    return std::nullopt;
+  const auto reader = core::GgufReader::OpenFile(model_path);
+  if (!reader || reader->FindMetadata(kDefaultDraftFileKey) == nullptr)
+    return std::nullopt;
+  const std::string key(kDefaultDraftFileKey);
+  const auto name = reader->GetMetadataString(kDefaultDraftFileKey);
+  if (!name)
+    throw std::invalid_argument(key + " must be a string");
+  const std::filesystem::path file{std::string(*name)};
+  if (name->empty() || *name == "." || *name == ".." ||
+      name->find_first_of(std::string_view("/\\\0", 3)) !=
+          std::string_view::npos ||
+      file.has_root_path()) {
+    throw std::invalid_argument(key + " must be a plain file name beside " +
+                                "the model, not '" + std::string(*name) + "'");
+  }
+  const auto path =
+      (std::filesystem::path(model_path).parent_path() / file).string();
+  if (!std::filesystem::is_regular_file(path, ec)) {
+    if (warning != nullptr) {
+      *warning = "the default drafter " + path + " that " + key +
+                 " names is missing; running without a drafter";
+    }
+    return std::nullopt;
+  }
+  const auto drafter = core::GgufReader::OpenFile(path);
+  if (!drafter)
+    throw std::invalid_argument("cannot read the default drafter " + path);
+  const auto architecture =
+      drafter->GetMetadataString("general.architecture").value_or("");
+  if (architecture != "dflash") {
+    throw std::invalid_argument(
+        "the default drafter " + path + " that " + key +
+        " names has general.architecture '" + std::string(architecture) +
+        "'; only a DFlash drafter ('dflash') can be a default");
+  }
+  return DefaultDrafter{.backend = "dflash2", .path = path};
 }
 
 void RequireDraftModel(std::string_view backend,

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -157,6 +158,20 @@ template<typename Options>
 void PrepareOptions(const Model& model, bool driver, Options* options) {
   constexpr bool kBench = std::is_same_v<Options, ext::TextBenchOptions>;
   options->provider_options = model.provider_options.Select(model.provider->id);
+  // No drafter chosen: the model's own default drafter, if it names one.
+  bool on_gpu = true;
+  if constexpr (!kBench)
+    on_gpu = !options->force_cpu;
+  if (options->speculative_backend.empty() && on_gpu) {
+    std::string warning;
+    if (const auto drafter =
+            server::MetadataDefaultDrafter(options->model_path, &warning)) {
+      options->speculative_backend = drafter->backend;
+      options->dflash_model_path = drafter->path;
+    }
+    if (!warning.empty())
+      std::cerr << "Warning: " << warning << "\n";
+  }
   // A checkpoint with its own MTP block drafts from itself, as under
   // `gufo serve`. Adapted requests on the runner take the same default.
   if (model.reader && (driver || options->lora.Requested()))

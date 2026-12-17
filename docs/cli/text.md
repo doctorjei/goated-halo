@@ -90,5 +90,9 @@ the same distribution.
   selects `dflash2`, else `--mtp-model` selects `mtp`. An installed model's ID
   passes its installed drafter unless you give `--speculative off`, a draft
   file, `--cpu` or `--tp-world-size 2`.
+- A model file can name its **default drafter** in
+  `general.speculative.draft_file`: a file beside the model. It drafts when you
+  give neither `--speculative` nor a draft file; `--speculative off` turns it
+  off. If the named file is missing, Gufo warns and decodes without a draft.
 - `--draft-tokens`, `--min-draft-tokens`, `--draft-policy`: deprecated and
   ignored; they will be removed. Each model sets how many tokens it proposes.

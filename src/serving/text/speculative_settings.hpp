@@ -68,6 +68,27 @@ std::string DefaultMtpModelPathForFile(std::string_view backend,
                                        const std::string& model_path,
                                        const std::string& mtp_model_path);
 
+/// The GGUF key by which a model names the drafter it runs with by default.
+inline constexpr std::string_view kDefaultDraftFileKey =
+    "general.speculative.draft_file";
+
+/// A model's own default drafter: the backend and the drafter file's path.
+struct DefaultDrafter {
+  std::string backend;
+  std::string path;
+};
+
+/// The drafter `model_path`'s GGUF names under `kDefaultDraftFileKey`, for a
+/// command that gave neither `--speculative` nor a draft model: a plain file
+/// name (no directory part, not "." or "..") beside the model file, whose
+/// `general.architecture` gives the backend ("dflash" runs as "dflash2").
+/// nullopt when the model is not a readable GGUF file or names no drafter, and
+/// when the named file is missing, after setting `warning`: the model then runs
+/// without a drafter. Throws std::invalid_argument for a malformed name or a
+/// file that is no drafter this host can default to.
+std::optional<DefaultDrafter> MetadataDefaultDrafter(
+    const std::string& model_path, std::string* warning);
+
 /// Throws std::invalid_argument when `backend` has no draft model. A provider's
 /// own drivers read the draft model from the command line, so they require it.
 void RequireDraftModel(std::string_view backend,
