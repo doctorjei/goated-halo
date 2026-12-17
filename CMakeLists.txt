@@ -503,6 +503,7 @@ add_library(gufo_core STATIC
   src/runtime/quant/ggml_gemm.cpp
   src/runtime/quant/ht4_store.cpp
   src/runtime/quant/i4r_rotation.cpp
+  src/runtime/quant/rotation_metadata.cpp
   src/formats/audio_decode/cpp/audio.cpp
 )
 target_include_directories(gufo_core PUBLIC ${CMAKE_SOURCE_DIR})
@@ -2212,6 +2213,11 @@ endfunction()
   target_link_libraries(i4r_rotation_test PRIVATE gufo_core)
   add_test(NAME i4r_rotation_test COMMAND i4r_rotation_test)
   set_tests_properties(i4r_rotation_test PROPERTIES LABELS "cpu;core;quant")
+
+  add_executable(rotation_metadata_test tests/runtime/quant/rotation_metadata_test.cpp)
+  target_link_libraries(rotation_metadata_test PRIVATE gufo_core)
+  add_test(NAME rotation_metadata_test COMMAND rotation_metadata_test)
+  set_tests_properties(rotation_metadata_test PROPERTIES LABELS "cpu;core;quant")
 
   if (TARGET gufo_qwen27b)
     add_executable(exact_token_test tests/models/qwen/exact_token_test.cpp)
