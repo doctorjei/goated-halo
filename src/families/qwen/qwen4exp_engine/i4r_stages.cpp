@@ -2,10 +2,12 @@
 
 #include <hip/hip_runtime.h>
 
+#include <array>
 #include <utility>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/ht_stages.hpp"
+#include "src/families/qwen/qwen4exp_engine/i4r_streaming.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp"
 
 namespace gufo::ext::qwen::qwen4exp {
@@ -20,8 +22,10 @@ const I4rExperts* State(const Tensor& t) {
 
 class DefaultWithI4r final : public Stages {
 public:
+  explicit DefaultWithI4r(bool streamed) : streamed_(streamed) {}
+
   [[nodiscard]] std::uint32_t Hooks() const override {
-    return kDefaultRecurrentState;
+    return kDefaultRecurrentState | (streamed_ ? kNoDecodeGraphs : 0U);
   }
 
   // The I4R128 region, then the HT4 projections' (16-byte aligned).
@@ -145,6 +149,17 @@ public:
     // epilogue to the combine; the mixer may then leave only F16 rows of x.
     const bool rotated =
         rocm::I4rRotatedSlots(ctx.n_tokens, routing.used, gate.cols());
+    // Streamed experts: the store makes this layer's routed experts readable
+    // and names each one's slab.
+    std::array<const std::uint8_t* const*, 3> tables{};
+    if (State(gate)->stream != nullptr &&
+        !State(gate)->stream->Prepare(ctx.layer.index(), routing.ids,
+                                      ctx.n_tokens, ctx.phase, ctx.stream,
+                                      &tables)) {
+      if (ctx.error != nullptr && ctx.error->empty())
+        *ctx.error = "streamed expert preparation failed";
+      return false;
+    }
     const rocm::I4rExpertArgs a{
         .gate = static_cast<const std::uint8_t*>(gate.data()),
         .up = static_cast<const std::uint8_t*>(up.data()),
@@ -180,7 +195,10 @@ public:
         .rotated_slots = rotated,
         .x_half = rotated ? static_cast<const __half*>(
                                 ctx.defaults.HalfRows(ctx, x, gate.cols()))
-                          : nullptr};
+                          : nullptr,
+        .gate_table = tables[0],
+        .up_table = tables[1],
+        .down_table = tables[2]};
     if (rocm::I4rGateUp(a, ctx.stream) && ctx.defaults.JoinSide(ctx) &&
         rocm::I4rDown(a, ctx.stream)) {
       // Rotated f16 slot rows take the default epilogue, which the following
@@ -206,6 +224,7 @@ private:
     return d != nullptr ? d->type : core::GgmlType::kI32;
   }
 
+  const bool streamed_;
   mutable HtProjections ht_;
   mutable std::size_t ht_offset_{0};
   mutable std::size_t up_counters_{0};
@@ -216,8 +235,8 @@ private:
 /// Tags and uploads I4R128 experts in front of another source.
 class I4rWeightSource final : public WeightSource {
 public:
-  explicit I4rWeightSource(std::unique_ptr<WeightSource> inner)
-      : inner_(std::move(inner)) {}
+  I4rWeightSource(std::unique_ptr<WeightSource> inner, bool stream_experts)
+      : inner_(std::move(inner)), stream_experts_(stream_experts) {}
 
   [[nodiscard]] bool Probe(const std::string& model_path) const override {
     return inner_->Probe(model_path);
@@ -227,8 +246,14 @@ public:
     return inner_->Open(model_path, mtp_path, error);
   }
   bool BindTrunk(ModelWeights* weights, std::string* error) override {
-    return inner_->BindTrunk(weights, error) &&
-           TagI4rExperts(*weights, i4r_, error);
+    if (!inner_->BindTrunk(weights, error) ||
+        !TagI4rExperts(*weights, i4r_, error))
+      return false;
+    if (stream_experts_) {
+      for (I4rExperts& s : i4r_)
+        s.streamed = true;  // trunk layers only: BindMtp tags after this
+    }
+    return true;
   }
   bool BindMtp(const Config& trunk, MtpWeights* mtp,
                std::string* error) override {
@@ -288,9 +313,27 @@ public:
     return inner_->PreferredPrefillChunk();
   }
 
+  /// StartI4rStreaming's half: the stream, given to every streamed state.
+  bool Start(const ModelWeights& weights, std::uint64_t cache_bytes,
+             std::string* error) {
+    stream_ = I4rExpertStream::Create(weights, Regions(false), error);
+    if (!stream_ || !stream_->Fit(cache_bytes)) {
+      if (error != nullptr && error->empty())
+        *error = "streamed experts: the cache could not be filled";
+      return false;
+    }
+    for (I4rExperts& s : i4r_) {
+      if (s.streamed)
+        s.stream = stream_.get();
+    }
+    return true;
+  }
+
 private:
   std::unique_ptr<WeightSource> inner_;
+  const bool stream_experts_;
   std::deque<I4rExperts> i4r_;
+  std::unique_ptr<I4rExpertStream> stream_;
 };
 
 }  // namespace
@@ -317,8 +360,19 @@ bool TagI4rLayer(const Config& c, models::qwen4exp::LayerWeights& l,
 }
 
 std::unique_ptr<WeightSource> WithI4rExperts(
-    std::unique_ptr<WeightSource> inner) {
-  return std::make_unique<I4rWeightSource>(std::move(inner));
+    std::unique_ptr<WeightSource> inner, bool stream_experts) {
+  return std::make_unique<I4rWeightSource>(std::move(inner), stream_experts);
+}
+
+bool StartI4rStreaming(WeightSource& source, const ModelWeights& weights,
+                       std::uint64_t cache_bytes, std::string* error) {
+  auto* i4r = dynamic_cast<I4rWeightSource*>(&source);
+  if (i4r == nullptr) {
+    if (error != nullptr)
+      *error = "streamed experts need the I4R weight source";
+    return false;
+  }
+  return i4r->Start(weights, cache_bytes, error);
 }
 
 bool TagI4rExperts(ModelWeights& weights, std::deque<I4rExperts>& states,
@@ -336,7 +390,12 @@ Tensor UploadI4rExperts(const TensorRef& t, UploadContext& upload) {
   void* data = nullptr;
   void* in = nullptr;
   void* out = nullptr;
-  if (!upload.Allocate(&data, blocks * 66) ||
+  if (s.streamed && t.type != core::GgmlType::kI4R7S) {
+    upload.Fail("streamed experts must be I4R7S (tools/i4r128/to_i4r7s.py)");
+    return {};
+  }
+  // Streamed experts stay in their files: only the sign vectors upload.
+  if (!(s.streamed || upload.Allocate(&data, blocks * 66)) ||
       !upload.Allocate(&in, s.in_signs.cols * 2) ||
       !upload.Allocate(&out, s.out_signs.cols * 2)) {
     upload.Fail("I4R128 expert allocation failed");
@@ -350,10 +409,12 @@ Tensor UploadI4rExperts(const TensorRef& t, UploadContext& upload) {
       upload.CopyFromRegion(s.out_signs.shard, s.out_signs.file_offset,
                             s.out_signs.cols * 2, out);
   bool ok = false;
-  if (t.type == core::GgmlType::kI4R7S) {
+  if (s.streamed) {
+    ok = signs;
+  } else if (t.type == core::GgmlType::kI4R7S) {
     // Already per-expert slabs: copied as they are.
-    ok = signs && upload.CopyFromRegion(t.shard, t.file_offset, blocks * 66,
-                                        data);
+    ok = signs &&
+         upload.CopyFromRegion(t.shard, t.file_offset, blocks * 66, data);
   } else {
     // I4R128: blocks become per-expert slabs on the device, from a staged
     // copy.
@@ -375,8 +436,8 @@ Tensor UploadI4rExperts(const TensorRef& t, UploadContext& upload) {
   return Tensor(data, t.type, t.cols, t.rows, t.experts, &s);
 }
 
-std::unique_ptr<Stages> CreateI4rStages() {
-  return std::make_unique<DefaultWithI4r>();
+std::unique_ptr<Stages> CreateI4rStages(bool streamed_experts) {
+  return std::make_unique<DefaultWithI4r>(streamed_experts);
 }
 
 }  // namespace gufo::ext::qwen::qwen4exp

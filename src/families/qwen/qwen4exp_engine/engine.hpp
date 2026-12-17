@@ -92,6 +92,11 @@ struct ModelOptions {
   /// Spend no extra memory for speed (`--low-memory`;
   /// Executor::Options::low_memory).
   bool low_memory = false;
+  /// Stream the trunk's I4R7S routed experts from their files through a
+  /// device cache of `expert_cache_bytes` (`--stream-experts`,
+  /// `--expert-cache-bytes`; i4r_streaming.hpp) instead of uploading them.
+  bool stream_experts = false;
+  std::uint64_t expert_cache_bytes = 0;
   /// The model this engine runs (required): its geometry, names and the
   /// shared defaults it overrides (model_traits.hpp). Outlives the Model.
   const ModelTraits* traits = nullptr;

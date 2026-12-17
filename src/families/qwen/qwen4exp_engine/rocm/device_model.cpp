@@ -157,7 +157,7 @@ struct Uploader {
     const qx::Tensor d = source->Upload(t, hint, context);
     if (!ok || Measuring())
       return {};
-    if (d.empty() || d.format_state() == nullptr) {
+    if (d.format_state() == nullptr) {
       Fail("weight source upload failed for " + std::string(t.name));
       return {};
     }

@@ -182,6 +182,10 @@ std::shared_ptr<Model> Model::Load(
                                " MTP supports at most seven draft tokens");
     return nullptr;
   }
+  if (options.stream_experts && options.expert_cache_bytes == 0) {
+    AssignError(error_msg, "streamed experts need --expert-cache-bytes");
+    return nullptr;
+  }
   m->options_ = options;
   if (!m->options_.dflash2_costs &&
       !(m->options_.dflash2_costs =
@@ -192,7 +196,8 @@ std::shared_ptr<Model> Model::Load(
   m->source_ = weights ? std::move(weights)
                        : ext::qwen::qwen4exp::WithI4rExperts(
                              ext::qwen::qwen4exp::CreateGgufWeightSource(
-                                 std::string(options.traits->display_name())));
+                                 std::string(options.traits->display_name())),
+                             options.stream_experts);
   m->stages_ = std::move(stages);
   m->prefill_chunk_ = m->source_->PreferredPrefillChunk();
   if (m->prefill_chunk_ == 0) {
@@ -264,8 +269,9 @@ std::shared_ptr<Model> Model::Load(
   // its deferred rollback only for those.
   if (!m->stages_) {
     const bool encoded = HasEncodedWeights(*m->weights_, m->mtp_weights_.get());
-    m->stages_ = encoded ? ext::qwen::qwen4exp::CreateI4rStages()
-                         : std::make_unique<ext::qwen::qwen4exp::Stages>();
+    m->stages_ =
+        encoded ? ext::qwen::qwen4exp::CreateI4rStages(options.stream_experts)
+                : std::make_unique<ext::qwen::qwen4exp::Stages>();
   }
   const bool dflash = !options.dflash_model_path.empty();
   std::optional<distributed::TpPartition> partition;
@@ -279,6 +285,11 @@ std::shared_ptr<Model> Model::Load(
                                          *m->source_, error_msg,
                                          partition ? &*partition : nullptr);
   if (!m->device_) {
+    return nullptr;
+  }
+  if (options.stream_experts &&
+      !ext::qwen::qwen4exp::StartI4rStreaming(
+          *m->source_, *m->weights_, options.expert_cache_bytes, error_msg)) {
     return nullptr;
   }
   if (m->mtp_weights_ && m->device_->output().format_state != nullptr) {
