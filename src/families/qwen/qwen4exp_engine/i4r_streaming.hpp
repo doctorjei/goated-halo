@@ -41,6 +41,10 @@ public:
 
   [[nodiscard]] ::gufo::expert_stream::Store& store() { return *store_; }
 
+  /// Logs the store's totals (Store::Log): route hits, reads, skipped picks,
+  /// and how many reads were direct or buffered.
+  ~I4rExpertStream();
+
 private:
   std::unique_ptr<::gufo::expert_stream::Store> store_;
 };
