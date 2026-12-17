@@ -7,11 +7,18 @@
 
 #include "src/families/qwen/config/hadamard_metadata.hpp"
 #include "src/runtime/quant/ht4_store.hpp"
+#include "src/runtime/quant/i4r_rotation.hpp"
+#include "src/runtime/quant/rotation_metadata.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
 
 using core::GgmlType;
+
+/// Keys of the rotation metadata rotation.* replaced; files carrying them
+/// need converting.
+constexpr std::string_view kLegacyRotationKeys[] = {"qwen4exp.experts.rotation",
+                                                    "qwen4exp.dense.rotation"};
 
 struct Format {
   std::uint32_t block;
@@ -60,6 +67,10 @@ struct Binder {
   /// Where HT4 tensors are decoded to f16 (null: refused).
   std::deque<std::vector<std::uint16_t>>* host{nullptr};
 
+  /// The file's rotation records, read on first use (null: refused).
+  std::optional<quant::RotationRecords> rotations{};
+  bool rotations_read{false};
+
   void Fail(const std::string& message) {
     if (ok && error != nullptr) {
       *error = message;
@@ -67,23 +78,63 @@ struct Binder {
     ok = false;
   }
 
+  /// The rotation record of tensor `name`, or null when it has none or the
+  /// file's rotation metadata is refused.
+  const quant::RotationRecord* Rotation(std::string_view name) {
+    if (!rotations_read) {
+      rotations_read = true;
+      for (const auto key : kLegacyRotationKeys) {
+        if (reader.FindMetadata(key) != nullptr) {
+          Fail("the file carries " + std::string(key) +
+               ", which Gufo no longer reads; convert it to rotation.* "
+               "metadata with the I4R7S converter");
+          return nullptr;
+        }
+      }
+      std::string why;
+      rotations = quant::ReadRotationMetadata(reader, &why);
+      if (!rotations.has_value())
+        Fail(why);
+    }
+    if (!rotations.has_value())
+      return nullptr;
+    const auto it = rotations->find(name);
+    return it == rotations->end() ? nullptr : &it->second;
+  }
+
+  /// The record of `name`, a `format` tensor, which must rotate both sides in
+  /// blocks of 128 (i4r_rotation.hpp); null on failure.
+  const quant::RotationRecord* Rotation128(const std::string& name,
+                                           std::string_view format) {
+    const auto* r = Rotation(name);
+    if (!ok)
+      return nullptr;
+    if (r == nullptr) {
+      Fail(std::string(format) + " tensor " + name +
+           " has no rotation.* record");
+      return nullptr;
+    }
+    if (r->input.block != quant::kI4rBlock ||
+        r->output.block != quant::kI4rBlock) {
+      Fail(std::string(format) + " tensor " + name +
+           " needs rotation blocks of " + std::to_string(quant::kI4rBlock) +
+           " on both sides, not input " + std::to_string(r->input.block) +
+           " and output " + std::to_string(r->output.block));
+      return nullptr;
+    }
+    return r;
+  }
+
   /// The rotation of HT4 tensor `name` (cols x rows), or null on failure.
   const EncodedDense* BindHt4State(const std::string& name, std::uint64_t cols,
                                    std::uint64_t rows) {
-    if (reader.GetMetadataString(kDenseRotationMarkerKey) !=
-        kRotationMarkerValue) {
-      Fail("HT4 tensors need " + std::string(kDenseRotationMarkerKey) + " = " +
-           std::string(kRotationMarkerValue));
+    const auto* rotation = Rotation128(name, "HT4");
+    if (rotation == nullptr)
       return nullptr;
-    }
-    constexpr std::string_view kSuffix = ".weight";
-    const std::string base = name.ends_with(kSuffix)
-                                 ? name.substr(0, name.size() - kSuffix.size())
-                                 : name;
     const auto f16 = {GgmlType::kF16};
     EncodedDense r{.type = GgmlType::kHT4,
-                   .su = Get(base + "_rot.su", cols, 1, 1, f16),
-                   .sv = Get(base + "_rot.sv", rows, 1, 1, f16)};
+                   .su = Get(rotation->input.signs, cols, 1, 1, f16),
+                   .sv = Get(rotation->output.signs, rows, 1, 1, f16)};
     if (!ok || encoded == nullptr)
       return nullptr;
     return &encoded->emplace_back(r);
@@ -115,27 +166,20 @@ struct Binder {
     std::string why;
     bool decoded = false;
     if (info.type == GgmlType::kHT4) {
-      if (reader.GetMetadataString(kDenseRotationMarkerKey) !=
-          kRotationMarkerValue) {
-        Fail("HT4 tensors need " + std::string(kDenseRotationMarkerKey) +
-             " = " + std::string(kRotationMarkerValue));
+      const auto* rotation = Rotation128(name, "HT4");
+      if (rotation == nullptr)
         return t;
-      }
-      constexpr std::string_view kSuffix = ".weight";
-      const std::string base =
-          name.ends_with(kSuffix) ? name.substr(0, name.size() - kSuffix.size())
-                                  : name;
-      const auto* su = reader.FindTensor(base + "_rot.su");
-      const auto* sv = reader.FindTensor(base + "_rot.sv");
+      const auto* su = reader.FindTensor(rotation->input.signs);
+      const auto* sv = reader.FindTensor(rotation->output.signs);
       const auto vector_ok = [](const core::GgufTensorInfo* v,
                                 std::uint64_t n) {
         return v != nullptr && v->type == GgmlType::kF16 &&
                v->dimensions.size() == 1 && v->dimensions[0] == n;
       };
       if (!vector_ok(su, cols) || !vector_ok(sv, rows)) {
-        Fail("HT4 tensor " + name + " needs f16 " + base + "_rot.su [" +
-             std::to_string(cols) + "] and " + base + "_rot.sv [" +
-             std::to_string(rows) + "]");
+        Fail("HT4 tensor " + name + " needs f16 " + rotation->input.signs +
+             " [" + std::to_string(cols) + "] and " + rotation->output.signs +
+             " [" + std::to_string(rows) + "]");
         return t;
       }
       const auto* su16 = static_cast<const std::uint16_t*>(su->data);
@@ -171,15 +215,21 @@ struct Binder {
     const std::string p = "blk." + std::to_string(il) + ".";
     if (rotated != 3)
       return Fail(p + "ffn_*_exps mix I4R128 with other formats");
-    if (reader.GetMetadataString(kRotationMarkerKey) != kRotationMarkerValue)
-      return Fail("I4R128 experts need " + std::string(kRotationMarkerKey) +
-                  " = " + std::string(kRotationMarkerValue));
+    const auto* gate = Rotation128(p + "ffn_gate_exps.weight", "I4R128");
+    const auto* up = Rotation128(p + "ffn_up_exps.weight", "I4R128");
+    const auto* down = Rotation128(p + "ffn_down_exps.weight", "I4R128");
+    if (gate == nullptr || up == nullptr || down == nullptr)
+      return;
+    // The kernels rotate the input of gate and up once.
+    if (gate->input.signs != up->input.signs)
+      return Fail(p + "ffn_gate_exps and " + p +
+                  "ffn_up_exps must share their input signs");
     const auto f16 = {GgmlType::kF16};
-    l.rotation.su_experts = Get(p + "ffn_experts_rot.su", hidden, 1, 1, f16);
-    l.rotation.sv_gate = Get(p + "ffn_gate_exps_rot.sv", ff, 1, 1, f16);
-    l.rotation.sv_up = Get(p + "ffn_up_exps_rot.sv", ff, 1, 1, f16);
-    l.rotation.su_down = Get(p + "ffn_down_exps_rot.su", ff, 1, 1, f16);
-    l.rotation.sv_down = Get(p + "ffn_down_exps_rot.sv", hidden, 1, 1, f16);
+    l.rotation.su_experts = Get(gate->input.signs, hidden, 1, 1, f16);
+    l.rotation.sv_gate = Get(gate->output.signs, ff, 1, 1, f16);
+    l.rotation.sv_up = Get(up->output.signs, ff, 1, 1, f16);
+    l.rotation.su_down = Get(down->input.signs, ff, 1, 1, f16);
+    l.rotation.sv_down = Get(down->output.signs, hidden, 1, 1, f16);
     l.rotation.rotated = ok;
   }
 
@@ -205,6 +255,14 @@ struct Binder {
            std::to_string(got_rows) + ", " + std::to_string(got_experts) +
            "], expected [" + std::to_string(cols) + ", " +
            std::to_string(rows) + ", " + std::to_string(experts) + "]");
+      return t;
+    }
+    // Only I4R128 and HT4 run rotated; any other rotated tensor would load
+    // as its rotated values.
+    if (info->type != GgmlType::kI4R128 && info->type != GgmlType::kHT4 &&
+        Rotation(name) != nullptr) {
+      Fail("tensor " + name + " has a rotation.* record, but its format " +
+           std::string(core::ToString(info->type)) + " runs unrotated");
       return t;
     }
     bool type_ok = false;
