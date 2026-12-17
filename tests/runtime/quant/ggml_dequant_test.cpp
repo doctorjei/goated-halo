@@ -329,6 +329,112 @@ void TestI4R128() {
   }
 }
 
+// I4R7S, hand-built: expert e's slab at e * S, codes row by row, then one f16
+// scale per 128 values. Each value is checked against the value the test put
+// there, and each row against DequantizeI4R128 of the same block bytes.
+void TestI4R7S() {
+  constexpr std::size_t kExperts = 2, kRows = 3, kCols = 2 * 128;
+  constexpr gufo::quant::I4r7sShape kShape{kExperts, kRows, kCols};
+  constexpr std::size_t kSlab = kRows * kCols * 33 / 64;
+  static_assert(gufo::quant::I4r7sSlabBytes(kShape) == kSlab);
+  std::vector<std::uint8_t> tensor(kExperts * kSlab);
+  std::vector<std::uint8_t> blocks;  // The same values as I4R128 blocks.
+  // Scales 0.25, 0.5, ..., 32: f16 powers of two, varying by block.
+  const auto scale_bits = [](std::size_t e, std::size_t r, std::size_t g) {
+    return static_cast<std::uint16_t>(0x3400 +
+                                      0x0400 * (((e * kRows + r) * 2 + g) % 8));
+  };
+  const auto code = [](std::size_t e, std::size_t r, std::size_t i) {
+    return static_cast<int>((e * 7 + r * 5 + i * 3 + i / 16) % 16);
+  };
+  for (std::size_t e = 0; e < kExperts; ++e) {
+    for (std::size_t r = 0; r < kRows; ++r) {
+      for (std::size_t g = 0; g < kCols / 128; ++g) {
+        std::array<std::uint8_t, 66> block{};
+        for (std::size_t b = 0; b < 64; ++b) {
+          const std::size_t i = g * 128 + b;
+          block[b] = static_cast<std::uint8_t>(code(e, r, i) |
+                                               (code(e, r, i + 64) << 4));
+          tensor[e * kSlab + r * kCols / 2 + g * 64 + b] = block[b];
+        }
+        const std::uint16_t d = scale_bits(e, r, g);
+        std::memcpy(block.data() + 64, &d, 2);
+        std::memcpy(tensor.data() + e * kSlab + kRows * kCols / 2 +
+                        2 * (r * kCols / 128 + g),
+                    &d, 2);
+        blocks.insert(blocks.end(), block.begin(), block.end());
+      }
+    }
+  }
+  std::array<float, kCols> vector{};
+  std::iota(vector.begin(), vector.end(), -100.0F);
+  for (std::size_t e = 0; e < kExperts; ++e) {
+    for (std::size_t r = 0; r < kRows; ++r) {
+      std::array<float, kCols> actual{}, reference{};
+      if (!gufo::quant::DequantizeI4R7S(tensor.data(), kShape, e, r,
+                                        actual.data())) {
+        std::cerr << "Assertion failed: I4R7S row refused\n";
+        std::exit(1);
+      }
+      gufo::quant::DequantizeI4R128(
+          blocks.data() + (e * kRows + r) * (kCols / 128) * 66,
+          reference.data(), kCols);
+      double expected_dot = 0.0;
+      for (std::size_t i = 0; i < kCols; ++i) {
+        const float d = gufo::quant::Fp16ToFloat(scale_bits(e, r, i / 128));
+        const float expected = static_cast<float>(code(e, r, i) - 8) * d;
+        ExpectNear(actual[i], expected, "I4R7S dequant value", 0.0F);
+        ExpectNear(actual[i], reference[i], "I4R7S matches I4R128", 0.0F);
+        expected_dot += static_cast<double>(expected) * vector[i];
+      }
+      ExpectNear(
+          gufo::quant::DotProductI4R7S(tensor.data(), kShape, e, r, vector),
+          static_cast<float>(expected_dot), "I4R7S dot product", 1.0e-2F);
+    }
+  }
+  // A 2-D tensor is one slab; it reads the first expert's bytes.
+  std::array<float, kCols> two_d{}, first{};
+  if (!gufo::quant::DequantizeI4R7S(tensor.data(), {1, kRows, kCols}, 0, 2,
+                                    two_d.data()) ||
+      !gufo::quant::DequantizeI4R7S(tensor.data(), kShape, 0, 2,
+                                    first.data()) ||
+      two_d != first) {
+    std::cerr << "Assertion failed: I4R7S 2-D tensor\n";
+    std::exit(1);
+  }
+  // Refusals: indexes out of range, rows not in 128-value groups.
+  std::array<float, kCols> unused{};
+  if (gufo::quant::DequantizeI4R7S(tensor.data(), kShape, kExperts, 0,
+                                   unused.data()) ||
+      gufo::quant::DequantizeI4R7S(tensor.data(), kShape, 0, kRows,
+                                   unused.data()) ||
+      gufo::quant::DequantizeI4R7S(tensor.data(), {1, 1, 192}, 0, 0,
+                                   unused.data()) ||
+      !std::isnan(gufo::quant::DotProductI4R7S(tensor.data(), kShape, 0, 0,
+                                               std::span(vector).first(128))) ||
+      gufo::quant::DequantizeRow(gufo::core::GgmlType::kI4R7S, tensor.data(),
+                                 unused.data(), 128)) {
+    std::cerr << "Assertion failed: I4R7S refusals\n";
+    std::exit(1);
+  }
+  // Sizes: the standard 128-values-per-66-bytes geometry, so the tensor is
+  // E slabs back to back (Flash-Next gate: S = 844,800).
+  constexpr auto kType = gufo::core::GgmlType::kI4R7S;
+  if (static_cast<int>(kType) != 128 ||
+      gufo::core::ToString(kType) != "I4R7S" ||
+      gufo::core::QuantizedBlockElements(kType) != 128 ||
+      gufo::core::QuantizedRowBytes(kType, 2560) != 20 * 66 ||
+      gufo::core::QuantizedRowBytes(kType, 2500) != 0 ||
+      gufo::core::EncodedSizeBytes(kType, kExperts * kRows * kCols) !=
+          tensor.size() ||
+      gufo::quant::I4r7sSlabBytes({512, 640, 2560}) != 844800 ||
+      gufo::core::EncodedSizeBytes(kType, std::size_t{512} * 640 * 2560) !=
+          512 * std::size_t{844800}) {
+    std::cerr << "Assertion failed: I4R7S sizes\n";
+    std::exit(1);
+  }
+}
+
 void TestQ5_K() {
   constexpr std::size_t kQ5Elements = 256;
   struct Q5Block {
@@ -625,6 +731,7 @@ int main() {
   TestQ8_0();
   TestQ5_K();
   TestI4R128();
+  TestI4R7S();
   TestDequantizeRowMatchesGgufPy();
   if (const char* model = std::getenv("GUFO_MTP_MODEL");
       model != nullptr && std::string_view(model).size() > 0) {
