@@ -173,6 +173,33 @@ void DequantizeI4R128(const void* src, float* dst, std::size_t k);
 float DotProductI4R128(const void* row_data, std::span<const float> vec,
                        std::size_t k);
 
+/// Shape of an I4R7S tensor: `experts` slabs (1 for a 2-D tensor) of `rows`
+/// rows of `cols` values, `cols` a multiple of 128.
+struct I4r7sShape {
+  std::size_t experts{1};
+  std::size_t rows{0};
+  std::size_t cols{0};
+};
+
+/// Bytes of one expert's I4R7S slab: the row-major codes (`cols / 2` bytes a
+/// row, I4R128's nibble order), then the rows' f16 scales, one per 128 values.
+[[nodiscard]] constexpr std::size_t I4r7sSlabBytes(I4r7sShape shape) noexcept {
+  return shape.rows * shape.cols / 2 + shape.rows * shape.cols / 64;
+}
+
+/// Row `row` of expert `expert` of the I4R7S tensor at `tensor` (its first
+/// byte), as the stored rotated values (DequantizeI4R128's); `dst` takes
+/// `shape.cols` values. False, writing nothing, for an index out of range or
+/// `cols` not a multiple of 128.
+[[nodiscard]] bool DequantizeI4R7S(const void* tensor, I4r7sShape shape,
+                                   std::size_t expert, std::size_t row,
+                                   float* dst);
+/// The dot product of that row with `vec` (`shape.cols` values), or NaN when
+/// DequantizeI4R7S would refuse.
+[[nodiscard]] float DotProductI4R7S(const void* tensor, I4r7sShape shape,
+                                    std::size_t expert, std::size_t row,
+                                    std::span<const float> vec);
+
 // The remaining GGML block formats, element for element as ggml-quants.c's
 // dequantize_row_* (Q4_0, Q4_1, Q5_0: 32 elements; Q2_K and the IQ1/IQ2/IQ3
 // formats: 256).
@@ -188,8 +215,9 @@ void DequantizeIQ1_S(const void* src, float* dst, std::size_t k);
 void DequantizeIQ1_M(const void* src, float* dst, std::size_t k);
 
 /// Dequantizes `k` elements of one row of any GGML storage type this header
-/// sizes (F32/F16/BF16 included); false for any other type or a row that is
-/// not block aligned.
+/// sizes (F32/F16/BF16 included); false for any other type, for I4R7S (its
+/// rows need the tensor's shape: DequantizeI4R7S) and for a row that is not
+/// block aligned.
 [[nodiscard]] bool DequantizeRow(core::GgmlType type, const void* src,
                                  float* dst, std::size_t k);
 
