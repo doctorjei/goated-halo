@@ -60,6 +60,7 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   engine_text.cpp
   ht_stages.cpp
   i4r_stages.cpp
+  i4r_streaming.cpp
   rocm/batch.cpp
   rocm/blaslt.cpp
   rocm/device_model.cpp
@@ -97,6 +98,7 @@ target_link_libraries(gufo_qwen_qwen4exp_engine PUBLIC
   gufo_logging
   gufo_platform
   gufo_distributed_hip
+  gufo_expert_stream_hip
   gufo_qwen_qwen4exp_engine_host
   gufo_qwen_qwen4exp_kernels
   gufo_qwen_qwen4exp_mmq

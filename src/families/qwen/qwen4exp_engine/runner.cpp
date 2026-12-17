@@ -1173,6 +1173,21 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     }
     kv_cache_type = *parsed;
   }
+  bool stream_experts = false;
+  std::uint64_t expert_cache_bytes = 0;
+  if (const auto* stream =
+          ext::FindOption<bool>(options.provider_options, "--stream-experts"))
+    stream_experts = *stream;
+  if (const auto* bytes = ext::FindOption<std::int64_t>(
+          options.provider_options, "--expert-cache-bytes")) {
+    if (*bytes <= 0) {
+      if (error)
+        *error = "--expert-cache-bytes must be positive";
+      return nullptr;
+    }
+    expert_cache_bytes = static_cast<std::uint64_t>(*bytes);
+    stream_experts = true;
+  }
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
@@ -1187,6 +1202,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .rope_scaling = rope_scaling,
           .kv_cache_type = kv_cache_type,
           .low_memory = low_memory,
+          .stream_experts = stream_experts,
+          .expert_cache_bytes = expert_cache_bytes,
           .traits = &traits,
           .ops = &ops,
           .tp_communicator = std::move(tp_communicator),
