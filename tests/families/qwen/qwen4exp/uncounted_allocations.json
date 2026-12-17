@@ -113,6 +113,12 @@
         1,
         "freed before the function returns"
       ]
+    },
+    "i4r_streaming.cpp": {
+      "Create": [
+        2,
+        "a fixed table of the load, far below the runtime's share"
+      ]
     }
   }
 }

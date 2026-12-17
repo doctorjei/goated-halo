@@ -107,7 +107,10 @@ public:
   /// one, also when it failed), once every region read it queued has
   /// landed: a source may free its upload staging.
   virtual void UploadDone(bool measuring) { (void)measuring; }
-  /// Uploads a tensor with format_state; GGUF tensors never reach it.
+  /// Uploads a tensor with format_state; GGUF tensors never reach it. The
+  /// result carries a format_state; its data may be null when the payload
+  /// stays off the device (streamed experts), the state then naming where
+  /// it is. Failures call UploadContext::Fail.
   virtual Tensor Upload(const TensorRef& tensor, const UploadHint& hint,
                         UploadContext& upload) {
     (void)tensor;
