@@ -53,6 +53,11 @@ std::unique_ptr<I4rExpertStream> I4rExpertStream::Create(
   return s;
 }
 
+I4rExpertStream::~I4rExpertStream() {
+  if (store_)
+    store_->Log();
+}
+
 bool I4rExpertStream::Fit(std::uint64_t cache_bytes) {
   return store_->Fit(cache_bytes);
 }
