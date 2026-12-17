@@ -150,6 +150,12 @@ add_test(NAME hip_ccache_device_test
   WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
 set_tests_properties(hip_ccache_device_test PROPERTIES LABELS "cpu;repository" TIMEOUT 30)
 
+add_test(NAME i4r7s_convert_test
+  COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/i4r7s_convert_test.py
+  WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
+set_tests_properties(i4r7s_convert_test PROPERTIES LABELS "cpu;quant" TIMEOUT 60)
+
 add_test(NAME prune_caches_test
   COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/prune_caches_test.py
