@@ -123,7 +123,8 @@ void ExpectBindError(const ExpertFile& f, std::string_view needle,
 
 void TestBind() {
   Expect(BindExperts({}).empty(), "rotation.* records bind");
-  ExpectBindError({}, "mix I4R128 with other formats", "mixed formats", true);
+  ExpectBindError({}, "mix I4R128 or I4R7S with other formats", "mixed formats",
+                  true);
   ExpectBindError({.records = false, .legacy = true}, "I4R7S converter",
                   "legacy key only");
   ExpectBindError({.legacy = true}, "I4R7S converter",

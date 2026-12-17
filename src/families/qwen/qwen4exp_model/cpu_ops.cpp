@@ -80,6 +80,12 @@ void DequantizeRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
     case GgmlType::kI4R128:
       gufo::quant::DequantizeI4R128(src, out, k);
       break;
+    case GgmlType::kI4R7S:
+      // Rows sit in the expert's slab, not at row * RowBytes.
+      if (!gufo::quant::DequantizeI4R7S(t.Expert(e), {1, t.rows, t.cols}, 0,
+                                        row, out))
+        std::memset(out, 0, k * sizeof(float));
+      break;
     default:
       std::memset(out, 0, k * sizeof(float));
       break;

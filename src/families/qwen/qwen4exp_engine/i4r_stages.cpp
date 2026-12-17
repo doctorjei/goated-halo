@@ -344,18 +344,28 @@ Tensor UploadI4rExperts(const TensorRef& t, UploadContext& upload) {
   }
   if (upload.Measuring())
     return {};
-  // Codes and scales are separated on the device, from a staged copy.
-  void* staged = nullptr;
-  const bool ok =
-      hipMalloc(&staged, blocks * 66) == hipSuccess &&
+  const bool signs =
       upload.CopyFromRegion(s.in_signs.shard, s.in_signs.file_offset,
                             s.in_signs.cols * 2, in) &&
       upload.CopyFromRegion(s.out_signs.shard, s.out_signs.file_offset,
-                            s.out_signs.cols * 2, out) &&
-      upload.CopyFromRegion(t.shard, t.file_offset, blocks * 66, staged) &&
-      upload.Finish() && rocm::I4rRepack(staged, data, blocks, nullptr) &&
-      hipDeviceSynchronize() == hipSuccess;
-  (void)hipFree(staged);
+                            s.out_signs.cols * 2, out);
+  bool ok = false;
+  if (t.type == core::GgmlType::kI4R7S) {
+    // Already per-expert slabs: copied as they are.
+    ok = signs && upload.CopyFromRegion(t.shard, t.file_offset, blocks * 66,
+                                        data);
+  } else {
+    // I4R128: blocks become per-expert slabs on the device, from a staged
+    // copy.
+    void* staged = nullptr;
+    ok = signs && hipMalloc(&staged, blocks * 66) == hipSuccess &&
+         upload.CopyFromRegion(t.shard, t.file_offset, blocks * 66, staged) &&
+         upload.Finish() &&
+         rocm::I4rRepack(staged, data, blocks, t.rows * (t.cols / 128),
+                         nullptr) &&
+         hipDeviceSynchronize() == hipSuccess;
+    (void)hipFree(staged);
+  }
   if (!ok) {
     upload.Fail("I4R128 expert upload failed");
     return {};

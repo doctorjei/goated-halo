@@ -47,6 +47,7 @@ struct Format {
     case GgmlType::kQ6_K:
       return {256, 210};
     case GgmlType::kI4R128:
+    case GgmlType::kI4R7S:
       return {128, 66};
     case GgmlType::kHT4:
       return {128, 64};
@@ -207,14 +208,17 @@ struct Binder {
   /// Binds the sign vectors of layer `il` when its experts are I4R128.
   void BindRotation(std::uint32_t il, std::uint64_t hidden, std::uint64_t ff,
                     LayerWeights& l) {
-    const int rotated = (l.ffn_gate_exps.type == GgmlType::kI4R128) +
-                        (l.ffn_up_exps.type == GgmlType::kI4R128) +
-                        (l.ffn_down_exps.type == GgmlType::kI4R128);
+    const auto i4r = [](GgmlType t) {
+      return t == GgmlType::kI4R128 || t == GgmlType::kI4R7S;
+    };
+    const int rotated = i4r(l.ffn_gate_exps.type) + i4r(l.ffn_up_exps.type) +
+                        i4r(l.ffn_down_exps.type);
     if (rotated == 0)
       return;
     const std::string p = "blk." + std::to_string(il) + ".";
-    if (rotated != 3)
-      return Fail(p + "ffn_*_exps mix I4R128 with other formats");
+    if (rotated != 3 || l.ffn_up_exps.type != l.ffn_gate_exps.type ||
+        l.ffn_down_exps.type != l.ffn_gate_exps.type)
+      return Fail(p + "ffn_*_exps mix I4R128 or I4R7S with other formats");
     const auto* gate = Rotation128(p + "ffn_gate_exps.weight", "I4R128");
     const auto* up = Rotation128(p + "ffn_up_exps.weight", "I4R128");
     const auto* down = Rotation128(p + "ffn_down_exps.weight", "I4R128");
@@ -259,8 +263,8 @@ struct Binder {
     }
     // Only I4R128 and HT4 run rotated; any other rotated tensor would load
     // as its rotated values.
-    if (info->type != GgmlType::kI4R128 && info->type != GgmlType::kHT4 &&
-        Rotation(name) != nullptr) {
+    if (info->type != GgmlType::kI4R128 && info->type != GgmlType::kI4R7S &&
+        info->type != GgmlType::kHT4 && Rotation(name) != nullptr) {
       Fail("tensor " + name + " has a rotation.* record, but its format " +
            std::string(core::ToString(info->type)) + " runs unrotated");
       return t;
@@ -374,9 +378,9 @@ struct Binder {
                          GgmlType::kHT4};
     // BF16 routed experts (UD-Q8_K_XL ships them in its MTP block) are
     // re-encoded as Q8_0 at upload, in any layer.
-    const auto experts = {GgmlType::kQ4_K,  GgmlType::kQ5_K, GgmlType::kQ6_K,
-                          GgmlType::kQ5_1,  GgmlType::kQ8_0, GgmlType::kBF16,
-                          GgmlType::kI4R128};
+    const auto experts = {GgmlType::kQ4_K,   GgmlType::kQ5_K, GgmlType::kQ6_K,
+                          GgmlType::kQ5_1,   GgmlType::kQ8_0, GgmlType::kBF16,
+                          GgmlType::kI4R128, GgmlType::kI4R7S};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -601,7 +605,9 @@ TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0, std::uint64_t n,
                     std::deque<EncodedDense>* states) {
   constexpr std::uint64_t kHt4Band = 128;
   const bool ht4 = whole.type == GgmlType::kHT4;
-  if (whole.experts != 1 || row0 > whole.rows || n > whole.rows - row0 ||
+  // An I4R7S tensor keeps all scales after all codes: rows aren't contiguous.
+  if (whole.experts != 1 || whole.type == GgmlType::kI4R7S ||
+      row0 > whole.rows || n > whole.rows - row0 ||
       (ht4 && (row0 % kHt4Band != 0 || n % kHt4Band != 0)))
     return TensorRef{};
   TensorRef t = whole;

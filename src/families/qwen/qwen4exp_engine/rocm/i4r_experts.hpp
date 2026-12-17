@@ -11,12 +11,13 @@ namespace gufo::models::qwen4exp::rocm {
 
 /// I4R128 routed experts (i4r_rotation.hpp) for a batch of tokens: one launch
 /// for gate and up of every selected expert, one for down with the weighted
-/// combine and the gated shared expert. Expert weights are in the layout
-/// I4rRepack writes. Ids and weights are read on the device.
+/// combine and the gated shared expert. Each expert is an I4R7S slab (its
+/// rows' codes, then their f16 scales), as I4R7S files hold them and
+/// I4rRepack makes from I4R128. Ids and weights are read on the device.
 struct I4rExpertArgs {
-  const std::uint8_t* gate;  ///< [n_experts][ff][hidden], repacked
-  const std::uint8_t* up;    ///< [n_experts][ff][hidden], repacked
-  const std::uint8_t* down;  ///< [n_experts][hidden][ff], repacked
+  const std::uint8_t* gate;  ///< [n_experts] slabs of [ff][hidden]
+  const std::uint8_t* up;    ///< [n_experts] slabs of [ff][hidden]
+  const std::uint8_t* down;  ///< [n_experts] slabs of [hidden][ff]
   std::uint32_t n_experts;
   const __half* su_experts;  ///< [hidden]
   const __half* sv_gate;     ///< [ff]
@@ -55,6 +56,11 @@ struct I4rExpertArgs {
   /// rotation reads it instead of x (whose F32 rows the mixer may skip when
   /// the epilogue is deferred).
   const __half* x_half{nullptr};
+  /// Streamed experts (expert_stream::Store): device [n_experts] tables of
+  /// each expert's slab; null: expert e's slab is at base + e * slab bytes.
+  const std::uint8_t* const* gate_table{nullptr};
+  const std::uint8_t* const* up_table{nullptr};
+  const std::uint8_t* const* down_table{nullptr};
 };
 
 /// Batches wider than verify take the prompt-pass kernels.
@@ -78,10 +84,11 @@ struct I4rExpertArgs {
 [[nodiscard]] bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream);
 /// Reads gate_part and shared_out; writes out.
 [[nodiscard]] bool I4rDown(const I4rExpertArgs& a, hipStream_t stream);
-/// Moves the codes of n_blocks GGUF blocks (66 bytes) to the front of dst and
-/// their scales behind them. src and dst do not overlap.
+/// Turns n_blocks I4R128 blocks (66 bytes) into I4R7S slabs: each run of
+/// blocks_per_expert blocks becomes that expert's codes then its scales.
+/// src and dst do not overlap.
 [[nodiscard]] bool I4rRepack(const void* src, void* dst, std::size_t n_blocks,
-                             hipStream_t stream);
+                             std::size_t blocks_per_expert, hipStream_t stream);
 
 }  // namespace gufo::models::qwen4exp::rocm
 
