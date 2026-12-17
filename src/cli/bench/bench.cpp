@@ -89,6 +89,23 @@ std::optional<BenchOptions> CheckBenchCommandLine(BenchCommandLine line,
   if (!line.speculative_given) {
     opt.speculative_backend = server::ImpliedSpeculativeBackend(
         opt.dflash_model_path, opt.dspark_model_path);
+    // No drafter chosen: the model's own default drafter, if it names one.
+    if (opt.speculative_backend.empty() && opt.mtp_model_path.empty()) {
+      std::string warning;
+      try {
+        if (const auto drafter =
+                server::MetadataDefaultDrafter(opt.model_path, &warning)) {
+          opt.speculative_backend = drafter->backend;
+          opt.dflash_model_path = drafter->path;
+        }
+      } catch (const std::invalid_argument& exception) {
+        if (error_msg)
+          *error_msg = exception.what();
+        return std::nullopt;
+      }
+      if (!warning.empty())
+        std::cerr << "Warning: " << warning << "\n";
+    }
   }
   try {
     (void)server::SpeculativeConfigFor(

@@ -441,9 +441,26 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
 
   TextSpeculativeConfig speculative_config;
   std::string speculative_backend = config.speculative_backend;
+  std::string dflash_model_path = config.dflash_model_path;
   if (speculative_backend.empty()) {
     speculative_backend = ImpliedSpeculativeBackend(config.dflash_model_path,
                                                     config.dspark_model_path);
+    // No drafter chosen: the model's own default drafter, if it names one.
+    if (speculative_backend.empty() && config.mtp_model_path.empty()) {
+      std::string warning;
+      try {
+        if (const auto drafter =
+                MetadataDefaultDrafter(config.model, &warning)) {
+          speculative_backend = drafter->backend;
+          dflash_model_path = drafter->path;
+        }
+      } catch (const std::invalid_argument& exception) {
+        std::cerr << "Error: " << exception.what() << "\n";
+        return ServeResult{.exit_code = 2};
+      }
+      if (!warning.empty())
+        std::cerr << "Warning: " << warning << "\n";
+    }
   }
   if (speculative_backend.empty() || speculative_backend == "off") {
     speculative_config.backend = TextSpeculativeBackend::kDisabled;
@@ -469,7 +486,7 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
           ? config.dspark_model_path
       : speculative_config.backend == TextSpeculativeBackend::kMtp
           ? config.mtp_model_path
-          : config.dflash_model_path;
+          : dflash_model_path;
   if (config.model.empty()) {
     std::cerr << "Error: --model <PATH> is required\n";
     return ServeResult{.exit_code = 2};

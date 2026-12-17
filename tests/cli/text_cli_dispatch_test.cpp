@@ -36,6 +36,7 @@ std::size_t dispatched_min_draft_tokens = 0;
 std::string dispatched_draft_policy;
 std::string dispatched_backend;
 std::string dispatched_mtp_model;
+std::string dispatched_dflash_model;
 bool invalid_defaults = false;
 // What the runner-only providers' factories last received and answered.
 int runner_created = 0;
@@ -80,6 +81,7 @@ int Dispatch(std::string_view command, const gufo::core::GgufReader& reader,
   dispatched_draft_policy = driver_options.draft_policy;
   dispatched_backend = driver_options.speculative_backend;
   dispatched_mtp_model = driver_options.mtp_model_path;
+  dispatched_dflash_model = driver_options.dflash_model_path;
   const std::string_view architecture =
       reader.GetMetadataString("general.architecture").value_or("");
   if (architecture != "test-text" && architecture != "other-text" &&
@@ -794,6 +796,124 @@ bool CheckBuiltInMtpHead(std::string_view command) {
   return missing_ok;
 }
 
+// A model's GGUF may name its default drafter (general.speculative.draft_file):
+// a plain file name beside the model whose general.architecture gives the
+// backend. A missing file only warns, so the model runs without a drafter; a
+// malformed name or a file that is no DFlash drafter is an error.
+bool CheckMetadataDefaultDrafter() {
+  const auto root =
+      std::filesystem::temp_directory_path() /
+      ("gufo-text-dispatch-" + std::to_string(gufo::platform::ProcessId()) +
+       "-default-drafter");
+  std::filesystem::create_directories(root);
+  const auto write =
+      [](const std::filesystem::path& path, std::string_view architecture,
+         std::optional<std::string> draft_file, bool numeric_key = false) {
+        gufo::test_fixture::GgufBuilder builder;
+        builder.AddMetadataString("general.architecture",
+                                  std::string(architecture));
+        if (numeric_key)
+          builder.AddMetadataUint32(
+              std::string(gufo::server::kDefaultDraftFileKey), 1);
+        else if (draft_file)
+          builder.AddMetadataString(
+              std::string(gufo::server::kDefaultDraftFileKey), *draft_file);
+        const auto bytes = builder.Build(4096);
+        std::ofstream file(path, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        return static_cast<bool>(file);
+      };
+  using gufo::server::MetadataDefaultDrafter;
+  const auto model = (root / "model.gguf").string();
+  const auto drafter = (root / "drafter.gguf").string();
+  const auto throws = [&](const std::string& path) {
+    try {
+      std::string warning;
+      (void)MetadataDefaultDrafter(path, &warning);
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  std::string warning;
+  bool ok = write(model, "test-text", "drafter.gguf") &&
+            write(drafter, "dflash", std::nullopt);
+  const auto found =
+      ok ? MetadataDefaultDrafter(model, &warning) : std::nullopt;
+  ok = ok && found && found->backend == "dflash2" && found->path == drafter &&
+       warning.empty();
+  // No key, or no readable GGUF: no default and no warning.
+  const auto plain = (root / "plain.gguf").string();
+  ok = ok && write(plain, "test-text", std::nullopt) &&
+       !MetadataDefaultDrafter(plain, &warning) && warning.empty() &&
+       !MetadataDefaultDrafter(root.string(), &warning) &&
+       !MetadataDefaultDrafter((root / "none.gguf").string(), &warning) &&
+       warning.empty();
+  // A missing named file warns and leaves the model without a drafter.
+  const auto orphan = (root / "orphan.gguf").string();
+  ok = ok && write(orphan, "test-text", "gone.gguf") &&
+       !MetadataDefaultDrafter(orphan, &warning) && !warning.empty();
+  // Refusals: a path, "..", a non-string key, a file that is no DFlash drafter.
+  const auto bad = (root / "bad.gguf").string();
+  const auto other = (root / "other.gguf").string();
+  ok = ok && write(bad, "test-text", "../drafter.gguf") && throws(bad) &&
+       write(bad, "test-text", "..") && throws(bad) &&
+       write(bad, "test-text", "sub/drafter.gguf") && throws(bad) &&
+       write(bad, "test-text", std::nullopt, true) && throws(bad) &&
+       write(other, "test-text", std::nullopt) &&
+       write(bad, "test-text", "other.gguf") && throws(bad);
+  std::filesystem::remove_all(root);
+  if (!ok)
+    std::cerr << "FAIL: a model's default drafter must come from "
+                 "general.speculative.draft_file beside it\n";
+  return ok;
+}
+
+// `gufo prompt` and `gufo bench` draft with the model's default drafter only
+// when no drafter was chosen: --speculative (off included) and any draft model
+// option win.
+bool CheckDefaultDrafterDispatch(std::string_view command) {
+  const auto root =
+      std::filesystem::temp_directory_path() /
+      ("gufo-text-dispatch-" + std::to_string(gufo::platform::ProcessId()) +
+       "-default-drafter-" + std::string(command));
+  std::filesystem::create_directories(root);
+  const auto write = [](const std::filesystem::path& path,
+                        std::string_view architecture, bool key) {
+    gufo::test_fixture::GgufBuilder builder;
+    builder.AddMetadataString("general.architecture",
+                              std::string(architecture));
+    if (key)
+      builder.AddMetadataString(std::string(gufo::server::kDefaultDraftFileKey),
+                                "drafter.gguf");
+    const auto bytes = builder.Build(4096);
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    return static_cast<bool>(file);
+  };
+  const auto model = (root / "model.gguf").string();
+  const auto drafter = (root / "drafter.gguf").string();
+  const auto dispatches = [&](std::vector<const char*> flags,
+                              std::string_view backend,
+                              std::string_view dflash) {
+    dispatched_backend = "unset";
+    dispatched_dflash_model = "unset";
+    return Run(command, model, flags) == 42 && dispatched_backend == backend &&
+           dispatched_dflash_model == dflash;
+  };
+  const bool ok =
+      write(model, "test-text", true) && write(drafter, "dflash", false) &&
+      dispatches({}, "dflash2", drafter) &&
+      dispatches({"--speculative", "off"}, "", "") &&
+      dispatches({"--dflash-model", "mine.gguf"}, "dflash2", "mine.gguf");
+  std::filesystem::remove_all(root);
+  if (!ok)
+    Fail(command,
+         "the model's default drafter applies only when no drafter "
+         "was chosen");
+  return ok;
+}
+
 // `gufo serve` takes the same default from a model path: a GGUF with the MTP
 // block drafts from itself, an explicit --mtp-model wins, and a GGUF without
 // the block, a directory or a missing file keep the given path.
@@ -1295,6 +1415,7 @@ int main(int argc, char** argv) {
       CheckSpeculativeDefaults(command, model, other_path.string()) &&
       CheckHelp(command) && CheckSpeculativeConfig() &&
       CheckBuiltInMtpHead(command) && CheckServeMtpDefault() &&
+      CheckMetadataDefaultDrafter() && CheckDefaultDrafterDispatch(command) &&
       CheckRunnerSpeculative(command, runner_path.string()) &&
       CheckMissingDraftModel(command, model,
                              {{runner_path.string(), false},
