@@ -157,18 +157,23 @@ __device__ __forceinline__ int ExpertMembers(const std::int32_t* ids, int slot,
   return count;
 }
 
-// Codes then scales of row `row` of expert `expert` in a repacked tensor.
+// Codes then scales of row `row` of expert `expert`. Each expert is one
+// slab (I4R7S): its rows' codes, then its rows' f16 scales. The slab is at
+// table[expert] when the experts are streamed, else at expert * slab bytes.
 template<int NB>
 struct Row {
   const std::uint8_t* codes;
   const __half* scales;
-  __device__ Row(const std::uint8_t* base, std::uint32_t n_experts,
+  __device__ Row(const std::uint8_t* base, const std::uint8_t* const* table,
                  std::uint32_t rows, int expert, int row) {
-    const std::size_t r = static_cast<std::size_t>(expert) * rows + row;
-    codes = base + r * NB * 64;
-    scales = reinterpret_cast<const __half*>(base + std::size_t{n_experts} *
-                                                        rows * NB * 64) +
-             r * NB;
+    const std::uint8_t* slab =
+        table != nullptr
+            ? table[expert]
+            : base + static_cast<std::size_t>(expert) * rows * NB * 66;
+    codes = slab + static_cast<std::size_t>(row) * NB * 64;
+    scales =
+        reinterpret_cast<const __half*>(slab + std::size_t{rows} * NB * 64) +
+        static_cast<std::size_t>(row) * NB;
   }
 };
 
@@ -202,7 +207,8 @@ __global__ __launch_bounds__(kThreads) void GateUpKernel(I4rExpertArgs a) {
   const int tid = threadIdx.x, q = tid & 3;
   const int wave = tid / kWave, lane = tid & (kWave - 1);
   const int row = tile * 128 + half * 64 + (tid >> 2);
-  const Row<NB> w(up ? a.up : a.gate, a.n_experts, a.ff, a.ids[slot], row);
+  const Row<NB> w(up ? a.up : a.gate, up ? a.up_table : a.gate_table, a.ff,
+                  a.ids[slot], row);
   u32x4 c[NB];
 #pragma unroll
   for (int b = 0; b < NB; ++b)
@@ -316,7 +322,7 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
     return;
   const int tid = threadIdx.x, q = tid & 3;
   const int row = tile * 128 + half * 64 + (tid >> 2);
-  const Row<NB> w(a.down, a.n_experts, a.hidden, a.ids[slot], row);
+  const Row<NB> w(a.down, a.down_table, a.hidden, a.ids[slot], row);
   u32x4 c[NB];
 #pragma unroll
   for (int b = 0; b < NB; ++b)
@@ -354,16 +360,20 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
   }
 }
 
+// I4R128 blocks to I4R7S slabs: expert e's blocks (per_expert of them, row
+// by row) become its codes then its scales at e * per_expert * 66.
 __global__ void RepackKernel(const std::uint8_t* __restrict__ src,
                              std::uint8_t* __restrict__ dst,
-                             std::size_t n_blocks) {
+                             std::size_t n_blocks, std::size_t per_expert) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n_blocks)
     return;
+  const std::size_t e = i / per_expert, j = i % per_expert;
+  std::uint8_t* slab = dst + e * per_expert * 66;
   for (int k = 0; k < 64; ++k)
-    dst[i * 64 + k] = src[i * 66 + k];
-  dst[n_blocks * 64 + i * 2] = src[i * 66 + 64];
-  dst[n_blocks * 64 + i * 2 + 1] = src[i * 66 + 65];
+    slab[j * 64 + k] = src[i * 66 + k];
+  slab[per_expert * 64 + j * 2] = src[i * 66 + 64];
+  slab[per_expert * 64 + j * 2 + 1] = src[i * 66 + 65];
 }
 
 // Prompt passes: the slots are grouped by expert on the device, and each
@@ -600,7 +610,8 @@ __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
     const int r = (2 * wave + i) * 16 + (lane & 15);
-    const Row<NB> w(r < 128 ? a.gate : a.up, a.n_experts, a.ff, it.expert,
+    const Row<NB> w(r < 128 ? a.gate : a.up,
+                    r < 128 ? a.gate_table : a.up_table, a.ff, it.expert,
                     tile * 128 + (r & 127));
     rows.codes[i] = w.codes;
     rows.scales[i] = w.scales;
@@ -689,7 +700,7 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
   Rows rows;
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
-    const Row<NB> w(a.down, a.n_experts, a.hidden, it.expert,
+    const Row<NB> w(a.down, a.down_table, a.hidden, it.expert,
                     tile * kTileRows + (2 * wave + i) * 16 + (lane & 15));
     rows.codes[i] = w.codes;
     rows.scales[i] = w.scales;
@@ -967,12 +978,14 @@ bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
 }
 
 bool I4rRepack(const void* src, void* dst, std::size_t n_blocks,
-               hipStream_t stream) {
+               std::size_t blocks_per_expert, hipStream_t stream) {
   if (n_blocks == 0)
     return true;
+  if (blocks_per_expert == 0 || n_blocks % blocks_per_expert != 0)
+    return false;
   RepackKernel<<<(n_blocks + 255) / 256, 256, 0, stream>>>(
       static_cast<const std::uint8_t*>(src), static_cast<std::uint8_t*>(dst),
-      n_blocks);
+      n_blocks, blocks_per_expert);
   return hipGetLastError() == hipSuccess;
 }
 

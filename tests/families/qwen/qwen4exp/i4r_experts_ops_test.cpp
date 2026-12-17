@@ -68,7 +68,8 @@ Experts Make(std::uint32_t rows, std::uint32_t cols, std::uint32_t seed) {
   }
   const auto* staged = Device(gguf);
   Expect(hipMalloc(&e.device, gguf.size()) == hipSuccess, "hipMalloc");
-  Expect(rocm::I4rRepack(staged, e.device, gguf.size() / 66, nullptr) &&
+  Expect(rocm::I4rRepack(staged, e.device, gguf.size() / 66,
+                         std::size_t{rows} * (cols / 128), nullptr) &&
              hipDeviceSynchronize() == hipSuccess,
          "repack");
   return e;
