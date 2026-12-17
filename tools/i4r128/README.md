@@ -23,3 +23,16 @@ python3 tools/i4r128/quantize.py \
   leave an MTP layer out); `--jobs` sets the worker processes.
 - Needs Python 3 and numpy. Checks: `test_i4r128.py` (format, rotation,
   scale search) and `test_quantize.py` (a synthetic GGUF end to end).
+
+## Converting to I4R7S
+
+`to_i4r7s.py` rewrites an I4R128 file, or one shard of a split set, as I4R7S
+(`docs/internal/models/qwen3.8-flash-next/I4R7S.md`): the same values in
+per-expert slabs, `general.alignment` 4096, and `rotation.*` metadata in place
+of `qwen4exp.experts.rotation` and `qwen4exp.dense.rotation`. It writes
+`OUT.partial`, verifies it by re-reading and renames it. Needs Python 3 only;
+checks: `tests/tools/i4r7s_convert_test.py`.
+
+```sh
+python3 tools/i4r128/to_i4r7s.py model-i4r128.gguf model-i4r7s.gguf
+```
