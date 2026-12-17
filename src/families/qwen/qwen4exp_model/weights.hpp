@@ -91,7 +91,9 @@ struct HcMixer {
 };
 
 /// Sign vectors of a layer whose experts are I4R128 (i4r_rotation.hpp); gate
-/// and up share su_experts.
+/// and up share su_experts. I4R128 experts and HT4 tensors take their signs
+/// from the file's rotation.* records (rotation_metadata.hpp): both sides,
+/// block 128, signs in f16 tensors.
 struct LayerRotation {
   bool rotated{false};
   TensorRef su_experts;  ///< [hidden]
@@ -101,15 +103,6 @@ struct LayerRotation {
   TensorRef sv_down;     ///< [hidden]
 };
 
-/// Metadata every file with I4R128 experts carries.
-inline constexpr std::string_view kRotationMarkerKey =
-    "qwen4exp.experts.rotation";
-inline constexpr std::string_view kRotationMarkerValue = "hadamard128";
-/// Metadata every file with HT4 dense matrices carries (same value). Each HT4
-/// tensor `X.weight` has its f16 vectors `X_rot.su` (cols) and `X_rot.sv`
-/// (rows).
-inline constexpr std::string_view kDenseRotationMarkerKey =
-    "qwen4exp.dense.rotation";
 /// Names the GGUF file, beside the model, that holds the n-gram table
 /// (per_layer_token_embd.weight) instead of the model, so model variants
 /// can share one copy of the table. The value is a plain file name: no
