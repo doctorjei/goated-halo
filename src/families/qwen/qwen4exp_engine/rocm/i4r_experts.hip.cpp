@@ -989,4 +989,69 @@ bool I4rRepack(const void* src, void* dst, std::size_t n_blocks,
   return hipGetLastError() == hipSuccess;
 }
 
+namespace {
+
+/// One wave per token: the experts ranked [skip, skip + count) by router
+/// logit (lowest index first on ties), -1 past the experts.
+template<unsigned MaxExperts>
+__global__ void RouterNearMissKernel(const float* logits, std::uint32_t stride,
+                                     std::uint32_t n_experts,
+                                     std::uint32_t skip, std::uint32_t count,
+                                     std::int32_t* out) {
+  constexpr unsigned Items = MaxExperts / 32;
+  constexpr unsigned kNone = 0xffffffffu;
+  const float* src = logits + static_cast<std::size_t>(blockIdx.x) * stride;
+  // Logits are finite; taken experts and the padding become -inf.
+  float values[Items];
+#pragma unroll
+  for (unsigned j = 0; j < Items; ++j) {
+    const unsigned e = threadIdx.x + j * 32;
+    values[j] = e < n_experts ? src[e] : -INFINITY;
+  }
+  for (unsigned slot = 0; slot < skip + count; ++slot) {
+    float best = -INFINITY;
+    unsigned index = kNone;
+#pragma unroll
+    for (unsigned j = 0; j < Items; ++j) {
+      if (values[j] > best) {
+        best = values[j];
+        index = threadIdx.x + j * 32;
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float other = __shfl_xor(best, offset, 32);
+      const unsigned oi = __shfl_xor(index, offset, 32);
+      if (other > best || (other == best && oi < index)) {
+        best = other;
+        index = oi;
+      }
+    }
+    if (slot >= skip && threadIdx.x == 0)
+      out[blockIdx.x * count + (slot - skip)] =
+          index < n_experts ? static_cast<std::int32_t>(index) : -1;
+#pragma unroll
+    for (unsigned j = 0; j < Items; ++j)
+      if (threadIdx.x + j * 32 == index)
+        values[j] = -INFINITY;
+  }
+}
+
+}  // namespace
+
+bool RouterNearMisses(const float* logits, std::uint32_t stride,
+                      std::uint32_t n_tokens, std::uint32_t n_experts,
+                      std::uint32_t skip, std::uint32_t count,
+                      std::int32_t* out, hipStream_t stream) {
+  if (n_experts > 1024 || n_tokens == 0)
+    return false;
+  if (n_experts <= 512)
+    hipLaunchKernelGGL((RouterNearMissKernel<512>), dim3(n_tokens), dim3(32), 0,
+                       stream, logits, stride, n_experts, skip, count, out);
+  else
+    hipLaunchKernelGGL((RouterNearMissKernel<1024>), dim3(n_tokens), dim3(32),
+                       0, stream, logits, stride, n_experts, skip, count, out);
+  return hipGetLastError() == hipSuccess;
+}
+
 }  // namespace gufo::models::qwen4exp::rocm

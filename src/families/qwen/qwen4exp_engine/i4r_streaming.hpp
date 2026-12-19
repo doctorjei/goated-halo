@@ -35,9 +35,14 @@ public:
   /// device `ids` ([n_tokens][used]); `tables` takes the gate, up and down
   /// device tables of every expert's slab, valid until the next call. Work
   /// queued on `stream` afterwards sees them.
+  /// `router` (device [n_tokens][router_stride] logits, experts first):
+  /// passes of at most kRankedRows rows also hand the store each row's
+  /// router ranks top_k+1 .. 2 top_k (route_width = 2 top_k), which only
+  /// refresh those experts' eviction ages.
   bool Prepare(std::uint32_t layer, const std::int32_t* ids,
-               std::uint32_t n_tokens, Phase phase, hipStream_t stream,
-               std::array<const std::uint8_t* const*, 3>* tables);
+               std::uint32_t n_tokens, hipStream_t stream,
+               std::array<const std::uint8_t* const*, 3>* tables,
+               const float* router = nullptr, std::uint32_t router_stride = 0);
 
   [[nodiscard]] ::gufo::expert_stream::Store& store() { return *store_; }
 
@@ -46,7 +51,15 @@ public:
   ~I4rExpertStream();
 
 private:
+  /// Policy::recent_rows: wider passes ignore ranks past top_k.
+  static constexpr std::uint32_t kRankedRows = 16;
   std::unique_ptr<::gufo::expert_stream::Store> store_;
+  std::uint32_t experts_ = 0;
+  std::uint32_t top_k_ = 0;
+  /// Device [kRankedRows][2 top_k] ranked routes and [kRankedRows][top_k]
+  /// near misses.
+  std::int32_t* ranked_ = nullptr;
+  std::int32_t* near_ = nullptr;
 };
 
 }  // namespace gufo::ext::qwen::qwen4exp
