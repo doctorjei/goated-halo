@@ -25,6 +25,15 @@ std::unique_ptr<I4rExpertStream> I4rExpertStream::Create(
   layout.top_k = c.num_experts_used;
   layout.pieces = 3;
   layout.max_batch_tokens = 64;
+  // The model's files in one absolute offset space, for es::FindPiece.
+  std::vector<es::Shard> shards;
+  std::vector<std::uint64_t> shard_offsets;
+  std::uint64_t next_offset = 0;
+  for (const auto& region : regions) {
+    shards.push_back({region.file_descriptor, next_offset, region.size});
+    shard_offsets.push_back(next_offset);
+    next_offset += region.size;
+  }
   for (std::size_t il = 0; il < weights.layers.size(); ++il) {
     const auto& l = weights.layers[il];
     std::vector<es::Piece> pieces;
@@ -39,8 +48,14 @@ std::unique_ptr<I4rExpertStream> I4rExpertStream::Create(
         return fail("layer " + std::to_string(il) +
                     " experts are not in a mapped file");
       // One expert's slab: its rows' codes, then their scales.
-      pieces.push_back({regions[t->shard].file_descriptor, t->file_offset,
-                        t->RowBytes() * t->rows});
+      es::Piece piece;
+      if (!es::FindPiece(shards.data(), static_cast<std::uint32_t>(shards.size()),
+                         shard_offsets[t->shard] + t->file_offset,
+                         t->SizeBytes(), static_cast<std::uint32_t>(t->experts),
+                         &piece))
+        return fail("layer " + std::to_string(il) +
+                    " experts do not split into whole experts in one file");
+      pieces.push_back(piece);
     }
     layout.layers.push_back(std::move(pieces));
   }
