@@ -154,8 +154,8 @@ public:
     std::array<const std::uint8_t* const*, 3> tables{};
     if (State(gate)->stream != nullptr &&
         !State(gate)->stream->Prepare(ctx.layer.index(), routing.ids,
-                                      ctx.n_tokens, ctx.phase, ctx.stream,
-                                      &tables)) {
+                                      ctx.n_tokens, ctx.stream, &tables,
+                                      routing.router, routing.router_stride)) {
       if (ctx.error != nullptr && ctx.error->empty())
         *ctx.error = "streamed expert preparation failed";
       return false;

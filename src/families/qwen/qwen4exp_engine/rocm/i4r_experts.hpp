@@ -90,6 +90,15 @@ struct I4rExpertArgs {
 [[nodiscard]] bool I4rRepack(const void* src, void* dst, std::size_t n_blocks,
                              std::size_t blocks_per_expert, hipStream_t stream);
 
+/// Router near misses: out[t][i] = the expert ranked skip + i by
+/// router logit in row t (ties: lowest index), for i < count; -1 past the
+/// experts. Rows are `stride` floats; n_experts <= 1024.
+[[nodiscard]] bool RouterNearMisses(const float* logits, std::uint32_t stride,
+                                    std::uint32_t n_tokens,
+                                    std::uint32_t n_experts, std::uint32_t skip,
+                                    std::uint32_t count, std::int32_t* out,
+                                    hipStream_t stream);
+
 }  // namespace gufo::models::qwen4exp::rocm
 
 #endif  // GUFO_MODELS_QWEN38_FLASH_NEXT_ROCM_I4R_EXPERTS_HPP_

@@ -2,13 +2,16 @@
 
 #include <utility>
 
+#include "src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp"
+
 namespace gufo::ext::qwen::qwen4exp {
 
 namespace es = ::gufo::expert_stream;
+namespace rocm = ::gufo::models::qwen4exp::rocm;
+using ::gufo::core::GgmlType;
 using ::gufo::models::qwen4exp::Config;
 using ::gufo::models::qwen4exp::ModelWeights;
 using ::gufo::models::qwen4exp::TensorRef;
-using ::gufo::core::GgmlType;
 
 std::unique_ptr<I4rExpertStream> I4rExpertStream::Create(
     const ModelWeights& weights,
@@ -49,10 +52,10 @@ std::unique_ptr<I4rExpertStream> I4rExpertStream::Create(
                     " experts are not in a mapped file");
       // One expert's slab: its rows' codes, then their scales.
       es::Piece piece;
-      if (!es::FindPiece(shards.data(), static_cast<std::uint32_t>(shards.size()),
-                         shard_offsets[t->shard] + t->file_offset,
-                         t->SizeBytes(), static_cast<std::uint32_t>(t->experts),
-                         &piece))
+      if (!es::FindPiece(
+              shards.data(), static_cast<std::uint32_t>(shards.size()),
+              shard_offsets[t->shard] + t->file_offset, t->SizeBytes(),
+              static_cast<std::uint32_t>(t->experts), &piece))
         return fail("layer " + std::to_string(il) +
                     " experts do not split into whole experts in one file");
       pieces.push_back(piece);
@@ -65,27 +68,57 @@ std::unique_ptr<I4rExpertStream> I4rExpertStream::Create(
   s->store_ = es::Store::Create(layout, policy);
   if (!s->store_)
     return fail("the expert store could not be created");
+  s->experts_ = c.num_experts;
+  s->top_k_ = c.num_experts_used;
+  const std::size_t row = std::size_t{2} * s->top_k_ * sizeof(std::int32_t);
+  if (hipMalloc(reinterpret_cast<void**>(&s->ranked_), kRankedRows * row) !=
+          hipSuccess ||
+      hipMalloc(reinterpret_cast<void**>(&s->near_), kRankedRows * row / 2) !=
+          hipSuccess)
+    return fail("no device memory for ranked routes");
   return s;
 }
 
 I4rExpertStream::~I4rExpertStream() {
   if (store_)
     store_->Log();
+  if (ranked_)
+    (void)hipFree(ranked_);
+  if (near_)
+    (void)hipFree(near_);
 }
 
 bool I4rExpertStream::Fit(std::uint64_t cache_bytes) {
   return store_->Fit(cache_bytes);
 }
 
-bool I4rExpertStream::Prepare(
-    std::uint32_t layer, const std::int32_t* ids, std::uint32_t n_tokens,
-    Phase phase, hipStream_t stream,
-    std::array<const std::uint8_t* const*, 3>* tables) {
-  store_->SetPhase(phase == Phase::kPrompt ? es::Phase::kPrompt
-                                           : es::Phase::kGenerated);
+bool I4rExpertStream::Prepare(std::uint32_t layer, const std::int32_t* ids,
+                              std::uint32_t n_tokens, hipStream_t stream,
+                              std::array<const std::uint8_t* const*, 3>* tables,
+                              const float* router,
+                              std::uint32_t router_stride) {
+  const std::int32_t* routes = ids;
+  std::uint32_t route_width = 0;
+  // Decode-sized passes: each row's routed ids, then its router ranks
+  // top_k+1 .. 2 top_k, best first (-1 for none), for eviction recency.
+  if (n_tokens <= kRankedRows && router != nullptr &&
+      router_stride >= experts_) {
+    const std::size_t id = sizeof(std::int32_t);
+    if (!rocm::RouterNearMisses(router, router_stride, n_tokens, experts_,
+                                top_k_, top_k_, near_, stream) ||
+        hipMemcpy2DAsync(ranked_, 2 * top_k_ * id, ids, top_k_ * id,
+                         top_k_ * id, n_tokens, hipMemcpyDeviceToDevice,
+                         stream) != hipSuccess ||
+        hipMemcpy2DAsync(ranked_ + top_k_, 2 * top_k_ * id, near_, top_k_ * id,
+                         top_k_ * id, n_tokens, hipMemcpyDeviceToDevice,
+                         stream) != hipSuccess)
+      return false;
+    routes = ranked_;
+    route_width = 2 * top_k_;
+  }
   const void* t[3] = {};
-  if (!store_->Prepare(layer, ids, n_tokens, t, nullptr, nullptr, nullptr,
-                       stream))
+  if (!store_->Prepare(layer, routes, n_tokens, t, nullptr, nullptr, nullptr,
+                       stream, route_width))
     return false;
   for (int p = 0; p < 3; ++p)
     (*tables)[p] = static_cast<const std::uint8_t* const*>(t[p]);
