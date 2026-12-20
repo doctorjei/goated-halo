@@ -175,6 +175,17 @@
         "qwen4-35b-a3b-q4"
       ],
       "help": "How attention K and V are stored: q8_0 (default; 8-bit codes with a scale per 32 values, about half the memory) or f16"
+    },
+    {
+      "name": "--low-memory",
+      "type": "boolean",
+      "commands": [
+        "serve"
+      ],
+      "providers": [
+        "qwen4-35b-a3b-q4"
+      ],
+      "help": "Spend no extra memory for speed: the prompt-pass scratch is returned after each wide pass instead of kept mapped"
     }
   ],
   "targets": {
