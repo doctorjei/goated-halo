@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -932,8 +933,10 @@ public:
   /// set that is narrower is exchanged for it. A TP=2 rank's paired passes
   /// keep their scratch, so they may always run.
   [[nodiscard]] bool AcquireWidePasses(std::size_t rows) const;
-  /// Returns the wide scratch to the driver. Waits for in-flight GPU work;
-  /// call it between passes. A no-op while a wide pass runs.
+  /// Returns the wide scratch to the driver unless kWideKeepMargin stays
+  /// free with it mapped (it then stays mapped for the next prompt). Waits for
+  /// in-flight GPU work; call it between passes. A no-op while a wide pass
+  /// runs.
   void ReleaseWidePasses() const;
   [[nodiscard]] std::uint32_t max_speculative() const noexcept {
     return options_.max_speculative;
@@ -1805,6 +1808,17 @@ private:
   mutable std::uint32_t scratch_rows_{1};
   /// Set while a pass wider than narrow_batch_ is in flight.
   mutable bool wide_pass_running_{false};
+  /// When ReleaseWidePasses() last checked whether to keep the wide set.
+  mutable std::chrono::steady_clock::time_point wide_keep_checked_{};
+  /// Free memory that must remain with the wide set mapped for
+  /// ReleaseWidePasses() to keep it.
+  static constexpr std::size_t kWideKeepMargin = std::size_t{8} << 30;
+  /// Whether `bytes` fit the device heap and the host's free floor.
+  [[nodiscard]] bool HasRoomFor(std::size_t bytes) const;
+  /// Runs `map`; if it fails while a kept wide set is mapped (and no wide
+  /// pass runs), returns the set and runs `map` once more.
+  [[nodiscard]] bool KeepWideOr(const std::function<bool()>& map,
+                                std::string* error) const;
   [[nodiscard]] Scratch RowScratch(const Scratch& base,
                                    std::uint32_t offset) const;
   /// The same view for rows whose GDN and attention activations have the
