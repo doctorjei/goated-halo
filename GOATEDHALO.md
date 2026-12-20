@@ -98,8 +98,8 @@ also runs here.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `--warm-system-prompt` | `auto` | `auto`: save the newest system message of 1,024+ tokens, one file per model, under `--cache-disk` or `~/.cache/gufo`, and prefill it at startup. `FILE`: warm from a fixed file, written only while it is missing. `off`: neither. |
+| `--low-memory` | off | Spend no extra memory for speed: the wide prompt-pass scratch is mapped per pass and returned after it, as in Gufo. Without it the set stays mapped while 8 GiB of device and host memory stay free. |
 | `--kv-cache` | `q8_0` | `f16`: full-precision attention keys and values, as in Gufo, at about twice the memory. |
-| `GUFO_WIDE_KEEP_GIB` | `8` | Minimum free memory (GiB, device and host, above Gufo's floor) for keeping the wide pass scratch mapped between prompts; `0` keeps it down to the floor, a value above installed memory never keeps it. Gufo's own memory mapping takes it back first when it runs short. |
 
 ## Upstream
 

@@ -1095,7 +1095,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Map the widest scratch set now, not at the first wide prompt (which then
   // waited for it); it stays mapped while ReleaseWidePasses() finds
   // kWideKeepMargin free, as after any wide pass.
-  if (e->scratch_arena_ && !e->wide_set_rows_.empty())
+  if (!e->options_.low_memory && e->scratch_arena_ &&
+      !e->wide_set_rows_.empty())
     (void)e->AcquireWidePasses(e->wide_set_rows_.back());
   return e;
 }
@@ -1378,14 +1379,17 @@ void Executor::ReleaseWidePasses() const {
       wide_pass_running_)
     return;
   // Remapping costs every wide prompt time, so the set stays mapped while
-  // kWideKeepMargin stays free. Decode steps and the idle tick call this; the
-  // answer is re-read at most every 250 ms.
-  const auto now = std::chrono::steady_clock::now();
-  if (now - wide_keep_checked_ < std::chrono::milliseconds(250))
-    return;
-  wide_keep_checked_ = now;
-  if (!HasRoomFor(kWideKeepMargin))
-    scratch_arena_->ReleaseTransient();
+  // kWideKeepMargin stays free (not with --low-memory). Decode steps and the
+  // idle tick call this; the answer is re-read at most every 250 ms.
+  if (!options_.low_memory) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - wide_keep_checked_ < std::chrono::milliseconds(250))
+      return;
+    wide_keep_checked_ = now;
+    if (HasRoomFor(kWideKeepMargin))
+      return;
+  }
+  scratch_arena_->ReleaseTransient();
 }
 
 bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {

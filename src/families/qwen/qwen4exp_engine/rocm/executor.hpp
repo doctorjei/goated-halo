@@ -435,6 +435,9 @@ public:
     std::function<bool(std::string*)> reduce_status;
     /// How attention K and V rows are stored (`--kv-cache`).
     KvCacheType kv_cache_type{KvCacheType::kF16};
+    /// Spend no extra memory for speed (`--low-memory`): the wide scratch
+    /// set is mapped per wide pass and returned after it, not kept.
+    bool low_memory{false};
   };
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],

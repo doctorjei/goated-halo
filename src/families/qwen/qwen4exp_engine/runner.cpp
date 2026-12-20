@@ -1165,6 +1165,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           " MTP decoding requires --mtp-model or a GGUF with its MTP block";
     return nullptr;
   }
+  const bool* low_memory_option =
+      ext::FindOption<bool>(options.provider_options, "--low-memory");
+  const bool low_memory = low_memory_option != nullptr && *low_memory_option;
   auto kv_cache_type = KvCacheType::kQ8_0;
   if (const auto* kv_option = ext::FindOption<std::string>(
           options.provider_options, "--kv-cache")) {
@@ -1190,6 +1193,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
               DecodeConcurrencyForSessions(options.session_count),
           .rope_scaling = rope_scaling,
           .kv_cache_type = kv_cache_type,
+          .low_memory = low_memory,
           .traits = &traits,
           .ops = &ops,
           .tp_communicator = std::move(tp_communicator),
