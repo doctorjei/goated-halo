@@ -1196,6 +1196,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   std::optional<Dflash2CostTable> dflash2_costs;
   if (use_dflash && !(dflash2_costs = MachineDflash2Costs(traits, error)))
     return nullptr;
+  const bool* low_memory_option =
+      ext::FindOption<bool>(options.provider_options, "--low-memory");
+  const bool low_memory = low_memory_option != nullptr && *low_memory_option;
   auto kv_cache_type = KvCacheType::kQ8_0;
   if (const auto* kv_option = ext::FindOption<std::string>(
           options.provider_options, "--kv-cache")) {
@@ -1220,6 +1223,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
               DecodeConcurrencyForSessions(options.session_count),
           .rope_scaling = rope_scaling,
           .kv_cache_type = kv_cache_type,
+          .low_memory = low_memory,
           .traits = &traits,
           .dflash2_costs = dflash2_costs,
           .ops = &ops,

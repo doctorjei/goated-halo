@@ -89,6 +89,9 @@ struct ModelOptions {
   std::optional<RopeScaling> rope_scaling{};
   /// How attention K and V rows are stored (`--kv-cache`).
   KvCacheType kv_cache_type = KvCacheType::kQ8_0;
+  /// Spend no extra memory for speed (`--low-memory`;
+  /// Executor::Options::low_memory).
+  bool low_memory = false;
   /// The model this engine runs (required): its geometry, names and the
   /// shared defaults it overrides (model_traits.hpp). Outlives the Model.
   const ModelTraits* traits = nullptr;

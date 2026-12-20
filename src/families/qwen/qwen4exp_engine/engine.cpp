@@ -391,6 +391,7 @@ std::shared_ptr<Model> Model::Load(
     exec.reduce_status = std::move(reduce.status);
   }
   exec.kv_cache_type = options.kv_cache_type;
+  exec.low_memory = options.low_memory;
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
   if (!m->executor_) {
