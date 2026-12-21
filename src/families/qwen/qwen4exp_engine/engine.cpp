@@ -149,18 +149,13 @@ std::shared_ptr<Model> Model::Load(
                                " MTP supports at most seven draft tokens");
     return nullptr;
   }
-  if (options.stream_experts && options.expert_cache_bytes == 0) {
-    AssignError(error_msg, "streamed experts need --expert-cache-bytes");
-    return nullptr;
-  }
   m->options_ = options;
   const bool custom_weights = weights != nullptr;
   m->builtin_traversal_ = !custom_weights && !stages;
   m->source_ = weights ? std::move(weights)
                        : ext::qwen::qwen4exp::WithI4rExperts(
                              ext::qwen::qwen4exp::CreateGgufWeightSource(
-                                 std::string(options.traits->display_name())),
-                             options.stream_experts);
+                                 std::string(options.traits->display_name())));
   m->stages_ = std::move(stages);
   m->prefill_chunk_ = m->source_->PreferredPrefillChunk();
   if (m->prefill_chunk_ == 0) {
@@ -227,14 +222,21 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     }
   }
+  const bool streamed =
+      (options.stream_experts || options.expert_cache_bytes != 0) ||
+      ext::qwen::qwen4exp::I4rExpertsNeedStreaming(
+          *m->source_, *m->weights_, !options.mtp_model_path.empty(),
+          options.dflash_model_path, kExpertCacheHeadroomBytes);
+  if (streamed &&
+      !ext::qwen::qwen4exp::StreamI4rExperts(*m->source_, error_msg))
+    return nullptr;
   // The default stages unless a layer (the MTP draft block too) has I4R128
   // experts or encoded dense projections are kept in place: the executor keeps
   // its deferred rollback only for those.
   if (!m->stages_) {
     const bool encoded = HasEncodedWeights(*m->weights_, m->mtp_weights_.get());
-    m->stages_ =
-        encoded ? ext::qwen::qwen4exp::CreateI4rStages(options.stream_experts)
-                : std::make_unique<ext::qwen::qwen4exp::Stages>();
+    m->stages_ = encoded ? ext::qwen::qwen4exp::CreateI4rStages(streamed)
+                         : std::make_unique<ext::qwen::qwen4exp::Stages>();
   }
   const bool dflash = !options.dflash_model_path.empty();
   std::optional<distributed::TpPartition> partition;
@@ -250,10 +252,9 @@ std::shared_ptr<Model> Model::Load(
   if (!m->device_) {
     return nullptr;
   }
-  if (options.stream_experts &&
-      !ext::qwen::qwen4exp::StartI4rStreaming(
-          *m->source_, *m->weights_, options.expert_cache_bytes,
-          options.expert_draft_recency, error_msg)) {
+  if (streamed && !ext::qwen::qwen4exp::StartI4rStreaming(
+                      *m->source_, *m->weights_, options.expert_cache_bytes,
+                      options.expert_draft_recency, error_msg)) {
     return nullptr;
   }
   if (m->mtp_weights_ && m->device_->output().format_state != nullptr) {
