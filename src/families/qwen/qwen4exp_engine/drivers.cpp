@@ -218,6 +218,10 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
        .traits = &traits,
        .ops = &ops},
       &error);
+  if (model && !model->FitExpertCache()) {
+    error = "cannot fill the streamed expert cache";
+    model.reset();
+  }
   PrintModelLoadTime(load_start, model != nullptr);
   if (!model)
     std::cerr << name << " load failed: " << error << '\n';
@@ -367,8 +371,10 @@ int RunQwen4expBenchmarkImpl(
           .ops = &ops,
       },
       &error);
-  if (model == nullptr) {
-    std::cerr << "Error creating " << name << " model: " << error << '\n';
+  if (model == nullptr || !model->FitExpertCache()) {
+    std::cerr << "Error creating " << name << " model: "
+              << (model ? "cannot fill the streamed expert cache" : error)
+              << '\n';
     PrintModelLoadTime(model_load_start, false);
     return 1;
   }
