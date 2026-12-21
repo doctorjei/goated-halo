@@ -61,6 +61,8 @@ pub struct GufoCliServeLlm {
     /// `--cache-events`: the experimental cache listing and event routes.
     pub cache_events: bool,
     pub warm_system_prompt: GufoCliBytes,
+    /// `--checkpoint-doubling`: empty (default), `gufo` or a whole number.
+    pub checkpoint_doubling: GufoCliBytes,
     pub log_progress: bool,
     pub trace_path: GufoCliBytes,
     /// `--tp-*`: one rank of a TP=2 pair.
@@ -117,6 +119,7 @@ pub(crate) struct Config {
     pub cache_disk_max_age_seconds: Option<u64>,
     pub cache_events: bool,
     pub warm_system_prompt: Vec<u8>,
+    pub checkpoint_doubling: Vec<u8>,
     pub log_progress: bool,
     pub trace_path: Vec<u8>,
     pub tp_world_size: Option<u64>,
@@ -180,6 +183,7 @@ impl Config {
             cache_disk_max_age_seconds: unsigned(self.cache_disk_max_age_seconds),
             cache_events: self.cache_events,
             warm_system_prompt: bytes(&self.warm_system_prompt),
+            checkpoint_doubling: bytes(&self.checkpoint_doubling),
             log_progress: self.log_progress,
             trace_path: bytes(&self.trace_path),
             tp_world_size: unsigned(self.tp_world_size),
@@ -239,6 +243,7 @@ pub(crate) struct Options {
     cache_disk_max_age: usize,
     cache_events: usize,
     warm_system_prompt: usize,
+    checkpoint_doubling: usize,
     log_progress: usize,
     trace: usize,
     tp: TpOptions,
@@ -525,6 +530,17 @@ from FILE, written only while missing; off: neither)",
             b"Cache",
             Kind::Bytes,
         );
+        let checkpoint_doubling = add(
+            b"",
+            b"--checkpoint-doubling",
+            b"gufo|N",
+            b"RAM checkpoints kept per conversation (default: 4; 1 with --low-memory): the \
+system prompt's, one per turn (turns that add 4096 tokens or fewer share one) thinned so the gap \
+between kept turns doubles every N, and the newest reply's. 0 keeps every turn, -1 only the system \
+prompt's; gufo keeps Gufo's own grid, retry and frontier checkpoints",
+            b"Cache",
+            Kind::Bytes,
+        );
         let log_progress = add(
             b"",
             b"--log-progress",
@@ -652,6 +668,7 @@ or 0400)",
             cache_disk_max_age,
             cache_events,
             warm_system_prompt,
+            checkpoint_doubling,
             log_progress,
             trace,
             tp,
@@ -744,6 +761,7 @@ impl Options {
                 .and_then(|value| duration_seconds(&value)),
             cache_events: parsed.flag(self.cache_events),
             warm_system_prompt: bytes(self.warm_system_prompt),
+            checkpoint_doubling: bytes(self.checkpoint_doubling),
             log_progress: parsed.flag(self.log_progress),
             trace_path: bytes(self.trace),
             tp_world_size: parsed.unsigned(self.tp.world_size),

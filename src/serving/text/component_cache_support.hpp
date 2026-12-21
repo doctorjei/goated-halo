@@ -416,6 +416,8 @@ inline const char* RemovalReason(cache::RetentionReason reason) noexcept {
       return "shutdown";
     case cache::RetentionReason::kExplicit:
       return "explicit";
+    case cache::RetentionReason::kSchedule:
+      return "schedule";
     // Reasons of admissions and refusals, which remove nothing.
     case cache::RetentionReason::kCaptured:
       return "captured";

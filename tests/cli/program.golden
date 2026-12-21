@@ -834,6 +834,7 @@ Cache:
       --cache-disk-max-age <DURATION>  Retire a disk checkpoint not stored or restored for DURATION: a whole number followed by s, m, h or d, such as 24h (default: no limit)
       --cache-events                   Serve the experimental GET /cache listing and GET /cache/events stream of retained checkpoints
       --warm-system-prompt <FILE|off>  Prefill a saved system prompt at startup (default: auto: save the newest system message of 1024+ tokens per model, under --cache-disk or the user cache directory; FILE: warm from FILE, written only while missing; off: neither)
+      --checkpoint-doubling <gufo|N>   RAM checkpoints kept per conversation (default: 4; 1 with --low-memory): the system prompt's, one per turn (turns that add 4096 tokens or fewer share one) thinned so the gap between kept turns doubles every N, and the newest reply's. 0 keeps every turn, -1 only the system prompt's; gufo keeps Gufo's own grid, retry and frontier checkpoints
 
 Logging:
       --log-progress       Log live prefill and decode progress (needs --log-level=info or debug)

@@ -4,6 +4,7 @@
 
 #include <gufo/text_launch.h>
 
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include "gufo/ext/registry.hpp"
 #include "src/platform/ffi/cpp/rust_callback.hpp"
 #include "src/runtime/cache/checkpoint_events.hpp"
+#include "src/runtime/cache/checkpoint_schedule.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/logging/trace.hpp"
 #include "src/runtime/mem/ledger.hpp"
@@ -282,6 +284,10 @@ bool TextLaunch::Pair() {
 bool TextLaunch::Load(const ext::ParsedOptions& provider_options,
                       std::string* text) {
   using std::chrono::milliseconds;
+  // --low-memory keeps the fewest checkpoints: the gap doubles every turn.
+  if (const bool* low = ext::FindOption<bool>(provider_options, "--low-memory");
+      low && *low && config_.checkpoint_doubling.empty())
+    cache::SetCheckpointDoubling(cache::CheckpointDoubling{1});
   auto& backend = context_.services().backend;
   backend = std::make_shared<InferenceBackend>();
 #if defined(GUFO_HAS_TP2)
@@ -378,6 +384,35 @@ void TextLaunch::SetDefaults(const GufoTextReasoning& reasoning) {
   Logger::Info("sampling", line.str());
 }
 
+namespace {
+
+/// Applies --checkpoint-doubling, before any runner creates its cache's
+/// retention policy; false after printing what is wrong with `text`.
+bool SelectCheckpointDoubling(const std::string& text) {
+  if (text == "gufo") {
+    cache::SetCheckpointDoubling(std::nullopt);
+    return true;
+  }
+  cache::CheckpointDoubling doubling;
+  if (!text.empty()) {
+    int d = 0;
+    const auto [end, error] =
+        std::from_chars(text.data(), text.data() + text.size(), d);
+    if (error != std::errc{} || end != text.data() + text.size() ||
+        d < cache::CheckpointDoubling::kNone) {
+      std::cerr << "Error: --checkpoint-doubling takes gufo or a whole "
+                   "number of at least -1, not '"
+                << text << "'\n";
+      return false;
+    }
+    doubling.d = d;
+  }
+  cache::SetCheckpointDoubling(doubling);
+  return true;
+}
+
+}  // namespace
+
 std::optional<ServeResult> TextLaunch::Run() {
   speculative_backend_ = config_.speculative_backend;
   if (speculative_backend_.empty()) {
@@ -402,6 +437,8 @@ std::optional<ServeResult> TextLaunch::Run() {
     if (!warning.empty())
       std::cerr << "Warning: " << warning << "\n";
   }
+  if (!SelectCheckpointDoubling(config_.checkpoint_doubling))
+    return ServeResult{.exit_code = 2};
   std::vector<GufoServeBytes> names;
   for (const auto& name : config_.served_model_names)
     names.push_back(ServeBytes(name));

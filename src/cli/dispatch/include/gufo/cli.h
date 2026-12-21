@@ -365,6 +365,8 @@ typedef struct GufoCliServeLlm {
   /* --cache-events: the experimental cache listing and event routes. */
   bool cache_events;
   GufoCliBytes warm_system_prompt;
+  /* --checkpoint-doubling: empty (default), "gufo" or a whole number. */
+  GufoCliBytes checkpoint_doubling;
   bool log_progress;
   GufoCliBytes trace_path;
   GufoCliUnsigned tp_world_size;

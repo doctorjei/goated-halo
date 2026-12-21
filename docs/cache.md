@@ -101,6 +101,8 @@ RAM below the reserve, the cache gives memory back until it recovers.
 In a container with a memory limit, the cache is budgeted against the room
 under the limit, and session state against the GPU memory it uses, unless
 the kernel charges GPU memory to the container.
+`--checkpoint-doubling N` (default 4) sets how many checkpoints a conversation
+keeps ([details](internal/cache.md)).
 
 A checkpoint that can't fit in the RAM budget is kept on disk only, or not at
 all without `--cache-disk`. Size an explicit `--cache-ram-bytes` to at least

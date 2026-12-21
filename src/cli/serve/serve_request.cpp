@@ -88,6 +88,7 @@ server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
             options.cache_disk_max_age_seconds.value)};
   text.cache_events = options.cache_events;
   text.warm_system_prompt = Native(options.warm_system_prompt);
+  text.checkpoint_doubling = Native(options.checkpoint_doubling);
   text.log_progress = options.log_progress;
   text.trace_path = Native(options.trace_path);
   Set(options.tp_world_size, &text.tp_world_size);

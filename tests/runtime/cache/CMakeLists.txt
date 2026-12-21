@@ -66,6 +66,11 @@ if (TARGET gufo_core)
   set_tests_properties(cache_checkpoint_events_test PROPERTIES LABELS "cpu;cache" TIMEOUT 30)
 endif()
 
+add_executable(cache_checkpoint_schedule_test checkpoint_schedule_test.cpp)
+target_link_libraries(cache_checkpoint_schedule_test PRIVATE gufo_cache)
+add_test(NAME cache_checkpoint_schedule_test COMMAND cache_checkpoint_schedule_test)
+set_tests_properties(cache_checkpoint_schedule_test PROPERTIES LABELS "cpu;cache" TIMEOUT 30)
+
 add_executable(cache_retention_test retention_test.cpp)
 target_link_libraries(cache_retention_test PRIVATE gufo_cache_fake)
 add_test(NAME cache_retention_test COMMAND cache_retention_test)
