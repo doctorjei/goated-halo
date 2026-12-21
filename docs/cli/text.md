@@ -83,7 +83,7 @@ the same distribution.
   ([DeepSeek V4.1 Flash](../models/deepseek-v4.1-flash.md)).
 - `--dflash-model`, `--mtp-model`, `--dspark-model`: the draft file. Without
   `--speculative`, `--dspark-model` selects `dspark`, else `--dflash-model`
-  selects `dflash2`.
+  selects `dflash2`, else `--mtp-model` selects `mtp`.
 - A model file can name its **default drafter** in
   `general.speculative.draft_file`: a file beside the model. It drafts when you
   give neither `--speculative` nor a draft file; `--speculative off` turns it

@@ -443,10 +443,11 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
   std::string speculative_backend = config.speculative_backend;
   std::string dflash_model_path = config.dflash_model_path;
   if (speculative_backend.empty()) {
-    speculative_backend = ImpliedSpeculativeBackend(config.dflash_model_path,
+    speculative_backend = ImpliedSpeculativeBackend(config.mtp_model_path,
+                                                    config.dflash_model_path,
                                                     config.dspark_model_path);
     // No drafter chosen: the model's own default drafter, if it names one.
-    if (speculative_backend.empty() && config.mtp_model_path.empty()) {
+    if (speculative_backend.empty()) {
       std::string warning;
       try {
         if (const auto drafter =
