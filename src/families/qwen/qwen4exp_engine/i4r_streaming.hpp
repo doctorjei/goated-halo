@@ -22,11 +22,12 @@ namespace gufo::ext::qwen::qwen4exp {
 class I4rExpertStream {
 public:
   /// Null (with a message) unless every trunk layer's gate, up and down
-  /// experts are I4R7S in a mapped file of `regions`.
+  /// experts are I4R7S in a mapped file of `regions`. `draft_recency`:
+  /// expert_stream::Policy::draft_recency (0 is off).
   static std::unique_ptr<I4rExpertStream> Create(
       const ::gufo::models::qwen4exp::ModelWeights& weights,
       std::span<const ::gufo::core::GgufMappedRegion> regions,
-      std::string* error);
+      double draft_recency, std::string* error);
 
   /// Sizes the cache to `cache_bytes` and fills it (expert_stream::Store::Fit).
   bool Fit(std::uint64_t cache_bytes);
@@ -38,11 +39,14 @@ public:
   /// `router` (device [n_tokens][router_stride] logits, experts first):
   /// passes of at most kRankedRows rows also hand the store each row's
   /// router ranks top_k+1 .. 2 top_k (route_width = 2 top_k), which only
-  /// refresh those experts' eviction ages.
+  /// refresh those experts' eviction ages. `tokens` (the rows' host token
+  /// ids, or empty) and `phase` feed the store's draft recency.
   bool Prepare(std::uint32_t layer, const std::int32_t* ids,
                std::uint32_t n_tokens, hipStream_t stream,
                std::array<const std::uint8_t* const*, 3>* tables,
-               const float* router = nullptr, std::uint32_t router_stride = 0);
+               const float* router = nullptr, std::uint32_t router_stride = 0,
+               std::span<const std::int32_t> tokens = {},
+               Phase phase = Phase::kPrompt);
 
   [[nodiscard]] ::gufo::expert_stream::Store& store() { return *store_; }
 

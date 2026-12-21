@@ -153,9 +153,9 @@ public:
     // and names each one's slab.
     std::array<const std::uint8_t* const*, 3> tables{};
     if (State(gate)->stream != nullptr &&
-        !State(gate)->stream->Prepare(ctx.layer.index(), routing.ids,
-                                      ctx.n_tokens, ctx.stream, &tables,
-                                      routing.router, routing.router_stride)) {
+        !State(gate)->stream->Prepare(
+            ctx.layer.index(), routing.ids, ctx.n_tokens, ctx.stream, &tables,
+            routing.router, routing.router_stride, ctx.tokens, ctx.phase)) {
       if (ctx.error != nullptr && ctx.error->empty())
         *ctx.error = "streamed expert preparation failed";
       return false;
@@ -315,8 +315,9 @@ public:
 
   /// StartI4rStreaming's half: the stream, given to every streamed state.
   bool Start(const ModelWeights& weights, std::uint64_t cache_bytes,
-             std::string* error) {
-    stream_ = I4rExpertStream::Create(weights, Regions(false), error);
+             double draft_recency, std::string* error) {
+    stream_ =
+        I4rExpertStream::Create(weights, Regions(false), draft_recency, error);
     if (!stream_ || !stream_->Fit(cache_bytes)) {
       if (error != nullptr && error->empty())
         *error = "streamed experts: the cache could not be filled";
@@ -365,14 +366,15 @@ std::unique_ptr<WeightSource> WithI4rExperts(
 }
 
 bool StartI4rStreaming(WeightSource& source, const ModelWeights& weights,
-                       std::uint64_t cache_bytes, std::string* error) {
+                       std::uint64_t cache_bytes, double draft_recency,
+                       std::string* error) {
   auto* i4r = dynamic_cast<I4rWeightSource*>(&source);
   if (i4r == nullptr) {
     if (error != nullptr)
       *error = "streamed experts need the I4R weight source";
     return false;
   }
-  return i4r->Start(weights, cache_bytes, error);
+  return i4r->Start(weights, cache_bytes, draft_recency, error);
 }
 
 bool TagI4rExperts(ModelWeights& weights, std::deque<I4rExperts>& states,
