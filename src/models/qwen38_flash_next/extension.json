@@ -151,7 +151,7 @@
       "providers": [
         "flash-next-q4"
       ],
-      "help": "Keep I4R7S routed experts in their files and stream them through a bounded cache; needs --expert-cache-bytes"
+      "help": "Keep I4R7S routed experts in their files and stream them through a device cache (default: when the model does not fit)"
     },
     {
       "name": "--expert-cache-bytes",
@@ -162,7 +162,7 @@
       "providers": [
         "flash-next-q4"
       ],
-      "help": "Streamed expert cache bytes; implies --stream-experts"
+      "help": "Streamed expert cache bytes; implies --stream-experts (default: what the sessions leave)"
     },
     {
       "name": "--expert-draft-recency",

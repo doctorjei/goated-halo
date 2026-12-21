@@ -16,7 +16,7 @@ using ::gufo::models::qwen4exp::TensorRef;
 std::unique_ptr<I4rExpertStream> I4rExpertStream::Create(
     const ModelWeights& weights,
     std::span<const ::gufo::core::GgufMappedRegion> regions,
-    double draft_recency, std::string* error) {
+    std::uint64_t cache_limit_bytes, double draft_recency, std::string* error) {
   const auto fail = [&](std::string why) {
     if (error != nullptr)
       *error = "streamed experts: " + std::move(why);
@@ -64,6 +64,7 @@ std::unique_ptr<I4rExpertStream> I4rExpertStream::Create(
   }
   es::Policy policy;
   policy.log_tag = "qwen4exp experts";
+  policy.cache_limit_bytes = cache_limit_bytes;
   policy.draft_recency = draft_recency;
   auto s = std::unique_ptr<I4rExpertStream>(new I4rExpertStream());
   s->store_ = es::Store::Create(layout, policy);
@@ -87,10 +88,6 @@ I4rExpertStream::~I4rExpertStream() {
     (void)hipFree(ranked_);
   if (near_)
     (void)hipFree(near_);
-}
-
-bool I4rExpertStream::Fit(std::uint64_t cache_bytes) {
-  return store_->Fit(cache_bytes);
 }
 
 bool I4rExpertStream::Prepare(std::uint32_t layer, const std::int32_t* ids,

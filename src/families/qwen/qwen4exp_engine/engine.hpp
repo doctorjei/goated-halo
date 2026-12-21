@@ -68,6 +68,12 @@ namespace rocm {
 struct Qwen4expOps;
 }  // namespace rocm
 
+/// Free memory left beside the weights for the sessions when choosing to
+/// stream experts, and beside the expert cache when sizing it (as DeepSeek
+/// V4.1).
+inline constexpr std::uint64_t kExpertCacheHeadroomBytes = std::uint64_t{2}
+                                                           << 30;
+
 struct ModelOptions {
   std::uint32_t max_context = 4096;
   /// Optional MTP draft sidecar (`mtp-...-shared-*.gguf`). Empty leaves
@@ -93,8 +99,11 @@ struct ModelOptions {
   /// Executor::Options::low_memory).
   bool low_memory = false;
   /// Stream the trunk's I4R7S routed experts from their files through a
-  /// device cache of `expert_cache_bytes` (`--stream-experts`,
-  /// `--expert-cache-bytes`; i4r_streaming.hpp) instead of uploading them.
+  /// device cache (i4r_streaming.hpp) instead of uploading them
+  /// (`--stream-experts`). They also stream, unasked, when the model does
+  /// not fit the memory available. The host sizes the cache (ExpertStore,
+  /// FitExpertCache); a nonzero `expert_cache_bytes` bounds it and implies
+  /// streaming (`--expert-cache-bytes`).
   bool stream_experts = false;
   std::uint64_t expert_cache_bytes = 0;
   /// Streamed experts: draft recency (`--expert-draft-recency`;
@@ -227,6 +236,13 @@ public:
     return *tokenizer_;
   }
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
+  /// The streamed experts' store (ModelOptions::stream_experts), or null.
+  /// Serving sizes its cache (TextRunnerExpertCacheClaim).
+  [[nodiscard]] expert_stream::Store* ExpertStore() const noexcept;
+  /// For a host without serving's sizing (a tool or bench): fills the
+  /// streamed experts' cache from the memory available, less headroom.
+  /// True without streamed experts; false when the cache could not fill.
+  bool FitExpertCache();
   /// Whether text LoRA can target this model. Custom stages or weight
   /// sources require stages that opt in through kTextAdapters.
   [[nodiscard]] bool SupportsTextLora() const noexcept;

@@ -3,6 +3,9 @@
 #include <hip/hip_runtime.h>
 
 #include <array>
+#include <filesystem>
+#include <gufo/ext/host.hpp>
+#include <gufo/ext/host_budget.hpp>
 #include <utility>
 #include <vector>
 
@@ -235,8 +238,8 @@ private:
 /// Tags and uploads I4R128 experts in front of another source.
 class I4rWeightSource final : public WeightSource {
 public:
-  I4rWeightSource(std::unique_ptr<WeightSource> inner, bool stream_experts)
-      : inner_(std::move(inner)), stream_experts_(stream_experts) {}
+  explicit I4rWeightSource(std::unique_ptr<WeightSource> inner)
+      : inner_(std::move(inner)) {}
 
   [[nodiscard]] bool Probe(const std::string& model_path) const override {
     return inner_->Probe(model_path);
@@ -249,10 +252,7 @@ public:
     if (!inner_->BindTrunk(weights, error) ||
         !TagI4rExperts(*weights, i4r_, error))
       return false;
-    if (stream_experts_) {
-      for (I4rExperts& s : i4r_)
-        s.streamed = true;  // trunk layers only: BindMtp tags after this
-    }
+    trunk_states_ = i4r_.size();  // BindMtp tags the draft block after these
     return true;
   }
   bool BindMtp(const Config& trunk, MtpWeights* mtp,
@@ -313,26 +313,31 @@ public:
     return inner_->PreferredPrefillChunk();
   }
 
+  /// StreamI4rExperts's half: marks the trunk's experts streamed.
+  void Stream() {
+    for (std::size_t i = 0; i < trunk_states_; ++i)
+      i4r_[i].streamed = true;
+  }
   /// StartI4rStreaming's half: the stream, given to every streamed state.
-  bool Start(const ModelWeights& weights, std::uint64_t cache_bytes,
+  bool Start(const ModelWeights& weights, std::uint64_t cache_limit_bytes,
              double draft_recency, std::string* error) {
-    stream_ =
-        I4rExpertStream::Create(weights, Regions(false), draft_recency, error);
-    if (!stream_ || !stream_->Fit(cache_bytes)) {
-      if (error != nullptr && error->empty())
-        *error = "streamed experts: the cache could not be filled";
+    stream_ = I4rExpertStream::Create(weights, Regions(false),
+                                      cache_limit_bytes, draft_recency, error);
+    if (!stream_)
       return false;
-    }
     for (I4rExperts& s : i4r_) {
       if (s.streamed)
         s.stream = stream_.get();
     }
     return true;
   }
+  [[nodiscard]] ::gufo::expert_stream::Store* Store() const {
+    return stream_ ? &stream_->store() : nullptr;
+  }
 
 private:
   std::unique_ptr<WeightSource> inner_;
-  const bool stream_experts_;
+  std::size_t trunk_states_{0};
   std::deque<I4rExperts> i4r_;
   std::unique_ptr<I4rExpertStream> stream_;
 };
@@ -361,12 +366,70 @@ bool TagI4rLayer(const Config& c, models::qwen4exp::LayerWeights& l,
 }
 
 std::unique_ptr<WeightSource> WithI4rExperts(
-    std::unique_ptr<WeightSource> inner, bool stream_experts) {
-  return std::make_unique<I4rWeightSource>(std::move(inner), stream_experts);
+    std::unique_ptr<WeightSource> inner) {
+  return std::make_unique<I4rWeightSource>(std::move(inner));
+}
+
+bool I4rExpertsStreamable(const ModelWeights& weights) {
+  if (weights.layers.empty())
+    return false;
+  for (const auto& l : weights.layers) {
+    for (const TensorRef* t :
+         {&l.ffn_gate_exps, &l.ffn_up_exps, &l.ffn_down_exps}) {
+      if (t->type != ::gufo::core::GgmlType::kI4R7S)
+        return false;
+    }
+  }
+  return true;
+}
+
+bool I4rExpertsNeedStreaming(const WeightSource& source,
+                             const ModelWeights& weights, bool mtp,
+                             const std::string& dflash_path,
+                             std::uint64_t headroom_bytes) {
+  if (!I4rExpertsStreamable(weights))
+    return false;
+  std::uint64_t files = 0;
+  const auto trunk = source.Regions(false);
+  for (const auto& r : trunk)
+    files += r.size;
+  if (mtp) {
+    const auto draft = source.Regions(true);
+    if (draft.data() != trunk.data())
+      for (const auto& r : draft)
+        files += r.size;
+  }
+  if (!dflash_path.empty()) {
+    std::error_code ec;
+    const auto bytes = std::filesystem::file_size(dflash_path, ec);
+    files += ec ? 0 : bytes;
+  }
+  const std::uint64_t needed = files + headroom_bytes;
+  const std::uint64_t available = HostAvailableBytes();
+  if (available == 0 || needed <= available)
+    return false;
+  ::gufo::server::Logger::Info(
+      "loader", "event=stream_experts needed_bytes=" + std::to_string(needed) +
+                    " weight_bytes=" + std::to_string(files) +
+                    " headroom_bytes=" + std::to_string(headroom_bytes) +
+                    " available_bytes=" + std::to_string(available) +
+                    ": the model does not fit; streaming routed experts");
+  return true;
+}
+
+bool StreamI4rExperts(WeightSource& source, std::string* error) {
+  auto* i4r = dynamic_cast<I4rWeightSource*>(&source);
+  if (i4r == nullptr) {
+    if (error != nullptr)
+      *error = "streamed experts need the I4R weight source";
+    return false;
+  }
+  i4r->Stream();
+  return true;
 }
 
 bool StartI4rStreaming(WeightSource& source, const ModelWeights& weights,
-                       std::uint64_t cache_bytes, double draft_recency,
+                       std::uint64_t cache_limit_bytes, double draft_recency,
                        std::string* error) {
   auto* i4r = dynamic_cast<I4rWeightSource*>(&source);
   if (i4r == nullptr) {
@@ -374,7 +437,12 @@ bool StartI4rStreaming(WeightSource& source, const ModelWeights& weights,
       *error = "streamed experts need the I4R weight source";
     return false;
   }
-  return i4r->Start(weights, cache_bytes, draft_recency, error);
+  return i4r->Start(weights, cache_limit_bytes, draft_recency, error);
+}
+
+::gufo::expert_stream::Store* I4rExpertStore(const WeightSource& source) {
+  const auto* i4r = dynamic_cast<const I4rWeightSource*>(&source);
+  return i4r ? i4r->Store() : nullptr;
 }
 
 bool TagI4rExperts(ModelWeights& weights, std::deque<I4rExperts>& states,

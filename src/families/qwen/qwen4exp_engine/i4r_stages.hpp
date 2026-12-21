@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <gufo/ext/experimental/expert_stream.hpp>
 #include <memory>
 #include <string>
 
@@ -39,17 +40,33 @@ bool TagI4rExperts(ModelWeights& weights, std::deque<I4rExperts>& states,
 /// Uploads a tensor TagI4rExperts tagged, in the layout the kernels read.
 Tensor UploadI4rExperts(const TensorRef& tensor, UploadContext& upload);
 /// `inner` with its I4R128 expert tensors tagged on BindTrunk and uploaded by
-/// UploadI4rExperts; everything else is forwarded. With `stream_experts`,
-/// the trunk's I4R7S experts are not uploaded: StartI4rStreaming serves them.
+/// UploadI4rExperts; everything else is forwarded.
 std::unique_ptr<WeightSource> WithI4rExperts(
-    std::unique_ptr<WeightSource> inner, bool stream_experts = false);
-/// After the upload of a source WithI4rExperts made with stream_experts:
-/// creates the trunk's expert stream and fills its cache up to
-/// `cache_bytes`, with `draft_recency` (expert_stream::Policy). False (with a
-/// message) when the experts can't stream.
+    std::unique_ptr<WeightSource> inner);
+/// Whether every trunk layer's routed experts are I4R7S, which can stream.
+bool I4rExpertsStreamable(const ModelWeights& weights);
+/// Whether the trunk's experts must stream for the model to fit: they are
+/// I4R7S, and the model's files (the separate MTP file with `mtp`, the
+/// DFlash2 file at `dflash_path`) plus `headroom_bytes` exceed the memory
+/// available (HostAvailableBytes). Logs the choice when it streams.
+bool I4rExpertsNeedStreaming(const WeightSource& source,
+                             const ModelWeights& weights, bool mtp,
+                             const std::string& dflash_path,
+                             std::uint64_t headroom_bytes);
+/// Between BindTrunk and the upload of a source WithI4rExperts made: the
+/// trunk's experts are not uploaded; StartI4rStreaming serves them. False
+/// (with a message) for another source.
+bool StreamI4rExperts(WeightSource& source, std::string* error);
+/// After that upload: creates the trunk's expert stream, its cache bounded
+/// by `cache_limit_bytes` (0: by the host's grant alone) and with
+/// `draft_recency` (expert_stream::Policy). Nothing is cached until the host
+/// sizes the cache (I4rExpertStore, expert_stream::Store::Fit). False (with
+/// a message) when the experts can't stream.
 bool StartI4rStreaming(WeightSource& source, const ModelWeights& weights,
-                       std::uint64_t cache_bytes, double draft_recency,
+                       std::uint64_t cache_limit_bytes, double draft_recency,
                        std::string* error);
+/// The store StartI4rStreaming created for `source`, or null.
+::gufo::expert_stream::Store* I4rExpertStore(const WeightSource& source);
 /// The GGUF stages, which also run the MoE FFN of I4R128 expert layers.
 /// `streamed_experts`: some layers stream, so decode passes run without
 /// HIP graphs (the store routes on the host per layer).

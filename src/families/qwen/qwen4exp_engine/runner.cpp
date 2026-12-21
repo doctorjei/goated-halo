@@ -478,6 +478,13 @@ public:
           memory->free_bytes > deferred ? memory->free_bytes - deferred : 0;
       gufo::hip::LogStateCapacity(*memory, *capacity, session_bytes, deferred);
     }
+    // Serving sizes a streamed expert cache after the sessions and the
+    // prompt cache (as DeepSeek V4.1; the automatic prompt-cache budget).
+    TextRunnerExpertCacheClaim experts{};
+    if (auto* store = model_->ExpertStore()) {
+      experts.store = store;
+      experts.headroom_bytes = kExpertCacheHeadroomBytes;
+    }
     // Admission charges complete snapshot payloads. Flash-Next can retain
     // mutable state and protected K/V rows in private device storage.
     return {
@@ -492,6 +499,7 @@ public:
         .requires_device_runtime_lock = true,
         .demand_mapped_state_bytes =
             model_->DemandMappedBytes(mode, max_context_),
+        .expert_cache = experts,
     };
   }
 

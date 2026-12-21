@@ -22,15 +22,14 @@ namespace gufo::ext::qwen::qwen4exp {
 class I4rExpertStream {
 public:
   /// Null (with a message) unless every trunk layer's gate, up and down
-  /// experts are I4R7S in a mapped file of `regions`. `draft_recency`:
-  /// expert_stream::Policy::draft_recency (0 is off).
+  /// experts are I4R7S in a mapped file of `regions`. `cache_limit_bytes`
+  /// and `draft_recency`: expert_stream::Policy's (0 is unbounded, off).
+  /// Nothing is cached until the host sizes the cache (Store::Fit).
   static std::unique_ptr<I4rExpertStream> Create(
       const ::gufo::models::qwen4exp::ModelWeights& weights,
       std::span<const ::gufo::core::GgufMappedRegion> regions,
-      double draft_recency, std::string* error);
-
-  /// Sizes the cache to `cache_bytes` and fills it (expert_stream::Store::Fit).
-  bool Fit(std::uint64_t cache_bytes);
+      std::uint64_t cache_limit_bytes, double draft_recency,
+      std::string* error);
 
   /// Makes layer `layer`'s routed experts readable for `n_tokens` rows of
   /// device `ids` ([n_tokens][used]); `tables` takes the gate, up and down
