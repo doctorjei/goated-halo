@@ -163,6 +163,17 @@
         "flash-next-q4"
       ],
       "help": "Streamed expert cache bytes; implies --stream-experts"
+    },
+    {
+      "name": "--expert-draft-recency",
+      "type": "number",
+      "commands": [
+        "serve"
+      ],
+      "providers": [
+        "flash-next-q4"
+      ],
+      "help": "Streamed experts: how much a generated pass's own tokens keep the experts they usually route from eviction, 0 (default, off) to 1"
     }
   ],
   "targets": {
