@@ -1,5 +1,6 @@
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -194,6 +195,49 @@ void TestBatch(std::uint32_t n_tokens, bool prompt = false) {
   }
 }
 
+// RouterNearMisses against a host ranking: descending logit, lowest index on
+// ties, -1 past the experts. Rows are `stride` floats, wider than the experts.
+void TestNearMisses(std::uint32_t n_experts, std::uint32_t skip,
+                    std::uint32_t count) {
+  constexpr std::uint32_t kTokens = 5;
+  const std::uint32_t stride = n_experts + 3;
+  std::vector<float> logits(std::size_t{kTokens} * stride, 99.0F);
+  for (std::uint32_t t = 0; t < kTokens; ++t)
+    for (std::uint32_t e = 0; e < n_experts; ++e)
+      // Values repeat every 64 experts, so most ranks are ties.
+      logits[std::size_t{t} * stride + e] = Value(e % 64, t + 1);
+  std::vector<std::int32_t> want(std::size_t{kTokens} * count, -1);
+  for (std::uint32_t t = 0; t < kTokens; ++t) {
+    std::vector<std::uint32_t> order(n_experts);
+    for (std::uint32_t e = 0; e < n_experts; ++e)
+      order[e] = e;
+    const float* row = logits.data() + std::size_t{t} * stride;
+    std::stable_sort(
+        order.begin(), order.end(),
+        [row](std::uint32_t a, std::uint32_t b) { return row[a] > row[b]; });
+    for (std::uint32_t i = 0; i < count && skip + i < n_experts; ++i)
+      want[std::size_t{t} * count + i] =
+          static_cast<std::int32_t>(order[skip + i]);
+  }
+  float* d_logits = Device(logits);
+  std::int32_t* d_out = nullptr;
+  Expect(hipMalloc(&d_out, want.size() * sizeof(std::int32_t)) == hipSuccess,
+         "hipMalloc");
+  std::vector<std::int32_t> got(want.size(), -2);
+  Expect(rocm::RouterNearMisses(d_logits, stride, kTokens, n_experts, skip,
+                                count, d_out, nullptr) &&
+             hipMemcpy(got.data(), d_out, got.size() * sizeof(std::int32_t),
+                       hipMemcpyDeviceToHost) == hipSuccess,
+         "near-miss launch");
+  for (std::size_t i = 0; i < want.size(); ++i)
+    Expect(got[i] == want[i], std::to_string(n_experts) + " experts: rank " +
+                                  std::to_string(skip + i % count) + " got " +
+                                  std::to_string(got[i]) + ", want " +
+                                  std::to_string(want[i]));
+  Expect(hipFree(d_logits) == hipSuccess && hipFree(d_out) == hipSuccess,
+         "hipFree");
+}
+
 }  // namespace
 
 int main() {
@@ -211,5 +255,9 @@ int main() {
   TestBatch(40, true);    // the same batch on the prompt-pass kernels
   TestBatch(300, true);   // several 64-token tiles per expert
   TestBatch(4200, true);  // 128-token tiles, full and partial
+
+  TestNearMisses(512, 8, 8);  // Flash-Next: router ranks 9-16
+  TestNearMisses(700, 8, 8);  // the 1024-expert kernel
+  TestNearMisses(12, 8, 8);   // ranks past the experts are -1
   return 0;
 }
