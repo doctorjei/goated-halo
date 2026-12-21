@@ -1150,11 +1150,15 @@ ext::qwen::qwen4exp::StageContext Executor::StageCtx(
     const DeviceLayer* l, std::uint32_t n_tokens,
     std::string* error_msg) const noexcept {
   namespace fn = ext::qwen::qwen4exp;
-  return {
-      stream_,         prefill_phase ? fn::Phase::kPrompt : fn::Phase::kDecode,
-      n_tokens,        l != nullptr ? LayerHandle(*l) : fn::Layer{},
-      stage_defaults_, stage_scratch_,
-      error_msg};
+  return {stream_,
+          prefill_phase ? fn::Phase::kPrompt : fn::Phase::kDecode,
+          n_tokens,
+          l != nullptr ? LayerHandle(*l) : fn::Layer{},
+          stage_defaults_,
+          stage_scratch_,
+          error_msg,
+          row_tokens_.size() == n_tokens ? row_tokens_
+                                         : std::span<const std::int32_t>{}};
 }
 
 bool Executor::StageLinear(const DeviceTensor& w,

@@ -264,6 +264,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // buffers the graph nodes point at: tokens, the control block (positions
   // the kernels read on the device) and the n-gram rows.
   std::copy(tokens.begin(), tokens.end(), tokens_host_);
+  const RowTokensScope row_tokens{row_tokens_};
+  row_tokens_ = {tokens_host_, tokens.size()};
   // A decode pass rebuilds a pending rollback's recurrent state itself;
   // every decode-sized pass passes the word, so captured graphs read it.
   const bool lazy_gdn = lazy_rollback_ && n <= kVecBatch;

@@ -65,6 +65,10 @@ struct StageContext {
   const DefaultStages& defaults;
   void* scratch;  ///< The ScratchBytes() region; null when none was asked.
   std::string* error;
+  /// Host token ids of the call's n_tokens rows, in row order; empty when
+  /// the call doesn't run a pass's own rows (model-level projections, the
+  /// draft block). Valid during the call.
+  std::span<const std::int32_t> tokens{};
 };
 
 /// The activation rows a linear reads. Output row r (of rows * slots) reads

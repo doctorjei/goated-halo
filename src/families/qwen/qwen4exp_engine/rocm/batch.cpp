@@ -982,11 +982,15 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
   // Experts in a format of their own run in the MoeFfn stage, kDecodeRows
   // rows at a time (the scratch holds that many).
   if (l.ffn_gate_exps.format_state != nullptr) {
+    const std::span<const std::int32_t> pass_tokens = row_tokens_;
     for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
+      const std::uint32_t n = std::min(kDecodeRows, rows - r);
       UseScratch(RowScratch(base, r));
+      if (pass_tokens.size() == rows)
+        row_tokens_ = pass_tokens.subspan(r, n);
       const bool ok = Moe(l, x + std::size_t{r} * c.hidden_size,
-                          out + std::size_t{r} * c.hidden_size,
-                          std::min(kDecodeRows, rows - r), error);
+                          out + std::size_t{r} * c.hidden_size, n, error);
+      row_tokens_ = pass_tokens;
       UseScratch(base);
       if (!ok)
         return false;
@@ -1447,6 +1451,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
     }
   }
+  const RowTokensScope row_tokens{row_tokens_};
+  row_tokens_ = {tokens_host_, rows};
   if (c.ple_layer >= 0) {
     if (ngram_ == nullptr ||
         !ngram_->StartRead(std::span(host_rows_).first(rows * c.ple_heads),
