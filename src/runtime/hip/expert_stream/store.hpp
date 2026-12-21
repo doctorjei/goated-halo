@@ -109,6 +109,12 @@ struct Policy {
   std::string trace_path;
   /* Prefix of log lines and errors. */
   std::string log_tag = "experts";
+  /* Draft recency, 0 (off) to 1: at the start of each generated pass (its
+   * layer-0 Prepare, before the table learns the pass's rows), P[unit] =
+   * the chance the pass's row tokens route the unit (SetRowTokens;
+   * TokenRoutes::DraftProbabilities), and victim scoring shrinks each age to
+   * age x (1 - draft_recency x P). Prompt passes have P = 0. */
+  double draft_recency = 0;
 };
 
 struct Stats {
@@ -288,6 +294,10 @@ public:
   bool PrefetchIdle() const;
   Stats GetStats() const;
   void Log() const;
+  /* The host token ids of the rows the next Prepare routes, and whether they
+   * are generated (decode or verify) rows; with Policy::draft_recency the
+   * store learns what each token routes. Each Prepare clears them. */
+  void SetRowTokens(const int32_t* tokens, uint32_t n, bool generated);
 
 private:
   explicit Store(std::unique_ptr<Impl> impl);

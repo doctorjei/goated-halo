@@ -44,6 +44,11 @@ gufo_add_test(hip_weight_upload_test
   LIBS gufo_core
   LABELS hip gpu rdna35 core-gpu)
 
+gufo_add_test(token_routes_test
+  SOURCES token_routes_test.cpp
+  LIBS gufo_expert_stream_hip
+  LABELS cpu)
+
 gufo_add_test(expert_stream_test
   SOURCES expert_stream_test.cpp
   LIBS gufo_expert_stream_hip

@@ -37,6 +37,7 @@
 #include "src/runtime/hip/admission_query.hpp"
 #include "src/runtime/hip/expert_stream/file_reads.hpp"
 #include "src/runtime/hip/expert_stream/read_pool.hpp"
+#include "src/runtime/hip/expert_stream/token_routes.hpp"
 #include "src/runtime/hip/managed_alloc.hpp"
 #include "src/runtime/hip/remap_barrier_device.hpp"
 #include "src/runtime/logging/logging.hpp"
@@ -388,10 +389,20 @@ struct Store::Impl {
     if (l > prepare_layer)
       age -= std::min<uint64_t>(
           age, std::min<uint64_t>(prepare_rows, policy.clock_rows));
-    return -static_cast<double>(age) / e.protect;
+    const double draft =  // Policy::draft_recency
+        draft_p.empty()
+            ? 0.0
+            : policy.draft_recency * draft_p[uint64_t{l} * n_expert + x];
+    return -static_cast<double>(age) * (1.0 - draft) / e.protect;
   }
   uint32_t prepare_layer = 0;  // the layer Prepare is on, and its pass's rows
   uint32_t prepare_rows = 0;
+  /* Policy::draft_recency: the token table, P per unit for this pass, and the
+   * next Prepare's rows (SetRowTokens). */
+  std::unique_ptr<TokenRoutes> draft_table;
+  std::vector<float> draft_p;
+  std::vector<int32_t> row_tokens;
+  bool rows_generated = false;
   /* Prepare's per-expert working sets, sized once (Prepare calls are
    * serialized; Prefetch runs on another thread and keeps its own). */
   std::vector<uint32_t> counts, recent, stage_row;
@@ -1087,7 +1098,8 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
       layout.experts >= layout.top_k && layout.max_batch_tokens &&
       policy.demand_stage_rows &&
       (!layout.table_experts || layout.table_experts >= layout.experts) &&
-      policy.prefetch_stage_rows >= 2;
+      policy.prefetch_stage_rows >= 2 && policy.draft_recency >= 0.0 &&
+      policy.draft_recency <= 1.0;
   for (const auto& pieces : layout.layers) {
     valid = valid && pieces.size() == layout.pieces;
     for (const Piece& piece : pieces)
@@ -1127,6 +1139,13 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
   store->entry_table =
       std::make_unique<Entry[]>(uint64_t{n_layer} * layout.experts);
   store->table_entries = uint64_t{n_layer} * layout.experts;
+  if (policy.draft_recency > 0.0) {
+    store->draft_table = std::make_unique<TokenRoutes>(store->table_entries);
+    store->draft_p.assign(store->table_entries, 0.0f);
+    gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, tag,
+                                       "expert draft recency %g",
+                                       policy.draft_recency);
+  }
   store->rank_of.assign(store->table_entries,
                         static_cast<uint32_t>(policy.ranking.size()));
   for (size_t i = 0; i < policy.ranking.size(); ++i)
@@ -2041,6 +2060,21 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     std::copy_n(row, top_k, ids.begin() + static_cast<size_t>(t) * top_k);
   }
   ids.resize(n_routes);
+  if (store->draft_table) {
+    // Draft recency: P from a generated pass's own rows at its start, before
+    // the table learns them; prompt passes have P = 0.
+    const std::vector<int32_t>& rows = store->row_tokens;
+    const bool known = rows.size() == n_tokens;
+    if (layer == 0 && known && store->rows_generated)
+      store->draft_table->DraftProbabilities(rows.data(), n_tokens,
+                                             &store->draft_p);
+    else if (layer == 0)
+      std::fill(store->draft_p.begin(), store->draft_p.end(), 0.0f);
+    if (known)
+      store->draft_table->LearnLayer(rows.data(), n_tokens, ids.data(), top_k,
+                                     layer, n_expert);
+  }
+  store->row_tokens.clear();
   std::vector<uint32_t>& counts = store->counts;
   std::vector<uint32_t>& recent = store->recent;
   std::fill(counts.begin(), counts.end(), 0u);
@@ -2448,6 +2482,11 @@ bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
 }
 
 }  // namespace
+
+void Store::SetRowTokens(const int32_t* tokens, uint32_t n, bool generated) {
+  impl_->row_tokens.assign(tokens, tokens + n);
+  impl_->rows_generated = generated;
+}
 
 bool Store::Prepare(uint32_t layer, const int32_t* routes, uint32_t n_tokens,
                     const void** tables, bool (*overlap)(void*, const Overlap*),
