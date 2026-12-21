@@ -1225,6 +1225,16 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     expert_cache_bytes = static_cast<std::uint64_t>(*bytes);
     stream_experts = true;
   }
+  double expert_draft_recency = 0;
+  if (const auto* w = ext::FindOption<double>(options.provider_options,
+                                              "--expert-draft-recency")) {
+    if (!(*w >= 0.0 && *w <= 1.0)) {
+      if (error)
+        *error = "--expert-draft-recency must be from 0 to 1";
+      return nullptr;
+    }
+    expert_draft_recency = *w;
+  }
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
@@ -1241,6 +1251,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .low_memory = low_memory,
           .stream_experts = stream_experts,
           .expert_cache_bytes = expert_cache_bytes,
+          .expert_draft_recency = expert_draft_recency,
           .traits = &traits,
           .dflash2_costs = dflash2_costs,
           .ops = &ops,

@@ -97,6 +97,9 @@ struct ModelOptions {
   /// `--expert-cache-bytes`; i4r_streaming.hpp) instead of uploading them.
   bool stream_experts = false;
   std::uint64_t expert_cache_bytes = 0;
+  /// Streamed experts: draft recency (`--expert-draft-recency`;
+  /// expert_stream::Policy::draft_recency), 0 is off.
+  double expert_draft_recency = 0;
   /// The model this engine runs (required): its geometry, names and the
   /// shared defaults it overrides (model_traits.hpp). Outlives the Model.
   const ModelTraits* traits = nullptr;

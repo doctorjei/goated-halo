@@ -45,9 +45,11 @@ std::unique_ptr<WeightSource> WithI4rExperts(
     std::unique_ptr<WeightSource> inner, bool stream_experts = false);
 /// After the upload of a source WithI4rExperts made with stream_experts:
 /// creates the trunk's expert stream and fills its cache up to
-/// `cache_bytes`. False (with a message) when the experts can't stream.
+/// `cache_bytes`, with `draft_recency` (expert_stream::Policy). False (with a
+/// message) when the experts can't stream.
 bool StartI4rStreaming(WeightSource& source, const ModelWeights& weights,
-                       std::uint64_t cache_bytes, std::string* error);
+                       std::uint64_t cache_bytes, double draft_recency,
+                       std::string* error);
 /// The GGUF stages, which also run the MoE FFN of I4R128 expert layers.
 /// `streamed_experts`: some layers stream, so decode passes run without
 /// HIP graphs (the store routes on the host per layer).

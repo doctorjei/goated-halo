@@ -289,7 +289,8 @@ std::shared_ptr<Model> Model::Load(
   }
   if (options.stream_experts &&
       !ext::qwen::qwen4exp::StartI4rStreaming(
-          *m->source_, *m->weights_, options.expert_cache_bytes, error_msg)) {
+          *m->source_, *m->weights_, options.expert_cache_bytes,
+          options.expert_draft_recency, error_msg)) {
     return nullptr;
   }
   if (m->mtp_weights_ && m->device_->output().format_state != nullptr) {

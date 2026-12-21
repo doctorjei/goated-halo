@@ -16,7 +16,7 @@ using ::gufo::models::qwen4exp::TensorRef;
 std::unique_ptr<I4rExpertStream> I4rExpertStream::Create(
     const ModelWeights& weights,
     std::span<const ::gufo::core::GgufMappedRegion> regions,
-    std::string* error) {
+    double draft_recency, std::string* error) {
   const auto fail = [&](std::string why) {
     if (error != nullptr)
       *error = "streamed experts: " + std::move(why);
@@ -64,6 +64,7 @@ std::unique_ptr<I4rExpertStream> I4rExpertStream::Create(
   }
   es::Policy policy;
   policy.log_tag = "qwen4exp experts";
+  policy.draft_recency = draft_recency;
   auto s = std::unique_ptr<I4rExpertStream>(new I4rExpertStream());
   s->store_ = es::Store::Create(layout, policy);
   if (!s->store_)
@@ -95,8 +96,11 @@ bool I4rExpertStream::Fit(std::uint64_t cache_bytes) {
 bool I4rExpertStream::Prepare(std::uint32_t layer, const std::int32_t* ids,
                               std::uint32_t n_tokens, hipStream_t stream,
                               std::array<const std::uint8_t* const*, 3>* tables,
-                              const float* router,
-                              std::uint32_t router_stride) {
+                              const float* router, std::uint32_t router_stride,
+                              std::span<const std::int32_t> tokens,
+                              Phase phase) {
+  if (tokens.size() == n_tokens)
+    store_->SetRowTokens(tokens.data(), n_tokens, phase != Phase::kPrompt);
   const std::int32_t* routes = ids;
   std::uint32_t route_width = 0;
   // Decode-sized passes: each row's routed ids, then its router ranks
