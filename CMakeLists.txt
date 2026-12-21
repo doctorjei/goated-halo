@@ -404,7 +404,8 @@ if (ENGINE_ENABLE_HIP)
   add_library(gufo_expert_stream_hip STATIC
     src/runtime/hip/expert_stream/file_reads.cpp
     src/runtime/hip/expert_stream/store.cpp
-    src/runtime/hip/expert_stream/store_setup.cpp)
+    src/runtime/hip/expert_stream/store_setup.cpp
+    src/runtime/hip/expert_stream/token_routes.cpp)
   target_compile_definitions(gufo_expert_stream_hip PRIVATE _GNU_SOURCE
     ENGINE_ENABLE_HIP=1)
   target_link_libraries(gufo_expert_stream_hip PUBLIC gufo_hip_host
@@ -2651,6 +2652,11 @@ endfunction()
     target_link_libraries(hip_weight_upload_test PRIVATE gufo_core)
     add_test(NAME hip_weight_upload_test COMMAND hip_weight_upload_test)
     set_tests_properties(hip_weight_upload_test PROPERTIES LABELS "hip;gpu;rdna35")
+
+    add_executable(token_routes_test tests/runtime/hip/token_routes_test.cpp)
+    target_link_libraries(token_routes_test PRIVATE gufo_expert_stream_hip)
+    add_test(NAME token_routes_test COMMAND token_routes_test)
+    set_tests_properties(token_routes_test PROPERTIES LABELS "hip;cpu")
 
     add_executable(expert_stream_test tests/runtime/hip/expert_stream_test.cpp)
     target_link_libraries(expert_stream_test PRIVATE gufo_expert_stream_hip)
