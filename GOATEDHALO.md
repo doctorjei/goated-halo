@@ -79,6 +79,15 @@ Q8_0 MTP head unless noted; times are first token unless noted.
 - **I4R128 quantizer and I4R7S converter**: `tools/i4r128/` writes I4R128
   models from BF16 weights, including the rotation metadata and sign tensors,
   and `to_i4r7s.py` rewrites them as I4R7S ([README](tools/i4r128/README.md)).
+- **Checkpoint doubling** (`--checkpoint-doubling N`, default 4): each
+  conversation keeps its system prompt's RAM checkpoint (pinned), one per turn
+  and the newest reply's, instead of Gufo's grid and retry checkpoints. Turns
+  that add 4,096 tokens or fewer share the previous turn's checkpoint, and
+  older turn checkpoints thin so the gap between kept ones doubles every `N`:
+  at most F(x) = 2^⌊(x−1)/N⌋ + F(x−1) turns back for the x-th, 25 checkpoints
+  at 200 turns with `N = 4`. Measured on Flash-Next's T2 run, Gufo kept 99 to
+  113 checkpoints (12–14 GiB) at 36 turns; the schedule keeps at most 15
+  there (computed, not yet measured).
 - **System prompt warm-up**: the server saves the newest system message of
   1,024 tokens or more and prefills it at the next start, so the first
   conversation after a restart finds it cached (`--warm-system-prompt`;
@@ -129,6 +138,7 @@ own; `--expert-cache-bytes N` bounds their cache. The stock Q4 GGUF on the
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `--warm-system-prompt` | `auto` | `auto`: save the newest system message of 1,024+ tokens, one file per model, under `--cache-disk` or `~/.cache/gufo`, and prefill it at startup. `FILE`: warm from a fixed file, written only while it is missing. `off`: neither. |
+| `--checkpoint-doubling` | `4` (`1` with `--low-memory`) | RAM checkpoints per conversation: the system prompt's, one per turn on the doubling schedule, and the newest reply's. `0` keeps every turn, `-1` only the system prompt's, `gufo` Gufo's own selection. |
 | `--low-memory` | off | Spend no extra memory for speed: the wide prompt-pass scratch is mapped per pass and returned after it, as in Gufo. Without it the set stays mapped while 8 GiB of device and host memory stay free. |
 | `--kv-cache` | `q8_0` | `f16`: full-precision attention keys and values, as in Gufo, at about twice the memory. |
 | `--stream-experts` | when the model does not fit | Stream I4R7S routed experts from their files through a device cache instead of uploading them all. |
