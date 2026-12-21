@@ -102,6 +102,15 @@ In a container with a memory limit, the cache is budgeted against the room
 under the limit, and session state against the GPU memory it uses, unless
 the kernel charges GPU memory to the container.
 
+Within the budget, each conversation keeps a few checkpoints, set by
+`--checkpoint-doubling N` (default 4): its system prompt's, one per turn, and
+the newest reply's. A turn that adds 4,096 tokens or fewer shares the previous
+turn's checkpoint, and older turn checkpoints thin out so the gap between kept
+ones doubles every `N` of them. A long conversation then keeps 20 to 35
+checkpoints, and an edit or rewind restores the nearest one at or before it.
+`0` keeps every turn, `-1` keeps only the system prompt's, and `gufo` keeps
+Gufo's own selection instead.
+
 A checkpoint that can't fit in the RAM budget is kept on disk only, or not at
 all without `--cache-disk`. Size an explicit `--cache-ram-bytes` to at least
 the model's state per token times your longest conversation, plus about 10%:

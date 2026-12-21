@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cmath>
 #include <map>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 
@@ -1713,7 +1714,82 @@ void DiskCaptureKeepsPrefixesWithoutDiskCopy() {
   }
   assert(orders[0] == orders[1]);
 }
+// --checkpoint-doubling: grid and retry kinds are refused, the branch point
+// is pinned, a turn closer than kCheckpointCoalesceTokens to the previous
+// turn checkpoint shares it, and turn checkpoints thin on the schedule.
+void CheckpointDoublingSchedule() {
+  constexpr int d = 4;
+  SetCheckpointDoubling(CheckpointDoubling{d});
+  {
+    Fixture f;
+    std::vector<Token> tokens(1000);
+    std::iota(tokens.begin(), tokens.end(), 1);
+    const auto admit = [&](RetentionPurpose purpose) {
+      return f.policy.Admit({tokens, {1}, {}, purpose, 0, {}, true, {}},
+                            [&] { return IndexCheckpoint(f.ledger, tokens); });
+    };
+    assert(admit(RetentionPurpose::kBranchPoint));
+    const auto pin = f.log.events.back().checkpoint;
+    // Expected ages of the kept turn checkpoints, as the schedule's own
+    // step computes them; boundary of each turn checkpoint by turn.
+    std::vector<std::uint64_t> ages;
+    std::map<std::uint64_t, std::uint64_t> turn_of;
+    std::set<std::uint64_t> kept;
+    for (std::uint64_t t = 1; t <= 40; ++t) {
+      const auto next = static_cast<Token>(tokens.size() + 1);
+      tokens.resize(tokens.size() + kCheckpointCoalesceTokens + 1);
+      std::iota(tokens.end() - kCheckpointCoalesceTokens - 1, tokens.end(),
+                next);
+      assert(!admit(RetentionPurpose::kRetry));
+      assert(!admit(RetentionPurpose::kHistory));
+      const auto before = f.log.events.size();
+      assert(admit(RetentionPurpose::kContinuation));
+      for (auto i = before; i < f.log.events.size(); ++i) {
+        const auto& e = f.log.events[i];
+        if (e.action == RetentionAction::kAdmitted) {
+          turn_of[e.checkpoint.value] = t;
+          kept.insert(e.checkpoint.value);
+        } else if (e.action == RetentionAction::kRemoved) {
+          assert(e.reason == RetentionReason::kSchedule);
+          assert(e.checkpoint != pin);
+          kept.erase(e.checkpoint.value);
+        }
+      }
+      for (auto& age : ages)
+        ++age;
+      ages.insert(ages.begin(), 1);
+      while (const auto drop = NextDoublingDrop(ages, d))
+        ages.erase(ages.begin() + static_cast<std::ptrdiff_t>(*drop));
+      std::vector<std::uint64_t> actual;
+      for (const auto id : kept)
+        actual.push_back(t + 1 - turn_of[id]);
+      std::ranges::sort(actual);
+      assert(actual == ages);
+      // A turn that grew less than the threshold shares the checkpoint.
+      tokens.push_back(next + kCheckpointCoalesceTokens + 1);
+      assert(!admit(RetentionPurpose::kContinuation));
+      tokens.pop_back();
+    }
+    assert(f.policy.Size() == ages.size() + 1);
+  }
+  SetCheckpointDoubling(CheckpointDoubling{CheckpointDoubling::kNone});
+  {
+    Fixture f;
+    std::vector<Token> tokens(1000);
+    std::iota(tokens.begin(), tokens.end(), 1);
+    assert(f.policy.Admit(
+        {tokens, {1}, {}, RetentionPurpose::kBranchPoint, 0, {}, true, {}},
+        [&] { return IndexCheckpoint(f.ledger, tokens); }));
+    tokens.resize(9000, 7);
+    assert(!f.policy.Admit(
+        {tokens, {1}, {}, RetentionPurpose::kContinuation, 0, {}, true, {}},
+        [&] { return IndexCheckpoint(f.ledger, tokens); }));
+    assert(f.policy.Size() == 1);
+  }
+  SetCheckpointDoubling(std::nullopt);
+}
 int main() {
+  CheckpointDoublingSchedule();
   CostIntervals();
   PressureDemotionRespectsDiskOptOut();
   RecentCoveredTurnsSurviveOlderHistory();

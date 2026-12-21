@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace gufo::cache {
 namespace {
@@ -570,7 +571,7 @@ std::size_t RetentionPolicy::Victim(const RetentionRequest& r,
                 resumed_tail
             ? 2
             : MaxRank(r.purpose);
-    if (!records_[i].checkpoint || Persisting(i) ||
+    if (!records_[i].checkpoint || records_[i].pinned || Persisting(i) ||
         std::ranges::find(r.protected_checkpoints,
                           records_[i].checkpoint->Id()) !=
             r.protected_checkpoints.end())
@@ -771,6 +772,76 @@ bool RetentionPolicy::Reclaim(const RetentionRequest& r) {
   return true;
 }
 
+// The deepest retained turn checkpoint `r` extends: its conversation's
+// previous turn.
+std::size_t RetentionPolicy::TurnParent(const RetentionRequest& r) const {
+  std::size_t parent = limit_;
+  for (std::size_t i = 0; i < limit_; ++i) {
+    const auto& e = records_[i];
+    if (!e.scheduled || !e.checkpoint ||
+        e.checkpoint->Compatibility() != r.compatibility ||
+        e.checkpoint->Input() != r.input ||
+        e.checkpoint->Boundary() >= r.tokens.size() ||
+        !Prefix(e.checkpoint->Tokens(), r.tokens))
+      continue;
+    if (parent == limit_ || e.depth > records_[parent].depth)
+      parent = i;
+  }
+  return parent;
+}
+
+// After turn checkpoint `added`: frontiers of its conversation's earlier turns
+// go (the newest turn keeps its own until the next one arrives; a rewind's
+// abandoned branch goes with them), then the doubling schedule thins the
+// turn checkpoints `added` extends. A record another request still needs,
+// one a disk job writes, or one two continuations extended stays.
+void RetentionPolicy::Schedule(std::size_t added, const RetentionRequest& r,
+                               int d) {
+  const auto keep = [&](std::size_t i) {
+    return records_[i].pinned || records_[i].forked || Persisting(i) ||
+           std::ranges::find(r.protected_checkpoints,
+                             records_[i].checkpoint->Id()) !=
+               r.protected_checkpoints.end();
+  };
+  std::size_t parent = limit_;
+  for (std::size_t i = 0; i < limit_; ++i)
+    if (i != added && records_[i].scheduled && records_[i].checkpoint &&
+        records_[i].depth + 1 == records_[added].depth &&
+        records_[i].below[added])
+      parent = i;
+  for (std::size_t i = 0; i < limit_; ++i) {
+    if (i == added || !records_[i].checkpoint ||
+        records_[i].checkpoint->Purpose() != CheckpointPurpose::kGenerated ||
+        keep(i))
+      continue;
+    const bool earlier = records_[i].below[added];
+    const bool abandoned = parent != limit_ && records_[parent].below[i];
+    if (earlier || abandoned)
+      Erase(i, RetentionReason::kSchedule, Priority(i, &r));
+  }
+  if (d <= CheckpointDoubling::kEveryTurn)
+    return;
+  std::vector<std::size_t> chain{added};
+  for (std::size_t i = 0; i < limit_; ++i)
+    if (i != added && records_[i].scheduled && records_[i].checkpoint &&
+        records_[i].below[added])
+      chain.push_back(i);
+  std::ranges::sort(chain, [&](std::size_t a, std::size_t b) {
+    return records_[a].depth > records_[b].depth;
+  });
+  std::vector<std::uint64_t> ages;
+  for (const auto i : chain)
+    ages.push_back(records_[added].depth + 1 - records_[i].depth);
+  while (const auto drop = NextDoublingDrop(ages, d)) {
+    const auto i = chain[*drop];
+    if (keep(i))
+      break;
+    Erase(i, RetentionReason::kSchedule, Priority(i, &r));
+    chain.erase(chain.begin() + static_cast<std::ptrdiff_t>(*drop));
+    ages.erase(ages.begin() + static_cast<std::ptrdiff_t>(*drop));
+  }
+}
+
 bool RetentionPolicy::Admit(const RetentionRequest& r, const Capture& capture) {
   auto purpose = r.purpose;
   const auto refuse = [&](RetentionReason reason) {
@@ -782,6 +853,24 @@ bool RetentionPolicy::Admit(const RetentionRequest& r, const Capture& capture) {
     return refuse(RetentionReason::kCancelled);
   if (r.tokens.empty() || r.stable > r.tokens.size() || !capture)
     return refuse(RetentionReason::kInvalid);
+  // --checkpoint-doubling keeps the pinned branch points, one checkpoint
+  // per turn on its schedule and the newest turn's frontier.
+  const auto doubling = CheckpointDoublingSetting();
+  if (doubling) {
+    if (purpose == RetentionPurpose::kRetry ||
+        purpose == RetentionPurpose::kHistory)
+      return refuse(RetentionReason::kSchedule);
+    if (purpose == RetentionPurpose::kContinuation &&
+        doubling->d == CheckpointDoubling::kNone)
+      return refuse(RetentionReason::kSchedule);
+    if (purpose == RetentionPurpose::kContinuation && !r.optional_frontier) {
+      const auto parent = TurnParent(r);
+      if (parent != limit_ &&
+          r.tokens.size() <= records_[parent].checkpoint->Boundary() +
+                                 kCheckpointCoalesceTokens)
+        return refuse(RetentionReason::kSchedule);
+    }
+  }
   const auto limits = ledger_.Limits();
   if (r.new_payload_bytes > limits.total_bytes ||
       r.new_payload_bytes > limits.ram_bytes)
@@ -809,11 +898,12 @@ bool RetentionPolicy::Admit(const RetentionRequest& r, const Capture& capture) {
     return refuse(RetentionReason::kRecordCapacity);
   // An exact replacement keeps its conversation's reuse.
   std::optional<std::uint64_t> reused_at;
-  bool frontier_used = false, turn_reused = false;
+  bool frontier_used = false, turn_reused = false, pinned = false;
   if (exact != limit_) {
     reused_at = records_[exact].ReusedAt();
     frontier_used = records_[exact].frontier_used;
     turn_reused = records_[exact].turn_reused;
+    pinned = records_[exact].pinned;
   }
   while (true) {
     if (r.stop.stop_requested())
@@ -840,6 +930,7 @@ bool RetentionPolicy::Admit(const RetentionRequest& r, const Capture& capture) {
         reused_at = records_[exact].ReusedAt();
         frontier_used = records_[exact].frontier_used;
         turn_reused = records_[exact].turn_reused;
+        pinned = records_[exact].pinned;
         Erase(exact, RetentionReason::kExactReplacement, Priority(exact, &r));
       } else if (size_ == limit_) {
         const auto victim = Victim(r, true);
@@ -876,9 +967,20 @@ bool RetentionPolicy::Admit(const RetentionRequest& r, const Capture& capture) {
       Relate(target);
       if (r.reused || reused_at)
         e.SetReusedAt(r.reused ? admitted_bytes_ : *reused_at);
+      if (doubling) {
+        e.pinned = pinned || purpose == RetentionPurpose::kBranchPoint;
+        if (purpose == RetentionPurpose::kContinuation &&
+            !r.optional_frontier) {
+          const auto parent = TurnParent(r);
+          e.scheduled = true;
+          e.depth = parent == limit_ ? 1 : records_[parent].depth + 1;
+        }
+      }
       Emit(RetentionAction::kAdmitted, RetentionReason::kCaptured,
            e.checkpoint->Id(), e.checkpoint->Boundary(), purpose,
            Priority(target), e.last_used);
+      if (doubling && e.scheduled)
+        Schedule(target, r, doubling->d);
       return true;
     } catch (const ResourceExhausted&) {
       auto target = limit_;

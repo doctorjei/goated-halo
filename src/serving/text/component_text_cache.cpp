@@ -4134,7 +4134,7 @@ ComponentTextCache::Lease::PlannedCaptures(
        impl_->cached,
        stable,
        0,
-       true,
+       !cache::CheckpointDoublingSetting(),  // no grid under the schedule
        false,
        {},
        cache::GridLimit(impl_->cache->budget, private_bytes),

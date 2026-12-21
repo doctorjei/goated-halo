@@ -1,6 +1,7 @@
 #include "src/serving/text/text_serve_launch.hpp"
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -24,6 +25,7 @@
 #include "gufo/ext/registry.hpp"
 #include "src/platform/os/fs.hpp"
 #include "src/platform/os/mapped_file.hpp"
+#include "src/runtime/cache/checkpoint_schedule.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/logging/trace.hpp"
 #include "src/runtime/mem/ledger.hpp"
@@ -366,6 +368,27 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
   }
   // Before any runner samples the host for its cache budget.
   mem::SetHostReserveBytes(config.cache_ram_reserve_bytes);
+  // Before any runner creates its cache's retention policy.
+  if (config.checkpoint_doubling == "gufo") {
+    cache::SetCheckpointDoubling(std::nullopt);
+  } else {
+    cache::CheckpointDoubling doubling;
+    const auto& text = config.checkpoint_doubling;
+    if (!text.empty()) {
+      int d = 0;
+      const auto [end, error] =
+          std::from_chars(text.data(), text.data() + text.size(), d);
+      if (error != std::errc{} || end != text.data() + text.size() ||
+          d < cache::CheckpointDoubling::kNone) {
+        std::cerr << "Error: --checkpoint-doubling takes gufo or a whole "
+                     "number of at least -1, not '"
+                  << text << "'\n";
+        return ServeResult{.exit_code = 2};
+      }
+      doubling.d = d;
+    }
+    cache::SetCheckpointDoubling(doubling);
+  }
   // Every text runner declares a scheduling profile and the host splits
   // prompt passes beside decoders by layers.
   if (config.prefill_chunk_given) {
@@ -480,6 +503,11 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
   const auto provider_options = context.ParseProviderOptions();
   if (!provider_options)
     return ServeResult{.exit_code = 2};
+  // --low-memory keeps the fewest checkpoints: the gap doubles every turn.
+  if (const bool* low =
+          ext::FindOption<bool>(*provider_options, "--low-memory");
+      low && *low && config.checkpoint_doubling.empty())
+    cache::SetCheckpointDoubling(cache::CheckpointDoubling{1});
   // A missing draft model is the runner's to reject: a checkpoint may carry
   // its own draft.
   speculative_config.draft_model_path =

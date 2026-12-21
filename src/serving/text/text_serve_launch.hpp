@@ -60,6 +60,9 @@ struct TextServeConfig {
   std::chrono::seconds cache_disk_max_age{0};
   /// `--warm-system-prompt`: empty (auto), `off` or a file.
   std::string warm_system_prompt;
+  /// `--checkpoint-doubling`: empty (the default, 4), `gufo` or a whole
+  /// number of at least -1 (cache::CheckpointDoubling).
+  std::string checkpoint_doubling;
   bool log_progress = false;
   bool enable_yarn = false;
   std::string trace_path;

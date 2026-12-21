@@ -270,6 +270,8 @@ typedef struct GufoCliServeLlm {
   /* --cache-disk-max-age, already checked, in seconds. */
   GufoCliUnsigned cache_disk_max_age_seconds;
   GufoCliBytes warm_system_prompt;
+  /* --checkpoint-doubling: empty (default), "gufo" or a whole number. */
+  GufoCliBytes checkpoint_doubling;
   bool log_progress;
   GufoCliBytes trace_path;
   GufoCliUnsigned tp_world_size;

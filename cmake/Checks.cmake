@@ -16,6 +16,7 @@ set(gufo_pr_targets
   cache_streaming_test
   cache_tiered_test
   cache_retention_test
+  cache_checkpoint_schedule_test
   tp_peer_store_test tp_control_test tp_executor_test tp_serve_options_test
   sched_policy_test
   extension_runtime_test extension_role_test
