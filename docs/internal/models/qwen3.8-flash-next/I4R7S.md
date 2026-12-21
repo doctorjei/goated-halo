@@ -1,6 +1,6 @@
 # I4R7S Experts
 
-**I4R7S** is the GGUF weight type that will replace [I4R128](I4R128.md) for
+**I4R7S** is the GGUF weight type that replaces [I4R128](I4R128.md) for
 Flash-Next's routed experts. It stores the same values in **per-expert slabs**,
 so a routed expert can be read from disk in one aligned read per tensor. Only
 the byte order differs: codes, scales, nibble order and rotation are I4R128's.
@@ -53,5 +53,6 @@ tensor `X.weight` gets a record with `X_rot.su` and `X_rot.sv`, replacing
 set, as I4R7S. It moves bytes only, so values stay bit-identical, and copies
 every other tensor raw. It verifies its output by re-reading it.
 
-As of December 2026, the engine does not load I4R7S yet: GPU kernels and the
-loader come with a speed A/B against I4R128.
+The engine runs I4R7S experts resident, or streamed when the model does not
+fit or `--stream-experts` asks; it also repacks I4R128 experts into the same
+slabs at upload.
