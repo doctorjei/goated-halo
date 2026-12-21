@@ -2009,6 +2009,16 @@ private:
   // Pinned host staging the launched (or captured) work reads and writes.
   Session::Control* control_host_{nullptr};
   std::int32_t* tokens_host_{nullptr};
+  /// The host token ids of the rows the running trunk pass computes (in
+  /// tokens_host_), narrowed to the rows of a MoE call that runs part of
+  /// them (MoeBatch); empty outside a pass. StageCtx hands them to stage
+  /// calls over exactly those rows.
+  mutable std::span<const std::int32_t> row_tokens_;
+  /// Clears row_tokens_ when a pass ends, also by an exception.
+  struct RowTokensScope {
+    std::span<const std::int32_t>& rows;
+    ~RowTokensScope() { rows = {}; }
+  };
   std::uint32_t* counts_host_{nullptr};
   /// Token rows the last expert-count download covers.
   mutable std::uint32_t counts_tokens_{0};
