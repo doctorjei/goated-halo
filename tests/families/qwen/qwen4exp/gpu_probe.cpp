@@ -52,6 +52,7 @@
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/runtime/quant/goat_format.hpp"
 #include QWEN4EXP_PROBE_MODEL_OPS
 #include QWEN4EXP_PROBE_MODEL_TRAITS
 
@@ -293,6 +294,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::string error;
+  gufo::quant::RegisterGoatFormats();
   auto reader = gufo::core::GgufReader::OpenFile(model_path, &error);
   if (!reader) {
     std::fprintf(stderr, "open failed: %s\n", error.c_str());

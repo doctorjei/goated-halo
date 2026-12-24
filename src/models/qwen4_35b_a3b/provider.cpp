@@ -3,6 +3,7 @@
 #include <gufo/ext/text.hpp>
 
 #include "src/models/qwen4_35b_a3b/probe.hpp"
+#include "src/runtime/quant/goat_format.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/families/qwen/qwen4exp_engine/runner.hpp"
@@ -42,6 +43,7 @@ int RunChat(const ext::TextPromptOptions& opt, const core::GgufReader& reader,
 #endif
 
 void qwen4_35b_a3b_provider_register(gufo::ext::Registry& registry) {
+  gufo::quant::RegisterGoatFormats();
   registry.AddProvider(gufo::ext::generated::extension_qwen4_35b_a3b::
                            kProvider_qwen4_35b_a3b_q4);
 #if defined(ENGINE_ENABLE_HIP)
