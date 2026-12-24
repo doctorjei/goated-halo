@@ -578,6 +578,7 @@ add_library(gufo_core STATIC
   src/runtime/hip/hipblaslt_plan_database.cpp
   src/runtime/quant/ggml_dequant.cpp
   src/runtime/quant/ggml_gemm.cpp
+  src/runtime/quant/goat_format.cpp
   src/runtime/quant/ht4_store.cpp
   src/runtime/quant/i4r_rotation.cpp
   src/runtime/quant/rotation_metadata.cpp

@@ -8,6 +8,11 @@ gufo_add_test(ggml_gemm_parity_test
   LIBS gufo_core
   LABELS cpu core quant)
 
+gufo_add_test(goat_format_test
+  SOURCES goat_format_test.cpp
+  LIBS gufo_core
+  LABELS cpu core quant)
+
 gufo_add_test(i4r_rotation_test
   SOURCES i4r_rotation_test.cpp
   LIBS gufo_core
