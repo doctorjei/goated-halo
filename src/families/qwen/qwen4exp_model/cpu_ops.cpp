@@ -2,7 +2,10 @@
 
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace gufo::models::qwen4exp::cpu {
@@ -38,8 +41,22 @@ void DequantizeQ5_1(const std::uint8_t* src, float* dst, std::size_t k) {
 
 void DequantizeRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
                    float* out) {
-  const std::uint8_t* src = t.Expert(e) + row * t.RowBytes();
   const std::size_t k = t.cols;
+  if (t.converted) {
+    // The values the device gets.
+    std::vector<std::uint8_t> encoded(t.RowBytes());
+    std::string error;
+    if (!gufo::quant::ConvertRows(*t.converted, t.type,
+                                  t.converted_row + e * t.rows + row, 1,
+                                  encoded.data(), 1, error))
+      throw std::runtime_error(error);
+    if (t.type == GgmlType::kF32)
+      std::memcpy(out, encoded.data(), k * sizeof(float));
+    else
+      gufo::quant::DequantizeQ8_0(encoded.data(), out, k);
+    return;
+  }
+  const std::uint8_t* src = t.Expert(e) + row * t.RowBytes();
   switch (t.type) {
     case GgmlType::kF32:
       std::memcpy(out, src, k * sizeof(float));
@@ -106,12 +123,22 @@ float DotRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
 void MatVec(const TensorRef& t, std::uint64_t e, std::span<const float> x,
             std::span<float> y) {
   const auto rows = static_cast<std::int64_t>(t.rows);
+  // An exception must not leave the parallel region (that terminates the
+  // process): keep the first one and rethrow it after the loop.
+  std::exception_ptr failure;
 #pragma omp parallel
   {
     std::vector<float> w(t.cols);
 #pragma omp for schedule(static)
     for (std::int64_t r = 0; r < rows; ++r) {
-      DequantizeRow(t, e, static_cast<std::uint64_t>(r), w.data());
+      try {
+        DequantizeRow(t, e, static_cast<std::uint64_t>(r), w.data());
+      } catch (...) {
+#pragma omp critical(gufo_qwen4exp_matvec_failure)
+        if (!failure)
+          failure = std::current_exception();
+        continue;
+      }
       double acc = 0.0;
       for (std::size_t i = 0; i < t.cols; ++i) {
         acc += static_cast<double>(w[i]) * x[i];
@@ -119,6 +146,8 @@ void MatVec(const TensorRef& t, std::uint64_t e, std::span<const float> x,
       y[static_cast<std::size_t>(r)] = static_cast<float>(acc);
     }
   }
+  if (failure)
+    std::rethrow_exception(failure);
 }
 
 void RmsNorm(std::span<float> x, const float* w, float eps) {

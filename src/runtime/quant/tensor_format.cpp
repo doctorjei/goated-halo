@@ -2,11 +2,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <charconv>
+#include <cmath>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #include "src/formats/gguf/cpp/tensor_sizer.hpp"
@@ -125,6 +129,159 @@ std::string CheckTensorFormat(const TensorFormat& format) {
     }
   }
   return {};
+}
+
+std::shared_ptr<const FormattedTensor> BindFormattedTensor(
+    const core::GgufReader& file, const core::GgufTensorInfo& tensor,
+    std::string& error) {
+  error.clear();
+  const TensorFormat* format =
+      FindTensorFormat(file, static_cast<std::uint32_t>(tensor.type));
+  if (format == nullptr)
+    return nullptr;
+  const auto fail = [&](std::string_view reason) {
+    error = "tensor " + std::string(tensor.name) + " (" + format->name + ") " +
+            std::string(reason);
+    return nullptr;
+  };
+  const auto payload = [&](const core::GgufTensorInfo& info) {
+    const std::span<const std::uint8_t> bytes(
+        static_cast<const std::uint8_t*>(info.data), info.size_bytes);
+    // A payload running past its file is caught here, not as a fault later.
+    const bool mapped =
+        std::ranges::any_of(file.GetMappedRegions(), [&](const auto& region) {
+          const auto base = reinterpret_cast<std::uintptr_t>(region.data);
+          const auto at = reinterpret_cast<std::uintptr_t>(bytes.data());
+          return at >= base && at - base < region.size &&
+                 bytes.size() <= region.size - (at - base);
+        });
+    return mapped ? bytes : std::span<const std::uint8_t>{};
+  };
+  auto bound = std::make_shared<FormattedTensor>();
+  bound->format = format;
+  bound->name = tensor.name;
+  const auto& d = tensor.dimensions;
+  bound->cols = !d.empty() ? d[0] : 1;
+  bound->rows = d.size() > 1 ? d[1] : 1;
+  for (std::size_t i = 2; i < d.size(); ++i)
+    bound->matrices *= d[i];
+  // Row groups do not span matrices.
+  const std::size_t matrix =
+      TensorFormatBytes(*format, bound->rows * bound->cols, bound->cols);
+  bound->data = payload(tensor);
+  if (matrix == 0 || bound->data.size() != matrix * bound->matrices)
+    return fail("has a shape its format does not hold, or is truncated");
+  if (format->sides != nullptr) {
+    for (const std::string& name : format->sides(file, tensor)) {
+      const auto* side = file.FindTensor(name);
+      if (side == nullptr)
+        return fail("needs the missing tensor " + name);
+      bound->sides.push_back(payload(*side));
+      if (bound->sides.back().empty())
+        return fail("needs the tensor " + name + ", which is truncated");
+    }
+  }
+  return bound;
+}
+
+bool ConvertRows(const FormattedTensor& tensor, core::GgmlType type,
+                 std::uint64_t first_row, std::uint64_t rows, std::uint8_t* out,
+                 std::size_t threads, std::string& error) {
+  const TensorFormat& format = *tensor.format;
+  const std::size_t row_bytes = core::EncodedSizeBytes(type, tensor.cols);
+  const std::uint64_t total = tensor.rows * tensor.matrices;
+  if ((type != core::GgmlType::kQ8_0 && type != core::GgmlType::kF32) ||
+      row_bytes == 0 || first_row > total || rows > total - first_row) {
+    error = "cannot convert these rows of " + tensor.name;
+    return false;
+  }
+  if (rows == 0)
+    return true;
+  // Each step decodes one unit: some whole row groups of one matrix.
+  constexpr std::uint64_t kUnitRows = 64;
+  const std::uint64_t group = format.row_group;
+  const std::uint64_t unit =
+      group == 0
+          ? tensor.rows
+          : std::min(tensor.rows, (kUnitRows + group - 1) / group * group);
+  const std::uint64_t units = (tensor.rows + unit - 1) / unit;
+  const auto unit_of = [&](std::uint64_t row) {
+    return row / tensor.rows * units + row % tensor.rows / unit;
+  };
+  const std::uint64_t end_row = first_row + rows;
+  const std::uint64_t end_unit = unit_of(end_row - 1) + 1;
+  const std::size_t matrix_bytes = tensor.data.size() / tensor.matrices;
+  std::atomic<std::uint64_t> next{unit_of(first_row)};
+  std::atomic<bool> decoded{true};
+  std::atomic<bool> fits{true};
+  const auto work = [&] {
+    std::vector<float> values(unit * tensor.cols);
+    for (std::uint64_t u = next++; u < end_unit && decoded && fits;
+         u = next++) {
+      const std::uint64_t m = u / units;
+      const std::uint64_t begin = u % units * unit;
+      const std::uint64_t count = std::min(unit, tensor.rows - begin);
+      const TensorFormatMatrix matrix{
+          .data = tensor.data.data() + m * matrix_bytes,
+          .rows = tensor.rows,
+          .cols = tensor.cols,
+          .sides = tensor.sides};
+      if (!format.decode(matrix, begin, count, values.data())) {
+        decoded = false;
+        return;
+      }
+      const std::uint64_t base = m * tensor.rows + begin;
+      for (std::uint64_t r = std::max(base, first_row);
+           r < std::min(base + count, end_row); ++r) {
+        const float* row = values.data() + (r - base) * tensor.cols;
+        std::uint8_t* to = out + (r - first_row) * row_bytes;
+        if (type == core::GgmlType::kF32) {
+          std::memcpy(to, row, row_bytes);
+        } else if (!EncodeQ8_0(row, to, tensor.cols)) {
+          fits = false;
+          return;
+        }
+      }
+    }
+  };
+  const std::uint64_t steps = end_unit - next;
+  std::vector<std::thread> pool;
+  for (std::uint64_t i = 1; i < std::min<std::uint64_t>(threads, steps); ++i)
+    pool.emplace_back(work);
+  work();
+  for (auto& thread : pool)
+    thread.join();
+  if (!decoded)
+    error = "tensor " + tensor.name + " is not valid " + format.name + " data";
+  else if (!fits)
+    error = "tensor " + tensor.name + " has values Q8_0 cannot hold";
+  return decoded && fits;
+}
+
+bool EncodeQ8_0(const float* values, std::uint8_t* out,
+                std::size_t count) noexcept {
+  constexpr std::size_t kBlock = 32;
+  constexpr std::size_t kBlockBytes = 34;
+  for (std::size_t b = 0; b < count / kBlock; ++b) {
+    const float* x = values + b * kBlock;
+    float amax = 0.0F;
+    bool finite = true;
+    for (std::size_t j = 0; j < kBlock; ++j) {
+      finite = finite && std::isfinite(x[j]);
+      amax = std::max(amax, std::fabs(x[j]));
+    }
+    const float scale = amax / 127.0F;
+    const auto half = static_cast<_Float16>(scale);
+    if (!finite || !std::isfinite(static_cast<float>(half)))
+      return false;
+    const float inverse = scale != 0.0F ? 1.0F / scale : 0.0F;
+    std::uint8_t* o = out + b * kBlockBytes;
+    std::memcpy(o, &half, 2);
+    auto* qs = reinterpret_cast<std::int8_t*>(o + 2);
+    for (std::size_t j = 0; j < kBlock; ++j)
+      qs[j] = static_cast<std::int8_t>(std::lround(x[j] * inverse));
+  }
+  return true;
 }
 
 }  // namespace gufo::quant

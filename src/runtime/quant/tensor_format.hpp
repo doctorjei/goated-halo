@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -82,6 +83,38 @@ void RegisterTensorFormat(TensorFormat format);
 /// Decodes every golden block of `format`, whole and by row group. Empty when
 /// all values match bit for bit, else what differs.
 [[nodiscard]] std::string CheckTensorFormat(const TensorFormat& format);
+
+/// A tensor stored in a registered format: what its rows are converted from.
+/// The bytes stay in the file's mapping.
+struct FormattedTensor {
+  const TensorFormat* format{};
+  std::string name;
+  std::span<const std::uint8_t> data;
+  std::uint64_t cols{};
+  std::uint64_t rows{};  ///< Per matrix.
+  std::uint64_t matrices{1};
+  std::vector<std::span<const std::uint8_t>> sides;
+};
+
+/// Looks up the format of `tensor` and the side tensors it decodes with. Null
+/// with `error` empty when the file declares no registered format for its
+/// type, else null with what is wrong with the tensor.
+[[nodiscard]] std::shared_ptr<const FormattedTensor> BindFormattedTensor(
+    const core::GgufReader& file, const core::GgufTensorInfo& tensor,
+    std::string& error);
+
+/// Writes rows [first_row, first_row + rows), counted through all matrices, as
+/// Q8_0 or F32 rows to `out`, on up to `threads` threads. False with `error`
+/// when the data does not decode, or decodes to a value `type` cannot hold.
+[[nodiscard]] bool ConvertRows(const FormattedTensor& tensor,
+                               core::GgmlType type, std::uint64_t first_row,
+                               std::uint64_t rows, std::uint8_t* out,
+                               std::size_t threads, std::string& error);
+
+/// Encodes `count` values (whole 32-value blocks) as Q8_0. False when a block
+/// has a value that is not finite or a scale F16 cannot hold.
+bool EncodeQ8_0(const float* values, std::uint8_t* out,
+                std::size_t count) noexcept;
 
 }  // namespace gufo::quant
 
