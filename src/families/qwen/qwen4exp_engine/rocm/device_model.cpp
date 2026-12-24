@@ -137,6 +137,9 @@ struct Uploader {
   /// weight source prepared (kHostShard).
   [[nodiscard]] bool Source(const TensorRef& t, std::size_t size,
                             void* device) {
+    if (t.converted) {
+      return SourceConverted(t, size, device);
+    }
     if (t.shard == kHostShard) {
       if (hipMemcpy(device, t.data, size, hipMemcpyHostToDevice) == hipSuccess)
         return true;
@@ -146,6 +149,36 @@ struct Uploader {
     }
     return stager.Copy(shard_base + t.shard, t.file_offset, size, device,
                        error);
+  }
+
+  /// Converts a tensor in a registered format to `t.type` on the host cores
+  /// and copies it.
+  [[nodiscard]] bool SourceConverted(const TensorRef& t, std::size_t size,
+                                     void* device) {
+    std::vector<std::uint8_t> host(size);
+    std::string reason;
+    const std::size_t workers =
+        std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 32);
+    bool copied =
+        quant::ConvertRows(*t.converted, t.type, t.converted_row,
+                           t.rows * t.experts, host.data(), workers, reason);
+    const auto stored = t.converted->data;
+    for (const auto& region : shards) {
+      const auto* base = static_cast<const std::uint8_t*>(region.data);
+      if (stored.data() >= base && stored.data() < base + region.size) {
+        platform::ReleaseMappedRange(region.data, region.size, stored.data(),
+                                     stored.size());
+        break;
+      }
+    }
+    if (copied && hipMemcpy(device, host.data(), size, hipMemcpyHostToDevice) !=
+                      hipSuccess) {
+      reason = "copy of the converted tensor failed";
+      copied = false;
+    }
+    if (!copied)
+      Fail(reason);
+    return copied;
   }
 
   DeviceTensor CopyFormat(const TensorRef& t, const qx::UploadHint& hint) {
@@ -415,22 +448,7 @@ struct Uploader {
         } else {
           quant::DequantizeQ6_K(in, values.data(), t.cols);
         }
-        for (std::size_t b = 0; b < blocks_per_row; ++b) {
-          const float* x = values.data() + b * kBlock;
-          float amax = 0.0F;
-          for (std::size_t j = 0; j < kBlock; ++j) {
-            amax = std::max(amax, std::fabs(x[j]));
-          }
-          const float scale = amax / 127.0F;
-          const float inverse = scale != 0.0F ? 1.0F / scale : 0.0F;
-          std::uint8_t* o = out + b * kBlockBytes;
-          const auto half = static_cast<_Float16>(scale);
-          std::memcpy(o, &half, 2);
-          auto* qs = reinterpret_cast<std::int8_t*>(o + 2);
-          for (std::size_t j = 0; j < kBlock; ++j) {
-            qs[j] = static_cast<std::int8_t>(std::lround(x[j] * inverse));
-          }
-        }
+        (void)quant::EncodeQ8_0(values.data(), out, t.cols);
       }
     };
     const std::size_t workers =

@@ -4,9 +4,11 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
@@ -187,6 +189,102 @@ void TestGolden() {
   Expect(!CheckTensorFormat(wrong).empty(), "a short block is reported");
 }
 
+std::vector<float> Floats(const std::vector<std::uint8_t>& bytes) {
+  std::vector<float> values(bytes.size() / sizeof(float));
+  std::memcpy(values.data(), bytes.data(), bytes.size());
+  return values;
+}
+
+// Two matrices of 100 rows of 32 weights, by rows and by whole matrices.
+void TestConversion() {
+  using gufo::quant::ConvertRows;
+  constexpr std::size_t kCols = 32;
+  constexpr std::size_t kRows = 100;
+  constexpr std::size_t kMatrixBytes = kCols * kRows / 2;
+  GgufBuilder builder;
+  builder.AddMetadataString("general.architecture", "custom");
+  builder.AddMetadataString("gufo.format.200", "nibbles");
+  builder.AddMetadataString("gufo.format.201", "columns");
+  builder.AddTensor("n", {kCols, kRows, 2}, static_cast<GgmlType>(200), 0);
+  builder.AddTensor("n.scale", {1}, GgmlType::kF32, 3200);
+  builder.AddTensor("c", {kCols, kRows, 2}, static_cast<GgmlType>(201), 3232);
+  builder.AddTensor("lone", {kCols, 2}, static_cast<GgmlType>(200), 6432);
+  builder.AddTensor("plain", {kCols}, GgmlType::kF32, 6464);
+  auto bytes = builder.Build(6592);
+  std::uint8_t* payload = bytes.data() + bytes.size() - 6592;
+  for (std::size_t i = 0; i < 6432; ++i)
+    payload[i] = static_cast<std::uint8_t>(i * 37 + i / 251);
+  const float scale = 0.25F;
+  std::memcpy(payload + 3200, &scale, sizeof(scale));
+
+  std::string error;
+  const auto reader =
+      GgufReader::OpenMemory(bytes.data(), bytes.size(), &error);
+  Expect(reader != nullptr, "the converted file opens: " + error);
+  if (!reader)
+    return;
+  const auto bind = [&](std::string_view name) {
+    return gufo::quant::BindFormattedTensor(*reader, *reader->FindTensor(name),
+                                            error);
+  };
+  Expect(!bind("plain") && error.empty(), "a core type is left alone");
+  Expect(!bind("lone") && error.find("lone.scale") != std::string::npos,
+         "a missing side tensor is named: " + error);
+
+  for (const std::string_view name : {"n", "c"}) {
+    const auto tensor = bind(name);
+    Expect(tensor != nullptr, "it binds: " + error);
+    if (!tensor)
+      continue;
+    std::vector<float> expected(2 * kRows * kCols);
+    for (std::size_t m = 0; m < 2; ++m) {
+      const std::uint8_t* in = tensor->data.data() + m * kMatrixBytes;
+      for (std::size_t r = 0; r < kRows; ++r) {
+        for (std::size_t c = 0; c < kCols; ++c) {
+          const std::size_t i = name == "n" ? r * kCols + c : c * kRows + r;
+          const int code = (in[i / 2] >> (i % 2 * 4)) & 0xF;
+          expected[(m * kRows + r) * kCols + c] =
+              static_cast<float>(code) * (name == "n" ? scale : 1.0F);
+        }
+      }
+    }
+    // All rows, then a run that starts and ends inside a matrix and a unit.
+    for (const auto& [first, rows] :
+         {std::pair<std::size_t, std::size_t>{0, 2 * kRows}, {70, 90}}) {
+      for (const std::size_t threads : {1, 5}) {
+        std::vector<std::uint8_t> f32(rows * kCols * sizeof(float));
+        Expect(ConvertRows(*tensor, GgmlType::kF32, first, rows, f32.data(),
+                           threads, error),
+               "rows convert to F32: " + error);
+        const auto begin = expected.begin() + first * kCols;
+        Expect(Floats(f32) == std::vector<float>(begin, begin + rows * kCols),
+               "F32 rows are the decoded values");
+        std::vector<std::uint8_t> q8(rows * 34);
+        std::vector<std::uint8_t> direct(rows * 34);
+        Expect(ConvertRows(*tensor, GgmlType::kQ8_0, first, rows, q8.data(),
+                           threads, error),
+               "rows convert to Q8_0: " + error);
+        gufo::quant::EncodeQ8_0(&*begin, direct.data(), rows * kCols);
+        Expect(q8 == direct, "Q8_0 rows encode the decoded values");
+      }
+    }
+    std::vector<std::uint8_t> out(kCols * sizeof(float));
+    Expect(!ConvertRows(*tensor, GgmlType::kF32, 2 * kRows, 1, out.data(), 1,
+                        error),
+           "rows past the tensor are refused");
+    Expect(!ConvertRows(*tensor, GgmlType::kQ6_K, 0, 1, out.data(), 1, error),
+           "only Q8_0 and F32 are targets");
+  }
+
+  const float infinite = std::numeric_limits<float>::infinity();
+  std::memcpy(payload + 3200, &infinite, sizeof(infinite));
+  std::vector<std::uint8_t> q8(2 * kRows * 34);
+  Expect(!ConvertRows(*bind("n"), GgmlType::kQ8_0, 0, 2 * kRows, q8.data(), 3,
+                      error) &&
+             error.find("Q8_0 cannot hold") != std::string::npos,
+         "a value Q8_0 cannot hold is refused");
+}
+
 }  // namespace
 
 int main() {
@@ -194,5 +292,6 @@ int main() {
   TestSizes();
   TestGolden();
   TestReader();
+  TestConversion();
   return failures == 0 ? 0 : 1;
 }

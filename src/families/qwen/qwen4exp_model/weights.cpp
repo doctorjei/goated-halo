@@ -261,6 +261,14 @@ struct Binder {
            std::to_string(rows) + ", " + std::to_string(experts) + "]");
       return t;
     }
+    std::string format_error;
+    if (auto stored = quant::BindFormattedTensor(reader, *info, format_error)) {
+      return Converted(std::move(stored), name, info->name, types);
+    }
+    if (!format_error.empty()) {
+      Fail(format_error);
+      return t;
+    }
     // Only I4R128 and HT4 run rotated; any other rotated tensor would load
     // as its rotated values.
     if (info->type != GgmlType::kI4R128 && info->type != GgmlType::kI4R7S &&
@@ -318,6 +326,32 @@ struct Binder {
     if (t.type == GgmlType::kHT4)
       t.format_state = BindHt4State(name, cols, rows);
     return t;
+  }
+
+  /// A tensor in a registered format, converted at upload to Q8_0, or to F32
+  /// where Q8_0 is not accepted.
+  TensorRef Converted(std::shared_ptr<const quant::FormattedTensor> stored,
+                      const std::string& name, std::string_view name_in_file,
+                      std::initializer_list<GgmlType> types) {
+    for (const auto type : {GgmlType::kQ8_0, GgmlType::kF32}) {
+      if (std::ranges::find(types, type) == types.end() ||
+          stored->cols % FormatOf(type).block != 0) {
+        continue;
+      }
+      TensorRef t;
+      t.data = stored->data.data();
+      t.type = type;
+      t.cols = stored->cols;
+      t.rows = stored->rows;
+      t.experts = stored->matrices;
+      t.shard = kHostShard;
+      t.name = name_in_file;
+      t.converted = std::move(stored);
+      return t;
+    }
+    Fail("tensor " + name + " is stored as " + stored->format->name +
+         ", and its place in the model takes neither Q8_0 nor F32");
+    return {};
   }
 
   /// Rows [row0, row0 + n) of a bound two-dimensional tensor (SliceRows).
@@ -577,6 +611,10 @@ bool BindPleTable(const core::GgufReader& trunk, std::uint64_t cols,
   Binder b{*source, error_msg};
   *table = b.Get(std::string(kName), cols, rows, 1,
                  {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kBF16});
+  if (table->converted) {
+    b.Fail(std::string(kName) + " is read from disk and cannot be " +
+           table->converted->format->name);
+  }
   if (!b.ok) {
     if (error_msg != nullptr)
       *error_msg += where;
@@ -611,6 +649,11 @@ TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0, std::uint64_t n,
       (ht4 && (row0 % kHt4Band != 0 || n % kHt4Band != 0)))
     return TensorRef{};
   TensorRef t = whole;
+  if (whole.converted) {
+    t.converted_row = whole.converted_row + row0;
+    t.rows = n;
+    return t;
+  }
   const std::uint64_t offset = whole.RowBytes() * row0;
   t.data = static_cast<const std::uint8_t*>(whole.data) + offset;
   t.file_offset = whole.file_offset + offset;
