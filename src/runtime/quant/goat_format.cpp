@@ -1,13 +1,13 @@
 #include "src/runtime/quant/goat_format.hpp"
 
+#include <gufo/tensor_codec.h>
+
 #include <array>
 #include <bit>
 #include <cstddef>
-#include <cstring>
 #include <string>
 #include <vector>
 
-#include "src/runtime/quant/ggml_dequant.hpp"
 #include "src/runtime/quant/i4r_rotation.hpp"
 #include "src/runtime/quant/rotation_metadata.hpp"
 #include "src/runtime/quant/tensor_format.hpp"
@@ -23,69 +23,15 @@ constexpr std::size_t PairBytes(std::size_t weights,
   return (weights / group + 1) / 2 * 3;
 }
 
-float HalfAt(const std::uint8_t* halves, std::size_t i) noexcept {
-  std::uint16_t half = 0;
-  std::memcpy(&half, halves + 2 * i, sizeof(half));
-  return Fp16ToFloat(half);
-}
-
 template<std::size_t kGroup>
 bool Decode(const TensorFormatMatrix& m, std::uint64_t first_row,
             std::uint64_t rows, float* out) noexcept {
-  const std::size_t cols = m.cols;
-  if (first_row != 0 || rows != m.rows || rows % kI4rBlock != 0 ||
-      cols % kI4rBlock != 0 || m.sides.size() != 2 ||
-      m.sides[0].size() != 2 * cols || m.sides[1].size() != 2 * rows)
+  if (first_row != 0 || rows != m.rows || m.sides.size() != 2 ||
+      m.sides[0].size() != 2 * m.cols || m.sides[1].size() != 2 * rows)
     return false;
-  const std::size_t weights = rows * cols;
-  const std::size_t row_pairs = PairBytes(cols, kGroup);
-  const std::size_t row_masters = (cols + kMasterWeights - 1) / kMasterWeights;
-  const std::uint8_t* codes = m.data;
-  const std::uint8_t* pairs = codes + weights / 2;
-  const std::uint8_t* masters = pairs + rows * row_pairs;
-  for (std::size_t n = 0; n < weights / kGroup; ++n) {
-    const std::size_t row = n / (cols / kGroup);
-    const std::size_t g = n % (cols / kGroup);
-    const std::uint8_t* p = pairs + row * row_pairs + g / 2 * 3;
-    const unsigned pair = g % 2 == 0 ? p[0] | (p[1] & 0xFU) << 8
-                                     : p[1] >> 4 | unsigned{p[2]} << 4;
-    const std::size_t master = row * row_masters + g * kGroup / kMasterWeights;
-    const float gain =
-        HalfAt(masters, 2 * master) * static_cast<float>(pair & 63U);
-    const float offset =
-        HalfAt(masters, 2 * master + 1) * static_cast<float>(pair >> 6);
-    for (std::size_t i = n * kGroup; i < (n + 1) * kGroup; ++i) {
-      const std::size_t at = i % kI4rBlock;
-      const std::uint8_t byte = codes[i / kI4rBlock * 64 + at % 64];
-      const int code = at < 64 ? byte & 0xF : byte >> 4;
-      out[i] = gain * static_cast<float>(code) - offset;
-    }
-  }
-  // W = diag(sv) * H * M * H * diag(su); the two factors 1/sqrt(128) are
-  // applied together, exactly.
-  for (std::size_t i = 0; i < weights; i += kI4rBlock)
-    Fwht128(out + i);
-  for (std::size_t band = 0; band < rows; band += kI4rBlock) {
-    for (std::size_t step = 1; step < kI4rBlock; step *= 2) {
-      for (std::size_t r = 0; r < kI4rBlock; ++r) {
-        if ((r & step) != 0)
-          continue;
-        float* a = out + (band + r) * cols;
-        float* b = a + step * cols;
-        for (std::size_t c = 0; c < cols; ++c) {
-          const float x = a[c];
-          a[c] = x + b[c];
-          b[c] = x - b[c];
-        }
-      }
-    }
-  }
-  for (std::size_t r = 0; r < rows; ++r) {
-    const float sv = HalfAt(m.sides[1].data(), r) / float{kI4rBlock};
-    for (std::size_t c = 0; c < cols; ++c)
-      out[r * cols + c] *= sv * HalfAt(m.sides[0].data(), c);
-  }
-  return true;
+  return gufo_goat_decode({.group = kGroup, .rows = rows, .cols = m.cols},
+                          m.data, m.sides[0].data(), m.sides[1].data(),
+                          out) == GUFO_TENSOR_CODEC_OK;
 }
 
 float Walsh(std::size_t i, std::size_t j) {
