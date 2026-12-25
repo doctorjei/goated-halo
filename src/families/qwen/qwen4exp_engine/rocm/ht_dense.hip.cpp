@@ -1,5 +1,6 @@
-// Matrix-vector products for 4-bit ht weights, read in place (see
-// ht_dense.hpp).
+// Matrix-vector products for ht weights of 4 or 5 bits, read in place (see
+// ht_dense.hpp). The notes below give HT4's numbers; HT5's tiles are 40 words
+// and a lane's eight states span three of them (TileLane).
 //
 // Format (public hgn-spec v1.1.0, STORAGE.md "ht"): 16 x 16 tiles of 128
 // bytes, 32 little-endian words read from the most significant bit as one
@@ -101,6 +102,55 @@ __device__ __forceinline__ half2_t Codebook2(std::uint32_t s0,
                                    AsHalf2(0xC931C931u));
 }
 
+/// The words of an ht tile that hold lane l's values 8 l .. 8 l + 7.
+template<int B>
+struct TileLane;
+
+template<>
+struct TileLane<4> {
+  std::uint32_t cur, prv;
+  __device__ __forceinline__ void Load(const std::uint32_t* tile, int lane) {
+    cur = __builtin_nontemporal_load(tile + lane);
+    prv = tile[(lane + kWave - 1) & (kWave - 1)];
+  }
+  __device__ __forceinline__ std::uint64_t Bits(int) const {
+    return (static_cast<std::uint64_t>(prv) << 32) | cur;
+  }
+  /// The state of value 8 l + j in Bits().
+  __device__ static __forceinline__ std::uint32_t State(std::uint64_t v,
+                                                        int j) {
+    return static_cast<std::uint32_t>(v >> (28 - 4 * j)) & 0xFFFFu;
+  }
+};
+
+template<>
+struct TileLane<5> {
+  // The states are stream bits 40 l - 11 .. 40 l + 39, never at the start of
+  // a word.
+  static constexpr int kWords = 40;
+  std::uint32_t w[3];
+  __device__ static __forceinline__ int First(int lane) {
+    return lane == 0 ? kWords * 32 - 11 : 40 * lane - 11;
+  }
+  __device__ __forceinline__ void Load(const std::uint32_t* tile, int lane) {
+    const int first = First(lane) / 32;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+      const int at = first + i;
+      w[i] = tile[at < kWords ? at : at - kWords];
+    }
+  }
+  __device__ __forceinline__ std::uint64_t Bits(int lane) const {
+    const int shift = First(lane) & 31;
+    const std::uint64_t top = (static_cast<std::uint64_t>(w[0]) << 32) | w[1];
+    return (top << shift) | (w[2] >> (32 - shift));
+  }
+  __device__ static __forceinline__ std::uint32_t State(std::uint64_t v,
+                                                        int j) {
+    return static_cast<std::uint32_t>(v >> (48 - 5 * j)) & 0xFFFFu;
+  }
+};
+
 __device__ __forceinline__ bool LastArrival(unsigned* counter,
                                             unsigned expected) {
   __shared__ unsigned last;
@@ -140,7 +190,7 @@ struct HtDenseArgs {
 };
 
 // One workgroup's work for matrix `a`: band and input slice from `block`.
-template<int T>
+template<int T, int B>
 __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
                                        int per, int block) {
   extern __shared__ __align__(16) unsigned char smem[];
@@ -185,26 +235,24 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
 
   const std::size_t col_tiles = static_cast<std::size_t>(a.cols) / 16;
   const std::uint32_t* words = reinterpret_cast<const std::uint32_t*>(a.codes);
-  const int prev_lane = (lane + kWave - 1) & (kWave - 1);
   const int ntile = nb * 8;
-  std::uint32_t cur[8], prv[8], ncur[8], nprv[8];
-  const auto load = [&](int ctl, std::uint32_t (&c)[8], std::uint32_t (&p)[8]) {
+  TileLane<B> cur[8], next[8];
+  const auto load = [&](int ctl, TileLane<B>(&c)[8]) {
     const std::uint32_t* t0 =
         words +
-        ((static_cast<std::size_t>(band) * col_tiles + b0 * 8 + ctl) * 8) * 32;
+        ((static_cast<std::size_t>(band) * col_tiles + b0 * 8 + ctl) * 8) *
+            (8 * B);
 #pragma unroll
-    for (int rt = 0; rt < 8; ++rt) {
-      c[rt] = __builtin_nontemporal_load(t0 + rt * 32 + lane);
-      p[rt] = t0[rt * 32 + prev_lane];
-    }
+    for (int rt = 0; rt < 8; ++rt)
+      c[rt].Load(t0 + rt * (8 * B), lane);
   };
   int ctl = wave;
   if (ctl < ntile)
-    load(ctl, cur, prv);
+    load(ctl, cur);
   for (; ctl < ntile; ctl += 8) {
     const bool more = ctl + 8 < ntile;
     if (more)
-      load(ctl + 8, ncur, nprv);
+      load(ctl + 8, next);
     const int xo = ctl * 16 + 8 * (lane >> 4);
     half2_t xin[T][4];
 #pragma unroll
@@ -216,15 +264,12 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
     }
 #pragma unroll
     for (int rt = 0; rt < 8; ++rt) {
-      const std::uint64_t v =
-          (static_cast<std::uint64_t>(prv[rt]) << 32) | cur[rt];
+      const std::uint64_t v = cur[rt].Bits(lane);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        // Value j = 2k, 2k+1 of the lane: state = v >> (28 - 4 j), 16 bits.
-        const std::uint32_t s0 =
-            static_cast<std::uint32_t>(v >> (28 - 8 * k)) & 0xFFFFu;
-        const std::uint32_t s1 =
-            static_cast<std::uint32_t>(v >> (24 - 8 * k)) & 0xFFFFu;
+        // Values 2k and 2k + 1 of the lane.
+        const std::uint32_t s0 = TileLane<B>::State(v, 2 * k);
+        const std::uint32_t s1 = TileLane<B>::State(v, 2 * k + 1);
         const half2_t w2 = Codebook2(s0, s1);
 #pragma unroll
         for (int t = 0; t < T; ++t)
@@ -233,10 +278,8 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
     }
     if (more) {
 #pragma unroll
-      for (int rt = 0; rt < 8; ++rt) {
-        cur[rt] = ncur[rt];
-        prv[rt] = nprv[rt];
-      }
+      for (int rt = 0; rt < 8; ++rt)
+        cur[rt] = next[rt];
     }
   }
 
@@ -327,7 +370,7 @@ struct GroupPlan {
   unsigned* counters;
 };
 
-template<int T>
+template<int T, int B>
 __global__ __launch_bounds__(kHtThreads) void HtGroupKernel(GroupPlan g) {
   int mi = 0;
   while (mi + 1 < g.count && static_cast<int>(blockIdx.x) >= g.wg_begin[mi + 1])
@@ -344,8 +387,8 @@ __global__ __launch_bounds__(kHtThreads) void HtGroupKernel(GroupPlan g) {
                       g.n_tokens,
                       g.x_stride,
                       g.m[mi].out_stride};
-  HtBody<T>(a, g.splits[mi], g.per[mi],
-            static_cast<int>(blockIdx.x) - g.wg_begin[mi]);
+  HtBody<T, B>(a, g.splits[mi], g.per[mi],
+               static_cast<int>(blockIdx.x) - g.wg_begin[mi]);
 }
 
 struct Plan {
@@ -394,7 +437,7 @@ __device__ __forceinline__ float WidenExact(_Float16 h) {
   return (b & 0x8000u) != 0 ? -m : m;
 }
 
-template<bool kQ8>
+template<bool kQ8, int B>
 __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     const std::uint32_t* __restrict__ words, const float* __restrict__ su,
     const float* __restrict__ sv, int cols, void* __restrict__ out, int ld) {
@@ -408,25 +451,21 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
   {
     const int ct = cb * 8 + wave;
     const std::uint32_t* t0 =
-        words + ((static_cast<std::size_t>(band) * col_tiles + ct) * 8) * 32;
-    std::uint32_t cur[8], prv[8];
+        words +
+        ((static_cast<std::size_t>(band) * col_tiles + ct) * 8) * (8 * B);
+    TileLane<B> cur[8];
 #pragma unroll
-    for (int rt = 0; rt < 8; ++rt) {
-      cur[rt] = __builtin_nontemporal_load(t0 + rt * 32 + lane);
-      prv[rt] = t0[rt * 32 + ((lane + kWave - 1) & (kWave - 1))];
-    }
+    for (int rt = 0; rt < 8; ++rt)
+      cur[rt].Load(t0 + rt * (8 * B), lane);
     const int c0 = wave * 16 + 8 * (lane >> 4);
 #pragma unroll
     for (int rt = 0; rt < 8; ++rt) {
-      const std::uint64_t v =
-          (static_cast<std::uint64_t>(prv[rt]) << 32) | cur[rt];
+      const std::uint64_t v = cur[rt].Bits(lane);
       const int r = rt * 16 + (lane & 15);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        const std::uint32_t s0 =
-            static_cast<std::uint32_t>(v >> (28 - 8 * k)) & 0xFFFFu;
-        const std::uint32_t s1 =
-            static_cast<std::uint32_t>(v >> (24 - 8 * k)) & 0xFFFFu;
+        const std::uint32_t s0 = TileLane<B>::State(v, 2 * k);
+        const std::uint32_t s1 = TileLane<B>::State(v, 2 * k + 1);
         *reinterpret_cast<half2_t*>(&tile[Sw(r, c0 + 2 * k)]) =
             Codebook2(s0, s1);
       }
@@ -529,6 +568,32 @@ __global__ __launch_bounds__(256) void HtNarrowKernel(
     out[(i / cols) * stride + i % cols] = static_cast<_Float16>(x[i]);
 }
 
+template<int B>
+void LaunchGroup(const GroupPlan& g, int tokens, std::size_t lds,
+                 hipStream_t stream) {
+  const dim3 grid(static_cast<unsigned>(g.wg_begin[g.count]));
+  switch (tokens) {
+    case 1:
+      HtGroupKernel<1, B><<<grid, kHtThreads, lds, stream>>>(g);
+      break;
+    case 2:
+      HtGroupKernel<2, B><<<grid, kHtThreads, lds, stream>>>(g);
+      break;
+    case 4:
+      HtGroupKernel<4, B><<<grid, kHtThreads, lds, stream>>>(g);
+      break;
+    case 5:
+      HtGroupKernel<5, B><<<grid, kHtThreads, lds, stream>>>(g);
+      break;
+    case 6:
+      HtGroupKernel<6, B><<<grid, kHtThreads, lds, stream>>>(g);
+      break;
+    default:
+      HtGroupKernel<8, B><<<grid, kHtThreads, lds, stream>>>(g);
+      break;
+  }
+}
+
 }  // namespace
 
 std::size_t HtInputStride(std::size_t m, std::size_t k, std::size_t rows) {
@@ -552,7 +617,7 @@ std::size_t HtDensePartialFloats(int rows, int cols) {
 
 bool HtDenseGroup(const HtGroupArgs& a, hipStream_t stream) {
   if (a.count < 1 || a.count > kMaxGroup || a.cols <= 0 || a.cols % 128 != 0 ||
-      a.n_tokens < 1 || a.n_tokens > kMaxTokens)
+      a.n_tokens < 1 || a.n_tokens > kMaxTokens || (a.bits != 4 && a.bits != 5))
     return false;
   GroupPlan g{};
   g.count = a.count;
@@ -596,52 +661,46 @@ bool HtDenseGroup(const HtGroupArgs& a, hipStream_t stream) {
       counters > a.counter_capacity ||
       (partials > 0 && a.partials == nullptr) || a.counters == nullptr)
     return false;
-  const dim3 grid(static_cast<unsigned>(wg));
-  switch (T) {
-    case 1:
-      HtGroupKernel<1><<<grid, kHtThreads, lds, stream>>>(g);
-      break;
-    case 2:
-      HtGroupKernel<2><<<grid, kHtThreads, lds, stream>>>(g);
-      break;
-    case 4:
-      HtGroupKernel<4><<<grid, kHtThreads, lds, stream>>>(g);
-      break;
-    case 5:
-      HtGroupKernel<5><<<grid, kHtThreads, lds, stream>>>(g);
-      break;
-    case 6:
-      HtGroupKernel<6><<<grid, kHtThreads, lds, stream>>>(g);
-      break;
-    default:
-      HtGroupKernel<8><<<grid, kHtThreads, lds, stream>>>(g);
-      break;
-  }
+  if (a.bits == 5)
+    LaunchGroup<5>(g, T, lds, stream);
+  else
+    LaunchGroup<4>(g, T, lds, stream);
   return hipGetLastError() == hipSuccess;
 }
 
 bool HtDecodeRotatedF16(const std::uint8_t* codes, const float* su,
                         const float* sv, int rows, int cols, void* out, int ld,
-                        hipStream_t stream) {
+                        hipStream_t stream, unsigned bits) {
   if (rows <= 0 || cols <= 0 || rows % 128 != 0 || cols % 128 != 0 ||
-      ld < cols || ld % 4 != 0)
+      ld < cols || ld % 4 != 0 || (bits != 4 && bits != 5))
     return false;
   const unsigned grid =
       static_cast<unsigned>(rows / 128) * static_cast<unsigned>(cols / 128);
-  HtDecodeRotatedKernel<false><<<grid, 256, 0, stream>>>(
-      reinterpret_cast<const std::uint32_t*>(codes), su, sv, cols, out, ld);
+  const auto* words = reinterpret_cast<const std::uint32_t*>(codes);
+  if (bits == 5)
+    HtDecodeRotatedKernel<false, 5>
+        <<<grid, 256, 0, stream>>>(words, su, sv, cols, out, ld);
+  else
+    HtDecodeRotatedKernel<false, 4>
+        <<<grid, 256, 0, stream>>>(words, su, sv, cols, out, ld);
   return hipGetLastError() == hipSuccess;
 }
 
 bool HtDecodeRotatedQ8(const std::uint8_t* codes, const float* su,
                        const float* sv, int rows, int cols, void* out,
-                       hipStream_t stream) {
-  if (rows <= 0 || cols <= 0 || rows % 128 != 0 || cols % 128 != 0)
+                       hipStream_t stream, unsigned bits) {
+  if (rows <= 0 || cols <= 0 || rows % 128 != 0 || cols % 128 != 0 ||
+      (bits != 4 && bits != 5))
     return false;
   const unsigned grid =
       static_cast<unsigned>(rows / 128) * static_cast<unsigned>(cols / 128);
-  HtDecodeRotatedKernel<true><<<grid, 256, 0, stream>>>(
-      reinterpret_cast<const std::uint32_t*>(codes), su, sv, cols, out, 0);
+  const auto* words = reinterpret_cast<const std::uint32_t*>(codes);
+  if (bits == 5)
+    HtDecodeRotatedKernel<true, 5>
+        <<<grid, 256, 0, stream>>>(words, su, sv, cols, out, 0);
+  else
+    HtDecodeRotatedKernel<true, 4>
+        <<<grid, 256, 0, stream>>>(words, su, sv, cols, out, 0);
   return hipGetLastError() == hipSuccess;
 }
 

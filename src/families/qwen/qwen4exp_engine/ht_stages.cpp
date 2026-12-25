@@ -78,7 +78,15 @@ Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
   void* data = nullptr;
   void* su = nullptr;
   void* sv = nullptr;
-  if (!upload.Allocate(&data, t.rows * t.cols / 2) ||
+  const std::size_t row_bytes = t.cols * s.bits / 8;
+  const std::size_t bytes = t.rows * row_bytes;
+  // HT5 comes as a tensor the format provider would convert.
+  const auto* stored = t.converted.get();
+  const std::uint32_t region = stored != nullptr ? stored->region : t.shard;
+  const std::uint64_t offset =
+      stored != nullptr ? stored->offset + t.converted_row * row_bytes
+                        : t.file_offset;
+  if (!upload.Allocate(&data, bytes) ||
       !upload.Allocate(&su, t.cols * sizeof(float)) ||
       !upload.Allocate(&sv, t.rows * sizeof(float))) {
     upload.Fail("HT4 allocation failed");
@@ -86,9 +94,8 @@ Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
   }
   if (upload.Measuring())
     return {};
-  if (!upload.CopyFromRegion(t.shard, t.file_offset, t.rows * t.cols / 2,
-                             data) ||
-      !upload.Finish() || !UploadVector(s.su, su) || !UploadVector(s.sv, sv)) {
+  if (!upload.CopyFromRegion(region, offset, bytes, data) || !upload.Finish() ||
+      !UploadVector(s.su, su) || !UploadVector(s.sv, sv)) {
     upload.Fail("HT4 upload failed for " + std::string(t.name));
     return {};
   }
@@ -216,7 +223,7 @@ const void* HtProjections::Q8Rows(const StageContext& ctx,
     if (!rocm::HtDecodeRotatedQ8(
             static_cast<const std::uint8_t*>(t.data()), State(t).su_device,
             State(t).sv_device, static_cast<int>(t.rows()),
-            static_cast<int>(cols), base + offset, ctx.stream)) {
+            static_cast<int>(cols), base + offset, ctx.stream, State(t).bits)) {
       if (ctx.error != nullptr)
         *ctx.error = "HT4 decode to Q8_0 rows failed";
       return nullptr;
@@ -255,9 +262,14 @@ bool HtProjections::Narrow(const StageContext& ctx,
                            std::span<const LinearJob> jobs,
                            const LinearInput& in) const {
   const std::uint32_t cols = jobs[0].w.cols();
-  for (std::size_t j0 = 0; j0 < jobs.size(); j0 += rocm::kHtMaxGroup) {
-    const std::size_t count =
-        std::min<std::size_t>(rocm::kHtMaxGroup, jobs.size() - j0);
+  std::size_t count = 0;
+  for (std::size_t j0 = 0; j0 < jobs.size(); j0 += count) {
+    // One launch reads one bit width.
+    const unsigned bits = State(jobs[j0].w).bits;
+    count = 1;
+    while (count < std::size_t{rocm::kHtMaxGroup} && j0 + count < jobs.size() &&
+           State(jobs[j0 + count].w).bits == bits)
+      ++count;
     for (std::uint32_t r = 0; r < in.rows; r += rocm::kHtMaxTokens) {
       const std::uint32_t n = std::min(rocm::kHtMaxTokens, in.rows - r);
       rocm::HtGroupArgs g{};
@@ -278,6 +290,7 @@ bool HtProjections::Narrow(const StageContext& ctx,
       }
       g.x = in.x + std::size_t{r} * cols;
       g.cols = static_cast<int>(cols);
+      g.bits = bits;
       g.n_tokens = static_cast<int>(n);
       g.x_stride = static_cast<int>(cols);
       g.partials = partials_;
@@ -332,7 +345,8 @@ bool HtProjections::Wide(const StageContext& ctx,
         !rocm::HtDecodeRotatedF16(
             static_cast<const std::uint8_t*>(j.w.data()), State(j.w).su_device,
             State(j.w).sv_device, static_cast<int>(j.w.rows()),
-            static_cast<int>(cols), w16_, static_cast<int>(cols), ctx.stream))
+            static_cast<int>(cols), w16_, static_cast<int>(cols), ctx.stream,
+            State(j.w).bits))
       return fail("HT4 decode for a wide pass failed");
     for (std::uint32_t r0 = 0; r0 < in.rows; r0 += piece) {
       const std::uint32_t rows = std::min(piece, in.rows - r0);

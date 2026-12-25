@@ -1,7 +1,7 @@
 #ifndef GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_HT_DENSE_HPP_
 #define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_HT_DENSE_HPP_
 
-// Projections of 4-bit ht weights (GgmlType::kHT4, src/runtime/quant/
+// Projections of ht weights of 4 or 5 bits (GgmlType::kHT4, src/runtime/quant/
 // ht4_store.hpp), read in place: W = diag(sv) Hn M Hn diag(su), with M the
 // trellis-coded numbers.
 //
@@ -28,7 +28,7 @@ inline constexpr int kHtMaxGroup = 4;
 inline constexpr std::uint32_t kHtMaxTokens = 8;
 
 struct HtMatrix {
-  const std::uint8_t* codes;  ///< kHT4 payload, rows x cols
+  const std::uint8_t* codes;  ///< ht payload, rows x cols
   const float* su;            ///< [cols] input-side vector
   const float* sv;            ///< [rows] output-side vector
   float* out;                 ///< [n_tokens][out_stride]
@@ -47,6 +47,7 @@ struct HtGroupArgs {
   unsigned* counters;            ///< zeroed; each use resets them
   std::size_t partial_capacity;  ///< floats available at partials
   std::size_t counter_capacity;  ///< counters available
+  unsigned bits{4};              ///< per value of every matrix: 4 or 5
 };
 
 /// y_i = W_i x for every matrix of the group, in one launch. False on a bad
@@ -60,12 +61,12 @@ inline std::size_t HtDenseCounters(int rows) {
   return static_cast<std::size_t>(rows / 128);
 }
 
-/// W = diag(sv) Hn M Hn diag(su) of a kHT4 matrix as row-major f16, rows
+/// W = diag(sv) Hn M Hn diag(su) of an ht matrix as row-major f16, rows
 /// `ld` values apart (ld >= cols, a multiple of 4). One workgroup per 128 x
 /// 128 block.
 bool HtDecodeRotatedF16(const std::uint8_t* codes, const float* su,
                         const float* sv, int rows, int cols, void* out, int ld,
-                        hipStream_t stream);
+                        hipStream_t stream, unsigned bits = 4);
 
 /// Bytes of a Q8_0 block (GGUF block_q8_0: f16 scale, 32 int8 codes).
 inline constexpr std::size_t kHtQ8BlockBytes = 34;
@@ -79,7 +80,7 @@ inline constexpr std::size_t HtQ8Bytes(std::size_t rows, std::size_t cols) {
 /// included). One workgroup per 128 x 128 block.
 bool HtDecodeRotatedQ8(const std::uint8_t* codes, const float* su,
                        const float* sv, int rows, int cols, void* out,
-                       hipStream_t stream);
+                       hipStream_t stream, unsigned bits = 4);
 
 /// The row stride (f16 values) of a wide pass's input rows for an m x k
 /// matrix: the output projections' 12 KiB rows are padded from 1,024 rows,

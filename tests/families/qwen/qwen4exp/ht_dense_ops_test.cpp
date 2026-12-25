@@ -77,7 +77,7 @@ float FromHalf(std::uint16_t b) {
   return static_cast<float>(h);
 }
 
-// A random HT4 matrix with its CPU-decoded weights and device copies.
+// A random ht matrix with its CPU-decoded weights and device copies.
 struct Mat {
   int rows;
   int cols;
@@ -88,12 +88,14 @@ struct Mat {
   std::uint8_t* d_codes{nullptr};
   float* d_su{nullptr};
   float* d_sv{nullptr};
+  unsigned bits{4};
 };
 
 Mat MakeMat(int rows, int cols, std::mt19937& rng, bool corrupt = false,
-            bool cpu_decode = true) {
+            bool cpu_decode = true, unsigned bits = 4) {
   Mat m{rows, cols, {}, {}};
-  m.codes.resize(static_cast<std::size_t>(rows) * cols / 2);
+  m.bits = bits;
+  m.codes.resize(static_cast<std::size_t>(rows) * cols * bits / 8);
   for (auto& b : m.codes)
     b = static_cast<std::uint8_t>(rng());
   std::vector<std::uint16_t> su(cols);
@@ -116,8 +118,11 @@ Mat MakeMat(int rows, int cols, std::mt19937& rng, bool corrupt = false,
     m.w.resize(static_cast<std::size_t>(rows) * cols);
   }
   if (cpu_decode &&
-      !gufo::quant::DecodeHt4(m.codes.data(), cols, rows, su.data(), sv.data(),
-                              m.w.data(), &err)) {
+      !(bits == 4
+            ? gufo::quant::DecodeHt4(m.codes.data(), cols, rows, su.data(),
+                                     sv.data(), m.w.data(), &err)
+            : gufo::quant::DecodeHtRows(m.codes.data(), bits, cols, 0, rows,
+                                        su.data(), sv.data(), m.w.data()))) {
     std::printf("CPU decode failed: %s\n", err.c_str());
     std::exit(2);
   }
@@ -183,6 +188,7 @@ std::vector<std::vector<float>> Run(std::vector<Mat*> mats, const float* d_x,
       g.counters = s.counters;
       g.partial_capacity = s.floats;
       g.counter_capacity = s.words;
+      g.bits = mats[0]->bits;
       if (!rocm::HtDenseGroup(g, nullptr)) {
         std::printf("group launch refused\n");
         std::exit(2);
@@ -248,7 +254,8 @@ void* DecodeStacked(const std::vector<Mat*>& parts) {
   for (const Mat* m : parts) {
     if (!rocm::HtDecodeRotatedF16(
             m->d_codes, m->d_su, m->d_sv, m->rows, cols,
-            static_cast<std::uint8_t*>(d) + row0 * cols * 2, cols, nullptr)) {
+            static_cast<std::uint8_t*>(d) + row0 * cols * 2, cols, nullptr,
+            m->bits)) {
       std::printf("stacked decode refused\n");
       std::exit(2);
     }
@@ -272,7 +279,7 @@ void* DecodeStackedQ8(const std::vector<Mat*>& parts) {
   for (const Mat* m : parts) {
     if (!rocm::HtDecodeRotatedQ8(m->d_codes, m->d_su, m->d_sv, m->rows, cols,
                                  static_cast<std::uint8_t*>(d) + offset,
-                                 nullptr)) {
+                                 nullptr, m->bits)) {
       std::printf("stacked Q8_0 decode refused\n");
       std::exit(2);
     }
@@ -725,6 +732,55 @@ void SsmInputCase(std::mt19937& rng) {
   Free(z);
 }
 
+// HT5 on Qwen4's shapes: products at every token count, verify batches equal
+// to rows alone, and the f16 and Q8_0 decodes against the CPU weights.
+void Ht5Cases(std::mt19937& rng, Scratch& s) {
+  char what[160];
+  for (const auto& [rows, cols] : {std::pair{12288, 2048},
+                                   {8192, 2048},
+                                   {512, 2048},
+                                   {2048, 512},
+                                   {2048, 4096}}) {
+    Mat m = MakeMat(rows, cols, rng, false, true, 5);
+    const auto x = RandomRows(8, cols, rng);
+    float* dx = Up(x);
+    const auto batch = Run({&m}, dx, 8, s)[0];
+    std::snprintf(what, sizeof(what), "HT5 rows=%d cols=%d", rows, cols);
+    const double e = Error(m, x, batch, 8);
+    Check(e < 4e-3, what, e);
+    int differ = 0;
+    for (const int n : {1, 2, 3, 5, 6}) {
+      const auto part = Run({&m}, dx, n, s)[0];
+      for (std::size_t i = 0; i < part.size(); ++i)
+        differ += part[i] != batch[i];
+    }
+    Check(differ == 0, "HT5 smaller batches equal the batch of 8", differ);
+    (void)hipFree(dx);
+
+    const std::size_t n = m.w.size();
+    void* f16 = DecodeStacked({&m});
+    void* q8 = DecodeStackedQ8({&m});
+    HipOk(hipDeviceSynchronize());
+    const auto h = Down(static_cast<const std::uint16_t*>(f16), n);
+    const auto q =
+        Down(static_cast<const std::uint8_t*>(q8), rocm::HtQ8Bytes(rows, cols));
+    double peak = 0.0;
+    double err = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      peak = std::max(peak, std::fabs(static_cast<double>(m.w[i])));
+      err = std::max(err,
+                     std::fabs(static_cast<double>(m.w[i]) - FromHalf(h[i])));
+    }
+    Check(err / peak < 1e-3, "HT5 f16 decode matches the CPU", err / peak);
+    std::vector<std::uint8_t> want(q.size());
+    gufo::quant::QuantizeHalfToQ8_0(h.data(), n, want.data());
+    Check(q == want, "HT5 Q8_0 decode is its f16 decode, quantized");
+    (void)hipFree(f16);
+    (void)hipFree(q8);
+    Free(m);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -733,6 +789,8 @@ int main() {
   // f16 rounding of the rotated input bounds the error near 1e-3 of peak.
   constexpr double kGate = 4e-3;
   char what[160];
+
+  Ht5Cases(rng, s);
 
   // Flash-Next shapes: split inputs (2560 columns), an unsplit narrow one,
   // the 6144-wide output projection.
