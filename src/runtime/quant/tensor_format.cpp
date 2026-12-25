@@ -58,6 +58,9 @@ void RegisterTensorFormat(TensorFormat format) {
     fail("has the id of " + assigned);
   if (format.block_cols == 0 || format.block_bytes == 0)
     fail("needs a block size");
+  if (format.tail_cols >= format.block_cols ||
+      (format.tail_cols == 0) != (format.tail_bytes == 0))
+    fail("has a row tail that is not part of a block");
   if (format.decode == nullptr)
     fail("needs a decoder");
   if (format.golden.empty())
@@ -90,15 +93,21 @@ const TensorFormat* FindTensorFormat(const core::GgufReader& file,
 std::size_t TensorFormatBytes(const TensorFormat& format,
                               std::uint64_t elements,
                               std::uint64_t cols) noexcept {
-  if (cols == 0 || elements == 0 || cols % format.block_cols != 0 ||
-      elements % cols != 0)
+  if (cols == 0 || elements == 0 || elements % cols != 0)
+    return 0;
+  const std::uint64_t tail = cols % format.block_cols;
+  if (tail != 0 && tail != format.tail_cols)
     return 0;
   if (format.row_group > 1 && elements / cols % format.row_group != 0)
     return 0;
-  const std::uint64_t blocks = elements / format.block_cols;
-  if (blocks > std::numeric_limits<std::size_t>::max() / format.block_bytes)
+  // A tail takes no more than another block would.
+  const std::uint64_t rows = elements / cols;
+  const std::uint64_t blocks = cols / format.block_cols;
+  const std::uint64_t largest = std::max(format.block_bytes, format.tail_bytes);
+  if (blocks + 1 > std::numeric_limits<std::size_t>::max() / largest / rows)
     return 0;
-  return static_cast<std::size_t>(blocks) * format.block_bytes;
+  return static_cast<std::size_t>(rows) *
+         (blocks * format.block_bytes + (tail != 0 ? format.tail_bytes : 0));
 }
 
 std::string CheckTensorFormat(const TensorFormat& format) {

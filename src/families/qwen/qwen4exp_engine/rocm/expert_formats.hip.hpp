@@ -47,12 +47,12 @@ template<class... Entries>
 struct FormatList {};
 
 using AnyWidth = Widths<1, 2, 4, 5, 8, 16, 20>;
-using ExpertFormats =
-    FormatList<ExpertFormat<I4r7s, AnyWidth, AnyWidth>,
-               // Qwen4: hidden 2,048, ff 512.
-               ExpertFormat<Goat<quant::kGoat4s7>, Widths<16>, Widths<4>>,
-               ExpertFormat<Goat<quant::kGoat4s6>, Widths<16>, Widths<4>>,
-               ExpertFormat<Goat<quant::kGoat4s5>, Widths<16>, Widths<4>>>;
+using ExpertFormats = FormatList<
+    ExpertFormat<I4r7s, AnyWidth, AnyWidth>,
+    // Hidden 2,048 and ff 512 (Qwen4), 2,560 and 640 (Flash-Next).
+    ExpertFormat<Goat<quant::kGoat4s7>, Widths<16, 20>, Widths<4, 5>>,
+    ExpertFormat<Goat<quant::kGoat4s6>, Widths<16, 20>, Widths<4, 5>>,
+    ExpertFormat<Goat<quant::kGoat4s5>, Widths<16, 20>, Widths<4, 5>>>;
 
 /// Calls fn.operator()<NB, Format>() for the listed format of type `type` and
 /// its width of `width` weights (a hidden size with kHidden, else an expert

@@ -9,13 +9,15 @@ namespace gufo::quant {
 
 // Goat (Gain-Offset-Angle Tensor): 4-bit codes with a 6-bit gain and a 6-bit
 // offset per group of 2^n weights, in slabs of one matrix each. For a matrix
-// of R rows of K weights (K a multiple of 256, R of 128), row by row:
+// of R rows of K weights (K and R multiples of 128), row by row:
 //
 //   codes             R * K / 2 bytes; per 128 weights, byte b holds weight b
 //                     in its low nibble and weight 64 + b in its high nibble
 //   gains, offsets    12 bits per group, gain | offset << 6; two groups in
-//                     3 bytes, the first in the low bits
-//   masters           per 256 weights an f16 gain and an f16 offset
+//                     3 bytes, the first in the low bits; a row with an odd
+//                     number of groups leaves the last 12 bits unused
+//   masters           per 256 weights an f16 gain and an f16 offset; the last
+//                     128 of a row that is no multiple of 256 have their own
 //
 // A code c stands for m = master_gain * gain * c - master_offset * offset, an
 // entry of the matrix M rotated as rotation_metadata.hpp describes, both
