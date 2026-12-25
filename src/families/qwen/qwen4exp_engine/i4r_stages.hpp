@@ -19,7 +19,7 @@ namespace gufo::ext::qwen::qwen4exp {
 class I4rExpertStream;
 
 struct I4rExperts {
-  TensorRef in_signs;
+  TensorRef in_signs;  ///< Both empty for a format stored unrotated.
   TensorRef out_signs;
   std::uint32_t used{0};
   /// The GGUF type the kernels read; I4R128 is repacked to I4R7S.

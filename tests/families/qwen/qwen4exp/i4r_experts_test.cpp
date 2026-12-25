@@ -48,7 +48,7 @@ struct ExpertFile {
   int sign_tensors{5};
   /// Of gate, up and down: a built-in type, or one RegisterFormats registers.
   std::uint32_t types[3]{kI4r128, kI4r128, kI4r128};
-  /// Whether registered formats get their signs bound.
+  /// Whether registered formats can run as stored.
   bool stored{false};
 };
 
@@ -147,7 +147,9 @@ std::string BindExperts(const ExpertFile& f, bool mixed = false) {
   Expect(ok == error.empty() && l.rotation.rotated == (ok && built_in) &&
              l.rotation.stored == f.stored,
          "rotation binding reports its result: " + error);
-  if (l.rotation.rotated || l.rotation.stored)
+  if (f.types[0] == kPlain)
+    Expect(l.rotation.su_experts.empty(), "unrotated formats have no signs");
+  else if (l.rotation.rotated || l.rotation.stored)
     Expect(l.rotation.su_experts.name == signs[0] &&
                l.rotation.sv_gate.name == signs[1] &&
                l.rotation.sv_up.name == signs[2] &&
@@ -186,10 +188,14 @@ void TestBindRegistered() {
   const std::string bound =
       BindExperts({.types = {kRotatedA, kRotatedA, kRotatedB}, .stored = true});
   Expect(bound.empty(), "rotated formats bind their signs: " + bound);
+  Expect(
+      BindExperts(
+          {.records = false, .types = {kPlain, kPlain, kPlain}, .stored = true})
+          .empty(),
+      "unrotated formats need no signs");
   for (const ExpertFile& f :
        {ExpertFile{.types = {kRotatedA, kRotatedB, kRotatedA}},
         ExpertFile{.types = {kRotatedA, kRotatedA, kPlain}},
-        ExpertFile{.records = false, .types = {kPlain, kPlain, kPlain}},
         ExpertFile{.up_input = "blk.0.ffn_down_exps_rot.sv",
                    .types = {kRotatedA, kRotatedA, kRotatedA}}})
     Expect(BindExperts(f).empty(), "other mixes are left to conversion");

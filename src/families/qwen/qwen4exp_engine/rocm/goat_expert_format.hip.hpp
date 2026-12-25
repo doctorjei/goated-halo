@@ -14,6 +14,7 @@ namespace gufo::models::qwen4exp::rocm {
 template<std::uint32_t kId>
 struct Goat {
   static constexpr std::uint32_t kType = kId;
+  static constexpr bool kRotated = true;
   static constexpr bool kInputSums = true;
   static constexpr int kGroup = quant::GoatGroup(kId);
   static constexpr int kGroups = 128 / kGroup;  // a block

@@ -232,18 +232,24 @@ struct Binder {
     return t;
   }
 
-  /// Binds the sign vectors of experts in registered formats that are stored
-  /// rotated, when kernels could run them so: gate and up in one format, with
-  /// shared input signs. Others are converted.
-  void BindStoredRotation(const std::string& p, std::uint64_t hidden,
-                          std::uint64_t ff, LayerWeights& l) {
-    const auto rotated = [](const TensorRef& t) {
-      return t.converted && t.converted->format->rotation_block != 0;
-    };
-    if (!rotated(l.ffn_gate_exps) || !rotated(l.ffn_up_exps) ||
-        !rotated(l.ffn_down_exps) ||
-        l.ffn_gate_exps.converted->format != l.ffn_up_exps.converted->format)
+  /// Marks experts in registered formats that kernels could run as stored: gate
+  /// and up in one format, and all three rotated or none. Rotated ones get
+  /// their sign vectors bound, which gate and up must share on the input side.
+  /// Others are converted.
+  void BindStored(const std::string& p, std::uint64_t hidden, std::uint64_t ff,
+                  LayerWeights& l) {
+    if (!l.ffn_gate_exps.converted || !l.ffn_up_exps.converted ||
+        !l.ffn_down_exps.converted)
       return;
+    const quant::TensorFormat& format = *l.ffn_gate_exps.converted->format;
+    if (l.ffn_up_exps.converted->format != &format ||
+        l.ffn_down_exps.converted->format->rotation_block !=
+            format.rotation_block)
+      return;
+    if (format.rotation_block == 0) {
+      l.rotation.stored = true;
+      return;
+    }
     const auto* gate = Rotation(p + "ffn_gate_exps.weight");
     const auto* up = Rotation(p + "ffn_up_exps.weight");
     const auto* down = Rotation(p + "ffn_down_exps.weight");
@@ -276,7 +282,7 @@ struct Binder {
                         i4r(l.ffn_down_exps.type);
     const std::string p = "blk." + std::to_string(il) + ".";
     if (rotated == 0)
-      return BindStoredRotation(p, hidden, ff, l);
+      return BindStored(p, hidden, ff, l);
     if (rotated != 3 || l.ffn_up_exps.type != l.ffn_gate_exps.type ||
         l.ffn_down_exps.type != l.ffn_gate_exps.type)
       return Fail(p + "ffn_*_exps mix I4R128 or I4R7S with other formats");

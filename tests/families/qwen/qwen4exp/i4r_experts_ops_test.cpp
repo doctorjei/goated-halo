@@ -11,7 +11,9 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp"
+#include "src/runtime/quant/goat_format.hpp"
 #include "src/runtime/quant/i4r_rotation.hpp"
+#include "src/runtime/quant/nvfp4_format.hpp"
 
 namespace {
 
@@ -244,13 +246,64 @@ Experts MakeGoat(std::uint32_t rows, std::uint32_t cols, std::uint32_t group,
   return e;
 }
 
-// The inputs repeat every 16 tokens, for a short reference.
-void TestGoat(std::uint32_t hidden, std::uint32_t ff, std::uint32_t n_tokens,
-              bool prompt, std::uint32_t gate_group, std::uint32_t down_group) {
+// NVFP4 rows (nvfp4_format.hpp) with random codes and scales, some of them
+// subnormal and some the NaN that counts as zero.
+Experts MakeNvfp4(std::uint32_t rows, std::uint32_t cols, std::uint32_t seed) {
+  constexpr float kCodes[] = {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F};
+  Experts e;
+  const std::size_t n = std::size_t{kExperts} * rows * cols;
+  e.m.resize(n);
+  std::vector<std::uint8_t> bytes(n / 64 * 36, 0);
+  for (std::size_t g = 0; g < n / 16; ++g) {
+    std::uint8_t* block = &bytes[g / 4 * 36];
+    const std::uint32_t bits =
+        Hash(g, seed) % 50 == 0 ? 0x7F : Hash(g, seed + 1) % 32;
+    const int exponent = static_cast<int>(bits >> 3);
+    const auto mantissa = static_cast<float>(bits & 7);
+    const float scale = bits == 0x7F ? 0.0F
+                        : exponent == 0
+                            ? std::ldexp(mantissa, -9)
+                            : std::ldexp(8.0F + mantissa, exponent - 10);
+    block[g % 4] = static_cast<std::uint8_t>(bits);
+    for (std::size_t i = 0; i < 16; ++i) {
+      const std::uint32_t code = Hash(16 * g + i, seed + 2) % 16;
+      block[4 + g % 4 * 8 + i % 8] |=
+          static_cast<std::uint8_t>(i < 8 ? code : code << 4);
+      e.m[16 * g + i] = (code >= 8 ? -scale : scale) * kCodes[code % 8];
+    }
+  }
+  e.device = Device(bytes);
+  return e;
+}
+
+Experts MakeStored(std::uint32_t type, std::uint32_t rows, std::uint32_t cols,
+                   std::uint32_t seed) {
+  return type == gufo::quant::kNvfp4Id
+             ? MakeNvfp4(rows, cols, seed)
+             : MakeGoat(rows, cols, gufo::quant::GoatGroup(type), seed);
+}
+
+// Experts in registered formats, run as stored. The inputs repeat every 16
+// tokens, for a short reference.
+void TestStored(std::uint32_t hidden, std::uint32_t ff, std::uint32_t n_tokens,
+                bool prompt, std::uint32_t gate_type, std::uint32_t down_type) {
   constexpr std::uint32_t kPeriod = 16;
-  const auto gate = MakeGoat(ff, hidden, gate_group, 1),
-             up = MakeGoat(ff, hidden, gate_group, 2),
-             down = MakeGoat(hidden, ff, down_group, 3);
+  const bool rotated = gate_type != gufo::quant::kNvfp4Id;
+  const auto gate = MakeStored(gate_type, ff, hidden, 1),
+             up = MakeStored(gate_type, ff, hidden, 2),
+             down = MakeStored(down_type, hidden, ff, 3);
+  const auto gemv = [&](const float* m, std::uint32_t rows, std::uint32_t cols,
+                        const float* in, const std::vector<float>& in_signs,
+                        const std::vector<float>& out_signs, float* y) {
+    if (rotated)
+      return gufo::quant::RotatedGemv(m, rows, cols, in, in_signs.data(),
+                                      out_signs.data(), y);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      y[r] = 0.0F;
+      for (std::uint32_t c = 0; c < cols; ++c)
+        y[r] += m[std::size_t{r} * cols + c] * in[c];
+    }
+  };
   const auto su = Signs(hidden, 4), sv_gate = Signs(ff, 5),
              sv_up = Signs(ff, 6), su_down = Signs(ff, 7),
              sv_down = Signs(hidden, 8);
@@ -272,16 +325,13 @@ void TestGoat(std::uint32_t hidden, std::uint32_t ff, std::uint32_t n_tokens,
     if (y.empty()) {
       y.resize(hidden);
       const std::size_t at = std::size_t{e} * hidden * ff;
-      gufo::quant::RotatedGemv(&gate.m[at], ff, hidden,
-                               &x[std::size_t{t} * hidden], su.data(),
-                               sv_gate.data(), g.data());
-      gufo::quant::RotatedGemv(&up.m[at], ff, hidden,
-                               &x[std::size_t{t} * hidden], su.data(),
-                               sv_up.data(), u.data());
+      gemv(&gate.m[at], ff, hidden, &x[std::size_t{t} * hidden], su, sv_gate,
+           g.data());
+      gemv(&up.m[at], ff, hidden, &x[std::size_t{t} * hidden], su, sv_up,
+           u.data());
       for (std::uint32_t i = 0; i < ff; ++i)
         g[i] = g[i] / (1.0F + std::exp(-g[i])) * u[i];
-      gufo::quant::RotatedGemv(&down.m[at], hidden, ff, g.data(),
-                               su_down.data(), sv_down.data(), y.data());
+      gemv(&down.m[at], hidden, ff, g.data(), su_down, sv_down, y.data());
     }
     for (std::uint32_t i = 0; i < hidden; ++i)
       want[std::size_t{t} * hidden + i] += weights[s] * y[i];
@@ -299,11 +349,11 @@ void TestGoat(std::uint32_t hidden, std::uint32_t ff, std::uint32_t n_tokens,
                         .up = up.device,
                         .down = down.device,
                         .n_experts = kExperts,
-                        .su_experts = HalfSigns(su),
-                        .sv_gate = HalfSigns(sv_gate),
-                        .sv_up = HalfSigns(sv_up),
-                        .su_down = HalfSigns(su_down),
-                        .sv_down = HalfSigns(sv_down),
+                        .su_experts = rotated ? HalfSigns(su) : nullptr,
+                        .sv_gate = rotated ? HalfSigns(sv_gate) : nullptr,
+                        .sv_up = rotated ? HalfSigns(sv_up) : nullptr,
+                        .su_down = rotated ? HalfSigns(su_down) : nullptr,
+                        .sv_down = rotated ? HalfSigns(sv_down) : nullptr,
                         .x = Device(x),
                         .ids = Device(ids),
                         .weights = Device(weights),
@@ -320,13 +370,8 @@ void TestGoat(std::uint32_t hidden, std::uint32_t ff, std::uint32_t n_tokens,
                         .ff = ff,
                         .used = kUsed,
                         .n_tokens = n_tokens};
-  const auto type = [](std::uint32_t group) {
-    return group == 128  ? gufo::quant::kGoat4s7
-           : group == 64 ? gufo::quant::kGoat4s6
-                         : gufo::quant::kGoat4s5;
-  };
-  a.gate_type = type(gate_group);
-  a.down_type = type(down_group);
+  a.gate_type = gate_type;
+  a.down_type = down_type;
   if (prompt) {
     a.group_offsets = zeros(kExperts + 1);
     a.group_cursor = zeros(kExperts);
@@ -341,17 +386,17 @@ void TestGoat(std::uint32_t hidden, std::uint32_t ff, std::uint32_t n_tokens,
     Expect(rocm::I4rGateUp(a, nullptr) && rocm::I4rDown(a, nullptr) &&
                hipMemcpy(got.data(), out, got.size() * sizeof(float),
                          hipMemcpyDeviceToHost) == hipSuccess,
-           "Goat launch");
+           "launch as stored");
     float scale = 0.0F, worst = 0.0F;
     for (std::size_t i = 0; i < got.size(); ++i) {
       scale = std::max(scale, std::abs(want[i]));
       worst = std::max(
           worst, std::isfinite(got[i]) ? std::abs(got[i] - want[i]) : INFINITY);
     }
-    std::cout << "goat " << hidden << 'x' << ff << ' ' << n_tokens
-              << (prompt ? " prompt " : " decode ") << gate_group << '/'
-              << down_group << " error " << worst / scale << '\n';
-    Expect(worst <= 5.0e-3F * scale, "Goat expert output");
+    std::cout << "stored " << hidden << 'x' << ff << ' ' << n_tokens
+              << (prompt ? " prompt " : " decode ") << gate_type << '/'
+              << down_type << " error " << worst / scale << '\n';
+    Expect(worst <= 5.0e-3F * scale, "output of experts run as stored");
   }
   for (const void* p :
        {static_cast<const void*>(a.gate), static_cast<const void*>(a.up),
@@ -423,15 +468,19 @@ int main() {
   TestBatch(300, true);   // several 64-token tiles per expert
   TestBatch(4200, true);  // 128-token tiles, full and partial
 
-  for (const auto& [gate, down] :
-       {std::pair{128U, 64U}, {64U, 32U}, {32U, 128U}}) {
-    // Qwen4 and Flash-Next, whose down rows end in half a master block.
+  using gufo::quant::kGoat4s5, gufo::quant::kGoat4s6, gufo::quant::kGoat4s7;
+  using gufo::quant::kNvfp4Id;
+  for (const auto& [gate, down] : {std::pair{kGoat4s7, kGoat4s6},
+                                   {kGoat4s6, kGoat4s5},
+                                   {kGoat4s5, kGoat4s7},
+                                   {kNvfp4Id, kNvfp4Id}}) {
+    // Qwen4 and Flash-Next, whose down rows end in half a Goat master block.
     for (const auto& [hidden, ff] : {std::pair{2048U, 512U}, {2560U, 640U}}) {
-      TestGoat(hidden, ff, 1, false, gate, down);
-      TestGoat(hidden, ff, 3, false, gate, down);
-      TestGoat(hidden, ff, 40, true, gate, down);
-      TestGoat(hidden, ff, 300, true, gate, down);
-      TestGoat(hidden, ff, 4200, true, gate, down);
+      TestStored(hidden, ff, 1, false, gate, down);
+      TestStored(hidden, ff, 3, false, gate, down);
+      TestStored(hidden, ff, 40, true, gate, down);
+      TestStored(hidden, ff, 300, true, gate, down);
+      TestStored(hidden, ff, 4200, true, gate, down);
     }
   }
 

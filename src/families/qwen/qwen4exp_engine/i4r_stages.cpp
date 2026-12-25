@@ -492,6 +492,7 @@ Tensor UploadI4rExperts(const TensorRef& t, UploadContext& upload) {
   const std::size_t blocks = t.experts * t.rows * (t.cols / 128);
   const ExpertSlabs slabs = ExpertSlabsOf(t);
   const std::size_t bytes = slabs.bytes != 0 ? slabs.bytes : blocks * 66;
+  const bool rotated = !s.in_signs.empty();
   void* data = nullptr;
   void* in = nullptr;
   void* out = nullptr;
@@ -501,18 +502,19 @@ Tensor UploadI4rExperts(const TensorRef& t, UploadContext& upload) {
   }
   // Streamed experts stay in their files: only the sign vectors upload.
   if (!(s.streamed || upload.Allocate(&data, bytes)) ||
-      !upload.Allocate(&in, s.in_signs.cols * 2) ||
-      !upload.Allocate(&out, s.out_signs.cols * 2)) {
+      (rotated && (!upload.Allocate(&in, s.in_signs.cols * 2) ||
+                   !upload.Allocate(&out, s.out_signs.cols * 2)))) {
     upload.Fail("I4R128 expert allocation failed");
     return {};
   }
   if (upload.Measuring())
     return {};
   const bool signs =
-      upload.CopyFromRegion(s.in_signs.shard, s.in_signs.file_offset,
-                            s.in_signs.cols * 2, in) &&
-      upload.CopyFromRegion(s.out_signs.shard, s.out_signs.file_offset,
-                            s.out_signs.cols * 2, out);
+      !rotated ||
+      (upload.CopyFromRegion(s.in_signs.shard, s.in_signs.file_offset,
+                             s.in_signs.cols * 2, in) &&
+       upload.CopyFromRegion(s.out_signs.shard, s.out_signs.file_offset,
+                             s.out_signs.cols * 2, out));
   bool ok = false;
   if (s.streamed) {
     ok = signs;
