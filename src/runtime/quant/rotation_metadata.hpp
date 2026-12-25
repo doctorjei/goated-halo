@@ -6,7 +6,6 @@
 #include <map>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
@@ -33,10 +32,8 @@ namespace gufo::quant {
 //
 // This build reads records that rotate both sides with signs in tensors.
 // Identity and shared signs, one-sided records and lookup_inverse are
-// recognized and refused as not supported yet.
-
-inline constexpr std::uint32_t kRotationVersion = 1;
-inline constexpr std::string_view kRotationVersionKey = "rotation.version";
+// recognized and refused as not supported yet. The reader is in Rust
+// (gufo/tensor_rotation.h).
 
 enum class RotationTransform : std::uint8_t {
   /// "normalized-sylvester-walsh-hadamard" (llama.cpp's name).
