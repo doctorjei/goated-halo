@@ -6,9 +6,9 @@
 #include <utility>
 
 #include "src/families/qwen/config/hadamard_metadata.hpp"
+#include "src/runtime/quant/exl3_format.hpp"
 #include "src/runtime/quant/goat_format.hpp"
 #include "src/runtime/quant/ht4_store.hpp"
-#include "src/runtime/quant/ht5_format.hpp"
 #include "src/runtime/quant/i4r_rotation.hpp"
 #include "src/runtime/quant/rotation_metadata.hpp"
 
@@ -131,7 +131,7 @@ struct Binder {
   /// The rotation of HT4 tensor `name` (cols x rows), or null on failure.
   const EncodedDense* BindHt4State(const std::string& name, std::uint64_t cols,
                                    std::uint64_t rows, unsigned bits = 4) {
-    const auto* rotation = Rotation128(name, bits == 4 ? "HT4" : "HT5");
+    const auto* rotation = Rotation128(name, bits == 4 ? "HT4" : "EXL3");
     if (rotation == nullptr)
       return nullptr;
     const auto f16 = {GgmlType::kF16};
@@ -292,10 +292,10 @@ struct Binder {
     }
     std::string format_error;
     if (auto stored = quant::BindFormattedTensor(reader, *info, format_error)) {
-      const bool ht5 = stored->format->id == quant::kHt5;
+      const bool exl3 = stored->format->id == quant::kExl3b5;
       t = Converted(std::move(stored), name, info->name, types);
-      // Where the role runs HT4 in place it runs HT5 too.
-      if (ht5 && ok && experts == 1 &&
+      // Where the role runs HT4 in place it runs EXL3 too.
+      if (exl3 && ok && experts == 1 &&
           std::ranges::find(types, GgmlType::kHT4) != types.end())
         t.format_state = BindHt4State(name, cols, rows, 5);
       return t;
@@ -682,7 +682,7 @@ unsigned HtBitsOf(const TensorRef& t) noexcept {
   if (t.type == GgmlType::kHT4)
     return 4;
   return t.format_state != nullptr && t.converted &&
-                 t.converted->format->id == quant::kHt5
+                 t.converted->format->id == quant::kExl3b5
              ? 5
              : 0;
 }
@@ -727,6 +727,11 @@ std::size_t TensorRef::RowBytes() const noexcept {
     return 0;
   }
   return static_cast<std::size_t>(cols / f.block) * f.bytes;
+}
+
+void RegisterWeightFormats() {
+  quant::RegisterGoatFormats();
+  quant::RegisterExl3Format();
 }
 
 bool HasHadamardMetadata(const core::GgufReader& reader) {

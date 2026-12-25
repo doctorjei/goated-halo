@@ -46,12 +46,17 @@ const std::array<float, 65536>& Codebook() noexcept {
   return table;
 }
 
-/// One 128-row band of an ht tensor of `bits` a value into true weights
-/// (STORAGE.md "Tiles", "The 128-point rotation"); `out` holds the band's 128
-/// rows of `cols`.
-void DecodeHtBand(const std::uint8_t* payload, unsigned bits, std::size_t cols,
-                  std::size_t band, const std::uint16_t* su,
-                  const std::uint16_t* sv, float* out, std::vector<float>& m) {
+/// Where a store keeps its tiles, and the values in them.
+enum class TileOrder { kHt, kExl3 };
+
+/// One 128-row band, of `bands`, of a tensor of `bits` a value into true
+/// weights (STORAGE.md "Tiles", "The 128-point rotation"); `out` holds the
+/// band's 128 rows of `cols`.
+void DecodeBand(const std::uint8_t* payload, TileOrder order, unsigned bits,
+                std::size_t cols, std::size_t bands, std::size_t band,
+                const std::uint16_t* su, const std::uint16_t* sv, float* out,
+                std::vector<float>& m) {
+  const bool exl3 = order == TileOrder::kExl3;
   const std::size_t k = cols;
   const std::size_t tile_bytes = 32u * bits;
   const std::size_t col_tiles = k / 16;
@@ -61,11 +66,14 @@ void DecodeHtBand(const std::uint8_t* payload, unsigned bits, std::size_t cols,
   for (std::size_t ct = 0; ct < col_tiles; ++ct) {
     for (std::size_t rt = 0; rt < 8; ++rt) {
       const std::uint8_t* tile =
-          payload + ((band * col_tiles + ct) * 8 + rt) * tile_bytes;
+          payload +
+          ((exl3 ? ct * bands + band : band * col_tiles + ct) * 8 + rt) *
+              tile_bytes;
       HtTileStates(tile, bits, states);
       for (unsigned i = 0; i < 256; ++i) {
-        const std::size_t tr = (i / 8) % 16;
-        const std::size_t tc = 8 * (i / 128) + (i % 8);
+        const std::size_t tr = exl3 ? i / 32 + 8 * (i / 4 % 2) : (i / 8) % 16;
+        const std::size_t tc = exl3 ? 2 * (i / 8 % 4) + i % 2 + 8 * (i / 2 % 2)
+                                    : 8 * (i / 128) + (i % 8);
         m[(rt * 16 + tr) * k + ct * 16 + tc] = cb[states[i]];
       }
     }
@@ -143,8 +151,8 @@ bool Decode(const void* payload, std::uint64_t cols, std::uint64_t rows,
       thread_local std::vector<float> m;
       thread_local std::vector<float> rows_f;
       rows_f.resize(128 * k);
-      DecodeHtBand(static_cast<const std::uint8_t*>(payload), 4, k, band, su,
-                   sv, rows_f.data(), m);
+      DecodeBand(static_cast<const std::uint8_t*>(payload), TileOrder::kHt, 4,
+                 k, rows / 128, band, su, sv, rows_f.data(), m);
       emit(band * 128, 128, rows_f.data());
     });
     return true;
@@ -220,18 +228,16 @@ void HtTileStates(const std::uint8_t* tile, unsigned b,
   }
 }
 
-bool DecodeHtRows(const std::uint8_t* payload, unsigned b, std::uint64_t cols,
-                  std::uint64_t first_row, std::uint64_t rows,
-                  const std::uint16_t* su, const std::uint16_t* sv,
-                  float* out) noexcept {
-  if (b < 3 || b > 5 || cols == 0 || cols % 128 != 0 || first_row % 128 != 0 ||
-      rows % 128 != 0)
+bool DecodeExl3(const std::uint8_t* payload, unsigned b, std::uint64_t cols,
+                std::uint64_t rows, const std::uint16_t* su,
+                const std::uint16_t* sv, float* out) noexcept {
+  if (b < 3 || b > 5 || cols == 0 || cols % 128 != 0 || rows % 128 != 0)
     return false;
   try {
     thread_local std::vector<float> m;
     for (std::uint64_t r = 0; r < rows; r += 128)
-      DecodeHtBand(payload, b, cols, (first_row + r) / 128, su, sv,
-                   out + r * cols, m);
+      DecodeBand(payload, TileOrder::kExl3, b, cols, rows / 128, r / 128, su,
+                 sv, out + r * cols, m);
     return true;
   } catch (...) {
     return false;

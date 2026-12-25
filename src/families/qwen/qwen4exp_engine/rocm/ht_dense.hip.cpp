@@ -1,6 +1,10 @@
 // Matrix-vector products for ht weights of 4 or 5 bits, read in place (see
-// ht_dense.hpp). The notes below give HT4's numbers; HT5's tiles are 40 words
-// and a lane's eight states span three of them (TileLane).
+// ht_dense.hpp). The notes below give HT4's numbers. The 5-bit tiles are 40
+// words, a lane's eight states span three of them (TileLane), and their values
+// sit where EXL3 puts them: value i of a tile, with t = i / 8 and j = i % 8, at
+// row t / 4 + 8 (j / 4) and column 2 (t % 4) + j % 2 + 8 (j / 2 % 2). A lane's
+// values then belong to two rows, and a wave takes 4 row tiles of 2 column
+// tiles at a time.
 //
 // Format (public hgn-spec v1.1.0, STORAGE.md "ht"): 16 x 16 tiles of 128
 // bytes, 32 little-endian words read from the most significant bit as one
@@ -44,6 +48,10 @@
 
 namespace gufo::models::qwen4exp::rocm {
 namespace {
+
+/// The 5-bit format is EXL3's, which places the values of a tile differently.
+template<int B>
+constexpr bool kExl3Tile = B == 5;
 
 constexpr int kHtThreads = 256;
 constexpr int kWave = 32;
@@ -237,71 +245,98 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
   const std::uint32_t* words = reinterpret_cast<const std::uint32_t*>(a.codes);
   const int ntile = nb * 8;
   TileLane<B> cur[8], next[8];
+  // A wave takes 8 tiles a step and keeps 8 sums a lane in both tile orders:
+  // kStepRows row tiles from `rt0` of kStepCols column tiles from `first`.
+  constexpr int kStepCols = kExl3Tile<B> ? 2 : 1;
+  constexpr int kStepRows = 8 / kStepCols;
+  const int rt0 = kStepRows * (wave % kStepCols);
+  const int first = wave / kStepCols * kStepCols;
   const auto load = [&](int ctl, TileLane<B>(&c)[8]) {
-    const std::uint32_t* t0 =
-        words +
-        ((static_cast<std::size_t>(band) * col_tiles + b0 * 8 + ctl) * 8) *
-            (8 * B);
 #pragma unroll
-    for (int rt = 0; rt < 8; ++rt)
-      c[rt].Load(t0 + rt * (8 * B), lane);
+    for (int s = 0; s < kStepCols; ++s) {
+      const std::uint32_t* t0 =
+          words +
+          ((static_cast<std::size_t>(band) * col_tiles + b0 * 8 + ctl + s) * 8 +
+           rt0) *
+              (8 * B);
+#pragma unroll
+      for (int rt = 0; rt < kStepRows; ++rt)
+        c[s * kStepRows + rt].Load(t0 + rt * (8 * B), lane);
+    }
   };
-  int ctl = wave;
+  int ctl = first;
   if (ctl < ntile)
     load(ctl, cur);
   for (; ctl < ntile; ctl += 8) {
     const bool more = ctl + 8 < ntile;
     if (more)
       load(ctl + 8, next);
-    const int xo = ctl * 16 + 8 * (lane >> 4);
+    const int xo = ctl * 16 + (kExl3Tile<B> ? 2 * (lane & 3) : 8 * (lane >> 4));
+    // Input pairs of the step: k of ours, or pair k % 2 of column tile k / 2.
     half2_t xin[T][4];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
       const half2_t* p = reinterpret_cast<const half2_t*>(xs + t * xw + xo);
 #pragma unroll
       for (int k = 0; k < 4; ++k)
-        xin[t][k] = p[k];
+        xin[t][k] = p[kExl3Tile<B> ? 4 * k : k];
     }
 #pragma unroll
-    for (int rt = 0; rt < 8; ++rt) {
-      const std::uint64_t v = cur[rt].Bits(lane);
+    for (int i = 0; i < 8; ++i) {
+      const std::uint64_t v = cur[i].Bits(lane);
+      const int rt = i % kStepRows;
+      const int col = i / kStepRows;
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
         // Values 2k and 2k + 1 of the lane.
         const std::uint32_t s0 = TileLane<B>::State(v, 2 * k);
         const std::uint32_t s1 = TileLane<B>::State(v, 2 * k + 1);
         const half2_t w2 = Codebook2(s0, s1);
+        const int row = kExl3Tile<B> ? rt * 2 + (k >> 1) : rt;
+        const int in = kExl3Tile<B> ? col * 2 + (k & 1) : k;
 #pragma unroll
         for (int t = 0; t < T; ++t)
-          acc[rt][t] = Dot2(w2, xin[t][k], acc[rt][t]);
+          acc[row][t] = Dot2(w2, xin[t][in], acc[row][t]);
       }
     }
     if (more) {
 #pragma unroll
-      for (int rt = 0; rt < 8; ++rt)
-        cur[rt] = next[rt];
+      for (int i = 0; i < 8; ++i)
+        cur[i] = next[i];
     }
   }
 
   // Lanes l and l+16 share a row; then the 8 waves add through shared memory
   // (reusing the staging area).
 #pragma unroll
-  for (int r = 0; r < 8; ++r)
+  for (int r = 0; r < kStepRows; ++r)
 #pragma unroll
-    for (int t = 0; t < T; ++t)
-      acc[r][t] += __shfl_xor(acc[r][t], 16, kWave);
+    for (int t = 0; t < T; ++t) {
+      if constexpr (kExl3Tile<B>) {
+        // Lanes 4c..4c+3 share output rows c and c + 8: even lanes gather the
+        // first, odd lanes the second.
+        const bool odd = (lane & 1) != 0;
+        const float lo = acc[2 * r][t];
+        const float hi = acc[2 * r + 1][t];
+        const float s = (odd ? hi : lo) + __shfl_xor(odd ? lo : hi, 1, kWave);
+        acc[r][t] = s + __shfl_xor(s, 2, kWave);
+      } else {
+        acc[r][t] += __shfl_xor(acc[r][t], 16, kWave);
+      }
+    }
   // The 8 waves add into one [T][128] buffer in turn (fixed order, so the
   // result is deterministic); a per-wave buffer would cost 32 KiB of LDS at
   // 8 tokens and cap occupancy.
   __syncthreads();
   float* red = reinterpret_cast<float*>(smem);
-  for (int w = 0; w < 8; ++w) {
-    if (wave == w && lane < 16) {
+  for (int w = 0; w < 8 / kStepCols; ++w) {
+    if (wave / kStepCols == w && (kExl3Tile<B> ? (lane & 2) == 0 : lane < 16)) {
+      const int row = kExl3Tile<B> ? (lane >> 2) + 8 * (lane & 1) : lane;
 #pragma unroll
-      for (int r = 0; r < 8; ++r)
+      for (int r = 0; r < kStepRows; ++r)
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-          float& slot = red[t * 128 + r * 16 + lane];
+          float& slot = red[t * 128 + (rt0 + r) * 16 + row];
           slot = (w == 0) ? acc[r][t] : slot + acc[r][t];
         }
     }
@@ -423,8 +458,11 @@ Plan PlanFor(int rows, int cols) {
 // kQ8 stores those f16 values as Q8_0 blocks instead: the eight lanes of a
 // row's 32 columns share their largest magnitude, and each writes its four
 // codes (the block's scale from its first lane).
+template<int B>
 __device__ __forceinline__ int Sw(int r, int c) {
-  return r * 128 + (c ^ ((r & 31) << 1));
+  // EXL3's tiles put lane l at row l / 4, pair l % 4: spread those apart.
+  const int spread = kExl3Tile<B> ? ((r & 7) << 2) | ((r >> 3) & 3) : r & 31;
+  return r * 128 + (c ^ (spread << 1));
 }
 
 /// f16 -> f32 keeping subnormals, as the host's Q8_0 quantizer does:
@@ -457,17 +495,19 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
 #pragma unroll
     for (int rt = 0; rt < 8; ++rt)
       cur[rt].Load(t0 + rt * (8 * B), lane);
-    const int c0 = wave * 16 + 8 * (lane >> 4);
+    const int c0 =
+        wave * 16 + (kExl3Tile<B> ? 2 * (lane & 3) : 8 * (lane >> 4));
 #pragma unroll
     for (int rt = 0; rt < 8; ++rt) {
       const std::uint64_t v = cur[rt].Bits(lane);
-      const int r = rt * 16 + (lane & 15);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
         const std::uint32_t s0 = TileLane<B>::State(v, 2 * k);
         const std::uint32_t s1 = TileLane<B>::State(v, 2 * k + 1);
-        *reinterpret_cast<half2_t*>(&tile[Sw(r, c0 + 2 * k)]) =
-            Codebook2(s0, s1);
+        const int r =
+            rt * 16 + (kExl3Tile<B> ? (lane >> 2) + 8 * (k >> 1) : (lane & 15));
+        const int c = c0 + (kExl3Tile<B> ? 8 * (k & 1) : 2 * k);
+        *reinterpret_cast<half2_t*>(&tile[Sw<B>(r, c)]) = Codebook2(s0, s1);
       }
     }
   }
@@ -478,11 +518,11 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-      v[j] = static_cast<float>(tile[Sw(r, lane + 32 * j)]);
+      v[j] = static_cast<float>(tile[Sw<B>(r, lane + 32 * j)]);
     Fwht128Wave(v);
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-      tile[Sw(r, lane + 32 * j)] = static_cast<_Float16>(v[j]);
+      tile[Sw<B>(r, lane + 32 * j)] = static_cast<_Float16>(v[j]);
   }
   __syncthreads();
   // Row-side transform per column and the scales, back into the tile.
@@ -491,13 +531,14 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-      v[j] = static_cast<float>(tile[Sw(lane + 32 * j, c)]);
+      v[j] = static_cast<float>(tile[Sw<B>(lane + 32 * j, c)]);
     Fwht128Wave(v);
     const float scol = su[cb * 128 + c];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int r = lane + 32 * j;
-      tile[Sw(r, c)] = static_cast<_Float16>(v[j] * sv[band * 128 + r] * scol);
+      tile[Sw<B>(r, c)] =
+          static_cast<_Float16>(v[j] * sv[band * 128 + r] * scol);
     }
   }
   __syncthreads();
@@ -505,9 +546,9 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
 #pragma unroll 1
   for (int r = wave; r < 128; r += 8) {
     const half2_t a0 =
-        *reinterpret_cast<const half2_t*>(&tile[Sw(r, 4 * lane)]);
+        *reinterpret_cast<const half2_t*>(&tile[Sw<B>(r, 4 * lane)]);
     const half2_t a1 =
-        *reinterpret_cast<const half2_t*>(&tile[Sw(r, 4 * lane + 2)]);
+        *reinterpret_cast<const half2_t*>(&tile[Sw<B>(r, 4 * lane + 2)]);
     if constexpr (kQ8) {
       // Rounded as gufo::quant::QuantizeHalfToQ8_0 rounds: d = amax / 127
       // (stored as f16), q = round(x / d), halves away from zero. The f16
