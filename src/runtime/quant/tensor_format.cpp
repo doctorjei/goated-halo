@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "src/formats/gguf/cpp/tensor_sizer.hpp"
+#include "src/runtime/quant/format_ids.hpp"
 
 namespace gufo::quant {
 namespace {
@@ -52,6 +53,9 @@ void RegisterTensorFormat(TensorFormat format) {
     fail("has an id outside GGUF's 16 bits");
   if (core::ToString(static_cast<core::GgmlType>(format.id)) != "UNKNOWN")
     fail("has the id of a type core defines");
+  const std::string assigned = FormatIdName(format.id);
+  if (!assigned.empty() && assigned != format.name)
+    fail("has the id of " + assigned);
   if (format.block_cols == 0 || format.block_bytes == 0)
     fail("needs a block size");
   if (format.decode == nullptr)

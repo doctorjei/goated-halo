@@ -3,6 +3,8 @@
 
 #include <cstdint>
 
+#include "src/runtime/quant/format_ids.hpp"
+
 namespace gufo::quant {
 
 // Goat (Gain-Offset-Angle Tensor): 4-bit codes with a 6-bit gain and a 6-bit
@@ -18,9 +20,8 @@ namespace gufo::quant {
 // A code c stands for m = master_gain * gain * c - master_offset * offset, an
 // entry of the matrix M rotated as rotation_metadata.hpp describes, both
 // sides in blocks of 128.
-inline constexpr std::uint32_t kGoat4s7 = 129;  ///< Groups of 128.
-inline constexpr std::uint32_t kGoat4s6 = 130;  ///< Groups of 64.
-inline constexpr std::uint32_t kGoat4s5 = 131;  ///< Groups of 32.
+//
+// Goat4s7, Goat4s6 and Goat4s5 (groups of 128, 64 and 32) have decoders.
 
 /// Weights per group of a Goat format, or zero for another id.
 [[nodiscard]] constexpr std::uint32_t GoatGroup(std::uint32_t id) noexcept {
