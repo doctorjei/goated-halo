@@ -14,7 +14,9 @@
 #include <gufo/ext/platform/prefault.hpp>
 #include <initializer_list>
 #include <iomanip>
+#include <map>
 #include <sstream>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -24,6 +26,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 #include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
+#include "src/runtime/logging/logging.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -83,6 +86,13 @@ struct Uploader {
   /// This rank's share of a TP split; null or one rank loads every weight.
   const distributed::TpPartition* partition{nullptr};
   const Config* config{nullptr};
+  /// How many tensors were stored in one format and converted to another on the
+  /// host ("Q6_K->Q8_0"), for the load log.
+  std::map<std::string, std::size_t> converted{};
+
+  void CountConverted(std::string_view from, core::GgmlType to) {
+    ++converted[std::string(from) + "->" + std::string(core::ToString(to))];
+  }
 
   [[nodiscard]] bool Measuring() const noexcept { return weights == nullptr; }
 
@@ -155,6 +165,7 @@ struct Uploader {
   /// and copies it.
   [[nodiscard]] bool SourceConverted(const TensorRef& t, std::size_t size,
                                      void* device) {
+    CountConverted(t.converted->format->name, t.type);
     std::vector<std::uint8_t> host(size);
     std::string reason;
     const std::size_t workers =
@@ -411,7 +422,8 @@ struct Uploader {
   /// `dst`, row `r` at `dst + r * (cols / 32) * 34`, spread over the host
   /// cores. Rows are independent, so this is a load-time choice, not a
   /// numeric one.
-  void EncodeRowsAsQ8(const TensorRef& t, std::uint8_t* dst) const {
+  void EncodeRowsAsQ8(const TensorRef& t, std::uint8_t* dst) {
+    CountConverted(core::ToString(t.type), core::GgmlType::kQ8_0);
     constexpr std::size_t kBlock = 32;
     constexpr std::size_t kBlockBytes = 34;
     const std::size_t rows = t.rows * t.experts;
@@ -1840,6 +1852,12 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     return nullptr;
   }
   assert(up.requested == measured);
+  if (!up.converted.empty()) {
+    std::string line = "event=convert_weights";
+    for (const auto& [formats, tensors] : up.converted)
+      line += " " + formats + "=" + std::to_string(tensors);
+    server::Logger::Info("loader", line);
+  }
   m->token_embd_ = uploaded.token_embd;
   m->output_ = uploaded.output;
   m->output_q6k_ = uploaded.output_q6k;
