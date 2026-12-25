@@ -28,6 +28,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/ht_dense.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/runtime/quant/exl3_format.hpp"
 #include "src/runtime/quant/ht4_store.hpp"
 
 namespace rocm = gufo::models::qwen4exp::rocm;
@@ -121,8 +122,8 @@ Mat MakeMat(int rows, int cols, std::mt19937& rng, bool corrupt = false,
       !(bits == 4
             ? gufo::quant::DecodeHt4(m.codes.data(), cols, rows, su.data(),
                                      sv.data(), m.w.data(), &err)
-            : gufo::quant::DecodeHtRows(m.codes.data(), bits, cols, 0, rows,
-                                        su.data(), sv.data(), m.w.data()))) {
+            : gufo::quant::DecodeExl3(m.codes.data(), bits, cols, rows,
+                                      su.data(), sv.data(), m.w.data()))) {
     std::printf("CPU decode failed: %s\n", err.c_str());
     std::exit(2);
   }
@@ -130,6 +131,15 @@ Mat MakeMat(int rows, int cols, std::mt19937& rng, bool corrupt = false,
     for (std::size_t i = m.codes.size() / 3;
          i < m.codes.size() / 3 + 4096 && i < m.codes.size(); ++i)
       m.codes[i] ^= 0x5A;
+  }
+  if (bits == 5) {
+    // As a file stores them; the kernels read them by band.
+    const auto stored = m.codes;
+    const int half = rows / 256 * 128;
+    for (const auto& [first, n] : {std::pair{0, half}, {half, rows - half}})
+      gufo::quant::Exl3TilesByBand(
+          stored.data(), bits, cols, rows, first, n,
+          m.codes.data() + std::size_t(first) * cols * bits / 8);
   }
   m.d_codes = Up(m.codes);
   m.d_su = Up(suf);
@@ -732,9 +742,9 @@ void SsmInputCase(std::mt19937& rng) {
   Free(z);
 }
 
-// HT5 on Qwen4's shapes: products at every token count, verify batches equal
-// to rows alone, and the f16 and Q8_0 decodes against the CPU weights.
-void Ht5Cases(std::mt19937& rng, Scratch& s) {
+// EXL3-5b on Qwen4's shapes: products at every token count, verify batches
+// equal to rows alone, and the f16 and Q8_0 decodes against the CPU weights.
+void Exl3Cases(std::mt19937& rng, Scratch& s) {
   char what[160];
   for (const auto& [rows, cols] : {std::pair{12288, 2048},
                                    {8192, 2048},
@@ -745,7 +755,7 @@ void Ht5Cases(std::mt19937& rng, Scratch& s) {
     const auto x = RandomRows(8, cols, rng);
     float* dx = Up(x);
     const auto batch = Run({&m}, dx, 8, s)[0];
-    std::snprintf(what, sizeof(what), "HT5 rows=%d cols=%d", rows, cols);
+    std::snprintf(what, sizeof(what), "EXL3 rows=%d cols=%d", rows, cols);
     const double e = Error(m, x, batch, 8);
     Check(e < 4e-3, what, e);
     int differ = 0;
@@ -754,7 +764,7 @@ void Ht5Cases(std::mt19937& rng, Scratch& s) {
       for (std::size_t i = 0; i < part.size(); ++i)
         differ += part[i] != batch[i];
     }
-    Check(differ == 0, "HT5 smaller batches equal the batch of 8", differ);
+    Check(differ == 0, "EXL3 smaller batches equal the batch of 8", differ);
     (void)hipFree(dx);
 
     const std::size_t n = m.w.size();
@@ -771,10 +781,10 @@ void Ht5Cases(std::mt19937& rng, Scratch& s) {
       err = std::max(err,
                      std::fabs(static_cast<double>(m.w[i]) - FromHalf(h[i])));
     }
-    Check(err / peak < 1e-3, "HT5 f16 decode matches the CPU", err / peak);
+    Check(err / peak < 1e-3, "EXL3 f16 decode matches the CPU", err / peak);
     std::vector<std::uint8_t> want(q.size());
     gufo::quant::QuantizeHalfToQ8_0(h.data(), n, want.data());
-    Check(q == want, "HT5 Q8_0 decode is its f16 decode, quantized");
+    Check(q == want, "EXL3 Q8_0 decode is its f16 decode, quantized");
     (void)hipFree(f16);
     (void)hipFree(q8);
     Free(m);
@@ -790,7 +800,7 @@ int main() {
   constexpr double kGate = 4e-3;
   char what[160];
 
-  Ht5Cases(rng, s);
+  Exl3Cases(rng, s);
 
   // Flash-Next shapes: split inputs (2560 columns), an unsplit narrow one,
   // the 6144-wide output projection.

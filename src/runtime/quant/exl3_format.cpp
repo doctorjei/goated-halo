@@ -1,4 +1,4 @@
-#include "src/runtime/quant/ht5_format.hpp"
+#include "src/runtime/quant/exl3_format.hpp"
 
 #include <bit>
 #include <cstddef>
@@ -18,19 +18,19 @@ constexpr unsigned kBits = 5;
 bool Decode(const TensorFormatMatrix& m, std::uint64_t first_row,
             std::uint64_t rows, float* out) noexcept {
   if (m.sides.size() != 2 || m.sides[0].size() != 2 * m.cols ||
-      m.sides[1].size() != 2 * m.rows)
+      m.sides[1].size() != 2 * m.rows || first_row != 0 || rows != m.rows)
     return false;
-  return DecodeHtRows(m.data, kBits, m.cols, first_row, rows,
-                      reinterpret_cast<const std::uint16_t*>(m.sides[0].data()),
-                      reinterpret_cast<const std::uint16_t*>(m.sides[1].data()),
-                      out);
+  return DecodeExl3(m.data, kBits, m.cols, m.rows,
+                    reinterpret_cast<const std::uint16_t*>(m.sides[0].data()),
+                    reinterpret_cast<const std::uint16_t*>(m.sides[1].data()),
+                    out);
 }
 
 float Walsh(std::size_t i, std::size_t j) {
   return std::popcount(i & j) % 2 == 0 ? 1.0F : -1.0F;
 }
 
-/// Two bands of two blocks whose tiles are all zero or all one bits: every
+/// Two by two blocks whose tiles are all zero or all one bits: every
 /// value of a tile is then the codebook's for state 0 or 65,535, so the
 /// rotated matrix is exact and follows from the definition, not from Decode.
 TensorFormatGolden Golden() {
@@ -47,11 +47,10 @@ TensorFormatGolden Golden() {
   const auto sv = [](std::size_t r) { return r % 5 == 0 ? -0.75F : 0.5F; };
   TensorFormatGolden golden;
   golden.rows = golden.cols = kSize;
-  for (std::size_t band = 0; band < kSize / kI4rBlock; ++band)
-    for (std::size_t c = 0; c < kSize / kTile; ++c)
-      for (std::size_t r = 0; r < kTiles; ++r)
-        golden.data.insert(golden.data.end(), kTileBytes,
-                           ones(band * kTiles + r, c) ? 0xFF : 0x00);
+  for (std::size_t c = 0; c < kSize / kTile; ++c)
+    for (std::size_t r = 0; r < kSize / kTile; ++r)
+      golden.data.insert(golden.data.end(), kTileBytes,
+                         ones(r, c) ? 0xFF : 0x00);
   std::vector<std::uint8_t> in;
   std::vector<std::uint8_t> rows;
   for (std::size_t i = 0; i < kSize; ++i) {
@@ -81,12 +80,27 @@ TensorFormatGolden Golden() {
 
 }  // namespace
 
-void RegisterHt5Format() {
-  RegisterTensorFormat({.id = kHt5,
-                        .name = "HT5",
+void Exl3TilesByBand(const std::uint8_t* stored, unsigned bits,
+                     std::size_t cols, std::size_t matrix_rows,
+                     std::size_t first_row, std::size_t rows,
+                     std::uint8_t* out) noexcept {
+  // The 8 output tiles of 128 outputs stay together.
+  const std::size_t bytes = std::size_t{8} * 32 * bits;
+  const std::size_t col_tiles = cols / 16;
+  for (std::size_t band = 0; band < rows / 128; ++band)
+    for (std::size_t c = 0; c < col_tiles; ++c)
+      std::memcpy(
+          out + (band * col_tiles + c) * bytes,
+          stored + (c * (matrix_rows / 128) + first_row / 128 + band) * bytes,
+          bytes);
+}
+
+void RegisterExl3Format() {
+  RegisterTensorFormat({.id = kExl3b5,
+                        .name = "EXL3-5b",
                         .block_cols = kI4rBlock,
                         .block_bytes = kI4rBlock * kBits / 8,
-                        .row_group = kI4rBlock,
+                        .row_group = 0,
                         .sides = Rotation128Signs,
                         .decode = Decode,
                         .golden = {Golden()}});

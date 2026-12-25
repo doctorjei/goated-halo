@@ -1,4 +1,4 @@
-#include "src/runtime/quant/ht5_format.hpp"
+#include "src/runtime/quant/exl3_format.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -49,7 +49,8 @@ float TileValue(const std::uint8_t* tile, unsigned i) {
 }
 
 // Random tiles against the definition: the decoded matrix, rotated back,
-// holds each tile's values at their places.
+// holds each tile's values at their places: tiles by input, then output, and
+// in a tile every eight values cover two outputs and four inputs.
 void TestRandomTiles(const gufo::quant::TensorFormat& format) {
   std::vector<std::uint8_t> data(kBytes);
   std::uint32_t x = 1;
@@ -78,13 +79,15 @@ void TestRandomTiles(const gufo::quant::TensorFormat& format) {
   };
   transform(false);
   transform(true);
+  constexpr std::size_t kRowTiles = kRows / 16;
+  constexpr std::size_t kInput[8] = {0, 1, 8, 9, 0, 1, 8, 9};
+  constexpr std::size_t kOutput[8] = {0, 0, 0, 0, 8, 8, 8, 8};
   float worst = 0.0F;
   for (std::size_t tile = 0; tile < kRows * kCols / 256; ++tile) {
-    const std::size_t band = tile / (kCols / 16 * 8);
-    const std::size_t col = tile / 8 % (kCols / 16);
     for (unsigned i = 0; i < 256; ++i) {
-      const std::size_t r = band * 128 + tile % 8 * 16 + i / 8 % 16;
-      const std::size_t c = col * 16 + i / 128 * 8 + i % 8;
+      const std::size_t r = tile % kRowTiles * 16 + kOutput[i % 8] + i / 32;
+      const std::size_t c =
+          tile / kRowTiles * 16 + kInput[i % 8] + i / 8 % 4 * 2;
       worst = std::max(worst, std::abs(w[r * kCols + c] / 128.0F -
                                        TileValue(&data[tile * 160], i)));
     }
@@ -95,10 +98,10 @@ void TestRandomTiles(const gufo::quant::TensorFormat& format) {
 }  // namespace
 
 int main() {
-  gufo::quant::RegisterHt5Format();
+  gufo::quant::RegisterExl3Format();
   gufo::test_fixture::GgufBuilder builder;
   builder.AddMetadataString("general.architecture", "custom");
-  builder.AddMetadataString("gufo.format.132", "HT5");
+  builder.AddMetadataString("gufo.format.20612", "EXL3-5b");
   builder.AddMetadataUint32("rotation.version", 1);
   builder.AddMetadataStringArray("rotation.tensors", {"w"});
   builder.AddMetadataStringArray("rotation.transform",
@@ -110,7 +113,7 @@ int main() {
   builder.AddMetadataStringArray("rotation.input_signs", {"su"});
   builder.AddMetadataStringArray("rotation.output_signs", {"sv"});
   builder.AddTensor("w", {kCols, kRows},
-                    static_cast<GgmlType>(gufo::quant::kHt5), 0);
+                    static_cast<GgmlType>(gufo::quant::kExl3b5), 0);
   builder.AddTensor("su", {kCols}, GgmlType::kF16, kBytes);
   builder.AddTensor("sv", {kRows}, GgmlType::kF16, kBytes + 2 * kCols);
   const std::size_t payload = kBytes + 2 * kCols + 2 * kRows;
@@ -119,13 +122,13 @@ int main() {
   auto reader = GgufReader::OpenMemory(file.data(), file.size(), &error);
   Expect(reader != nullptr, "the file opens: " + error);
   const auto* format =
-      reader ? gufo::quant::FindTensorFormat(*reader, gufo::quant::kHt5)
+      reader ? gufo::quant::FindTensorFormat(*reader, gufo::quant::kExl3b5)
              : nullptr;
   Expect(format != nullptr, "the format is found");
   if (format == nullptr)
     return 1;
   const std::string bad = gufo::quant::CheckTensorFormat(*format);
-  Expect(bad.empty(), "the golden bands decode: " + bad);
+  Expect(bad.empty(), "the golden block decodes: " + bad);
   TestRandomTiles(*format);
 
   const auto& golden = format->golden[0];

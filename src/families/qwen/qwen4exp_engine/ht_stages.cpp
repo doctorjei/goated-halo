@@ -10,6 +10,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/ht_dense.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/runtime/quant/exl3_format.hpp"
 
 namespace gufo::ext::qwen::qwen4exp {
 
@@ -18,6 +19,7 @@ using ::gufo::models::qwen4exp::EncodedDense;
 namespace {
 
 namespace rocm = ::gufo::models::qwen4exp::rocm;
+namespace quant = ::gufo::quant;
 
 const EncodedDense& State(const Tensor& t) {
   return *static_cast<const EncodedDense*>(t.format_state());
@@ -80,12 +82,6 @@ Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
   void* sv = nullptr;
   const std::size_t row_bytes = t.cols * s.bits / 8;
   const std::size_t bytes = t.rows * row_bytes;
-  // HT5 comes as a tensor the format provider would convert.
-  const auto* stored = t.converted.get();
-  const std::uint32_t region = stored != nullptr ? stored->region : t.shard;
-  const std::uint64_t offset =
-      stored != nullptr ? stored->offset + t.converted_row * row_bytes
-                        : t.file_offset;
   if (!upload.Allocate(&data, bytes) ||
       !upload.Allocate(&su, t.cols * sizeof(float)) ||
       !upload.Allocate(&sv, t.rows * sizeof(float))) {
@@ -94,8 +90,21 @@ Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
   }
   if (upload.Measuring())
     return {};
-  if (!upload.CopyFromRegion(region, offset, bytes, data) || !upload.Finish() ||
-      !UploadVector(s.su, su) || !UploadVector(s.sv, sv)) {
+  bool copied = false;
+  if (t.converted != nullptr) {
+    // EXL3 comes as a tensor the format provider would convert. Its tiles are
+    // put in the kernels' order on the way.
+    std::vector<std::uint8_t> tiles(bytes);
+    quant::Exl3TilesByBand(t.converted->data.data(), s.bits, t.cols,
+                           t.converted->rows, t.converted_row, t.rows,
+                           tiles.data());
+    copied = hipMemcpy(data, tiles.data(), bytes, hipMemcpyHostToDevice) ==
+             hipSuccess;
+  } else {
+    copied = upload.CopyFromRegion(t.shard, t.file_offset, bytes, data) &&
+             upload.Finish();
+  }
+  if (!copied || !UploadVector(s.su, su) || !UploadVector(s.sv, sv)) {
     upload.Fail("HT4 upload failed for " + std::string(t.name));
     return {};
   }

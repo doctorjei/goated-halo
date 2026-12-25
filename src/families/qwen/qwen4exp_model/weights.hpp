@@ -182,6 +182,10 @@ struct LayerWeights {
   HcMixer nextn_head;  ///< Output mixer of the draft block.
 };
 
+/// Registers the tensor formats (tensor_format.hpp) these weights may come in,
+/// before a file is opened. Repeating it is harmless.
+void RegisterWeightFormats();
+
 [[nodiscard]] bool HasHadamardMetadata(const core::GgufReader& reader);
 /// Check the artifact even if a custom binder did not inspect its basis.
 [[nodiscard]] bool HadamardFoldedOrUnreadable(const std::string& path,
@@ -195,16 +199,16 @@ struct EncodedDense {
   TensorRef sv;  ///< f16 [rows]
   const float* su_device{nullptr};
   const float* sv_device{nullptr};
-  unsigned bits{4};  ///< Per value; 5 for HT5 (ht5_format.hpp).
+  unsigned bits{4};  ///< Per value; 5 for EXL3 (exl3_format.hpp).
 };
 
 /// Bits per value of an ht tensor kept in place for the stages (4 for HT4, 5
-/// for HT5, whose bytes `converted` names), or zero for another tensor.
+/// for EXL3-5b, whose bytes `converted` names), or zero for another tensor.
 [[nodiscard]] unsigned HtBitsOf(const TensorRef& t) noexcept;
 
 /// Rows [row0, row0 + n) of the two-dimensional tensor `whole`, as a view of
 /// its payload. Rows are independent blocks in every format but HT4, which
-/// codes and rotates them in 128-row bands (as HT5 kept in place); such a view
+/// codes and rotates them in 128-row bands (as EXL3 kept in place); such a view
 /// with a state gets its own, kept in `states`: su as is, and rows [row0, row0
 /// + n) of sv. Empty when the rows run past `whole`, split an HT4 band, or need
 /// a state and `states` is null.

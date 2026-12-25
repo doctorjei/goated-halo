@@ -3,9 +3,8 @@
 #include <gufo/ext/registry.hpp>
 #include <gufo/ext/text.hpp>
 
+#include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/models/qwen38_flash_next/probe.hpp"
-#include "src/runtime/quant/goat_format.hpp"
-#include "src/runtime/quant/ht5_format.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/families/qwen/qwen4exp_engine/runner.hpp"
@@ -52,8 +51,7 @@ std::shared_ptr<ext::TextModelRunner> CreateTpRunner(
 #endif
 
 void qwen38_flash_next_provider_register(gufo::ext::Registry& registry) {
-  gufo::quant::RegisterGoatFormats();
-  gufo::quant::RegisterHt5Format();
+  gufo::models::qwen4exp::RegisterWeightFormats();
   const auto& provider = gufo::ext::generated::extension_qwen38_flash_next::
       kProvider_flash_next_q4;
   registry.AddProvider(provider);
