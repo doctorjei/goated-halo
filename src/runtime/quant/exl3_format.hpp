@@ -14,10 +14,21 @@ namespace gufo::quant {
 // all output tiles of an input tile together. Its input and output signs
 // (rotation_metadata.hpp) are `suh` and `svh`, whose magnitudes scale the
 // weights. Tiles are coded as the ht store's (ht4_store.hpp), but value i
-// (t = i / 8, j = i % 8) belongs to input 2 (t % 4) + j % 2 + 8 (j / 2 % 2) and
-// output t / 4 + 8 (j / 4) of its tile.
+// has the place Exl3PlaceOf(i) in its tile.
 //
 // EXL3-5b (5 bits per value) has a decoder.
+
+struct Exl3Place {
+  int output;
+  int input;
+};
+
+/// Where value i of a tile belongs. The kernels are checked against it when
+/// they are compiled, and the decoder in its test.
+[[nodiscard]] constexpr Exl3Place Exl3PlaceOf(int i) noexcept {
+  return {.output = i / 32 + i / 4 % 2 * 8,
+          .input = i / 8 % 4 * 2 + i % 2 + i / 2 % 2 * 8};
+}
 
 /// Copies the tiles of outputs [first_row, first_row + rows), whole groups of
 /// 128 of a matrix of `matrix_rows` outputs by `cols` inputs, from the stored

@@ -7,10 +7,8 @@
 namespace gufo::models::qwen4exp::rocm {
 
 /// EXL3 projections (exl3_format.hpp) for the kernels of ht_dense.hip.cpp (the
-/// interface is in projection_formats.hip.hpp). Value i of a tile, with
-/// t = i / 8 and j = i % 8, is at row t / 4 + 8 (j / 4) and column
-/// 2 (t % 4) + j % 2 + 8 (j / 2 % 2): lanes 4 r .. 4 r + 3 hold rows r and
-/// r + 8.
+/// interface is in projection_formats.hip.hpp). The places of the values
+/// (Exl3PlaceOf) give lanes 4 r .. 4 r + 3 rows r and r + 8.
 template<std::uint32_t kId>
 struct Exl3 {
   static constexpr std::uint32_t kType = kId;
@@ -19,16 +17,16 @@ struct Exl3 {
 
   static constexpr int kStepCols = 2;
   static constexpr int kPairStep = 4;
-  __device__ static __forceinline__ int Column(int lane) {
+  static constexpr __forceinline__ int Column(int lane) {
     return 2 * (lane & 3);
   }
-  __device__ static __forceinline__ int Row(int lane, int k) {
+  static constexpr __forceinline__ int Row(int lane, int k) {
     return (lane >> 2) + 8 * (k >> 1);
   }
   __device__ static __forceinline__ int Sum(int tile, int k) {
     return tile * 2 + (k >> 1);
   }
-  __device__ static __forceinline__ int Input(int col, int k) {
+  static constexpr __forceinline__ int Input(int col, int k) {
     return col * 2 + (k & 1);
   }
 
@@ -60,7 +58,20 @@ struct Exl3 {
         quant::Exl3TilesByBand(stored, kBits, cols, matrix_rows, first_row,
                                rows, out);
       };
+
+  /// Whether the pairs of every lane are where the format puts their values.
+  static constexpr bool PlacesValues() {
+    for (int i = 0; i < 256; ++i) {
+      const int lane = i / 8, k = i % 8 / 2;
+      const quant::Exl3Place place = quant::Exl3PlaceOf(i);
+      if (Row(lane, k) != place.output ||
+          Column(lane) + 2 * kPairStep * Input(0, k) + i % 2 != place.input)
+        return false;
+    }
+    return true;
+  }
 };
+static_assert(Exl3<quant::kExl3b5>::PlacesValues());
 
 }  // namespace gufo::models::qwen4exp::rocm
 

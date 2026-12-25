@@ -9,6 +9,9 @@ namespace gufo::quant {
 /// bytes), then the weights in E2M1 (32 bytes). Byte b of a group of 16 holds
 /// weight b in its low nibble and weight 8 + b in its high one.
 inline constexpr std::uint32_t kNvfp4Id = 40;
+inline constexpr int kNvfp4BlockWeights = 64;
+inline constexpr int kNvfp4ScaleBytes = 4;
+inline constexpr int kNvfp4BlockBytes = 36;
 
 /// Registers the format (tensor_format.hpp). Repeating it is harmless.
 void RegisterNvfp4Format();

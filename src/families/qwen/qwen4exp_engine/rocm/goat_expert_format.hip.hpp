@@ -26,29 +26,27 @@ struct Goat {
     const __half* masters;
     __device__ Row(const std::uint8_t* base, const std::uint8_t* const* table,
                    std::uint32_t rows, int expert, int row) {
-      constexpr std::size_t kPairBytes = (NB * kGroups + 1) / 2 * 3;
-      constexpr std::size_t kMasters = (NB + 1) / 2 * 2;
-      constexpr std::size_t kRowBytes = NB * 64 + kPairBytes + kMasters * 2;
+      constexpr quant::GoatLayout kLayout{.group = kGroup, .cols = NB * 128};
+      constexpr std::size_t kRowBytes = kLayout.RowBytes();
       const std::uint8_t* slab =
           table != nullptr
               ? table[expert]
               : base + static_cast<std::size_t>(expert) * rows * kRowBytes;
       const auto r = static_cast<std::size_t>(row);
-      codes = slab + r * NB * 64;
-      pairs = slab + std::size_t{rows} * NB * 64 + r * kPairBytes;
-      masters = reinterpret_cast<const __half*>(
-                    slab + std::size_t{rows} * (NB * 64 + kPairBytes)) +
-                r * kMasters;
+      codes = slab + kLayout.Codes(r);
+      pairs = slab + kLayout.Pairs(rows, r);
+      masters =
+          reinterpret_cast<const __half*>(slab + kLayout.Masters(rows, r));
     }
     // Scale and bias of group g of block b.
     __device__ __forceinline__ void Load(int b, int g, float& scale,
                                          float& bias) const {
       const int i = b * kGroups + g;
-      const std::uint8_t* p = pairs + i / 2 * 3;
+      const std::uint8_t* p = pairs + quant::GoatLayout::Pair(i);
       const std::uint32_t pair =
           (i & 1) != 0 ? (p[1] >> 4) | (std::uint32_t{p[2]} << 4)
                        : p[0] | ((std::uint32_t{p[1]} & 0xFu) << 8);
-      const __half* m = masters + b / 2 * 2;
+      const __half* m = masters + quant::GoatLayout::Master(b) / 2;
       scale = __half2float(m[0]) * static_cast<float>(pair & 63u);
       bias = 8.0f * scale - __half2float(m[1]) * static_cast<float>(pair >> 6);
     }
