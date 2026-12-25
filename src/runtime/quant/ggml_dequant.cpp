@@ -4,6 +4,7 @@
 #include <immintrin.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -310,6 +311,28 @@ void DequantizeQ8_0(const void* src, float* dst, std::size_t k) {
     const float d = Fp16ToFloat(blocks[b].d);
     for (std::size_t i = 0; i < 32; ++i) {
       dst[(b * 32) + i] = d * static_cast<float>(blocks[b].qs[i]);
+    }
+  }
+}
+
+void EncodeQ8_0(const float* src, void* dst, std::size_t k) {
+  constexpr std::size_t kBlock = 32;
+  constexpr std::size_t kBlockBytes = 34;
+  auto* out = static_cast<std::uint8_t*>(dst);
+  for (std::size_t b = 0; b < k / kBlock; ++b) {
+    const float* x = src + b * kBlock;
+    float amax = 0.0F;
+    for (std::size_t j = 0; j < kBlock; ++j) {
+      amax = std::max(amax, std::fabs(x[j]));
+    }
+    const float scale = amax / 127.0F;
+    const float inverse = scale != 0.0F ? 1.0F / scale : 0.0F;
+    std::uint8_t* o = out + b * kBlockBytes;
+    const auto half = static_cast<_Float16>(scale);
+    std::memcpy(o, &half, 2);
+    auto* qs = reinterpret_cast<std::int8_t*>(o + 2);
+    for (std::size_t j = 0; j < kBlock; ++j) {
+      qs[j] = static_cast<std::int8_t>(std::lround(x[j] * inverse));
     }
   }
 }

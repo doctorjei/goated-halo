@@ -410,22 +410,7 @@ struct Uploader {
         } else {
           quant::DequantizeQ6_K(in, values.data(), t.cols);
         }
-        for (std::size_t b = 0; b < blocks_per_row; ++b) {
-          const float* x = values.data() + b * kBlock;
-          float amax = 0.0F;
-          for (std::size_t j = 0; j < kBlock; ++j) {
-            amax = std::max(amax, std::fabs(x[j]));
-          }
-          const float scale = amax / 127.0F;
-          const float inverse = scale != 0.0F ? 1.0F / scale : 0.0F;
-          std::uint8_t* o = out + b * kBlockBytes;
-          const auto half = static_cast<_Float16>(scale);
-          std::memcpy(o, &half, 2);
-          auto* qs = reinterpret_cast<std::int8_t*>(o + 2);
-          for (std::size_t j = 0; j < kBlock; ++j) {
-            qs[j] = static_cast<std::int8_t>(std::lround(x[j] * inverse));
-          }
-        }
+        quant::EncodeQ8_0(values.data(), out, t.cols);
       }
     };
     const std::size_t workers =
