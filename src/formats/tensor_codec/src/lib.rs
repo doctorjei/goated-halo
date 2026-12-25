@@ -1,5 +1,6 @@
 //! Codecs of tensor formats: matrices of weights to and from their bytes.
-//! Each format has a module; the C interface is `gufo/tensor_codec.h`.
+//! Each format has a module; the C interface is `gufo/tensor_codec.h`. The
+//! `rotation` module reads the metadata of rotated tensors.
 
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -10,6 +11,7 @@ mod hadamard;
 mod half;
 pub mod nvfp4;
 pub mod q6_k;
+pub mod rotation;
 
 use gufo_ffi::{guard, guard_or, input, output};
 
