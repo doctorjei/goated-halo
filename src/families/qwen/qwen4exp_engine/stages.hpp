@@ -242,8 +242,12 @@ public:
   /// Compacts the routed rows by expert into MoeScratch's bucket maps.
   void CompactRoutes(const StageContext& ctx, const MoeRouting& routing) const;
   /// F16 copy of `x` ([n_tokens][cols]), reused while it holds these rows.
+  /// With `stride` the rows lie where the shared expert reads them, *stride
+  /// halves apart: call it before SharedExpert, whose side stream may read
+  /// this copy.
   [[nodiscard]] const void* HalfRows(const StageContext& ctx, const float* x,
-                                     std::uint32_t cols) const;
+                                     std::uint32_t cols,
+                                     std::size_t* stride = nullptr) const;
   /// The routed experts (WaitRoutes first) and the epilogue, once the
   /// shared expert is queued.
   bool RoutedExperts(const StageContext& ctx, const MoeRouting& routing,

@@ -278,9 +278,12 @@ void DefaultStages::CompactRoutes(const StageContext& ctx,
 }
 
 const void* DefaultStages::HalfRows(const StageContext& ctx, const float* x,
-                                    std::uint32_t cols) const {
+                                    std::uint32_t cols,
+                                    std::size_t* stride) const {
   const auto& e = *impl_->executor;
-  e.PrepareHalfInput(x, ctx.n_tokens, cols, /*packed=*/true);
+  e.PrepareHalfInput(x, ctx.n_tokens, cols, /*packed=*/stride == nullptr);
+  if (stride != nullptr)
+    *stride = e.HalfStride(cols);
   return e.s_.x_half;
 }
 

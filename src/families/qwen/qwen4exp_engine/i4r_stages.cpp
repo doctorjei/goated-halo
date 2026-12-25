@@ -143,15 +143,22 @@ public:
       return ctx.defaults.MoeFfn(ctx, routing, x, out);
     const Tensor up = ctx.layer.tensor(TensorId::kFfnUpExps);
     const Tensor down = ctx.layer.tensor(TensorId::kFfnDownExps);
-    if (!ctx.defaults.SharedExpert(ctx, routing, x, routing.overlap))
-      return false;
     const auto half = [](const void* p) {
       return static_cast<const __half*>(p);
     };
     // Prompt passes on the f16 route write rotated slot rows and leave the
     // epilogue to the combine; the mixer may then leave only F16 rows of x.
+    // The shared expert may read the same F16 rows from its own stream, so
+    // they are ready before it starts.
     const bool rotated =
         rocm::I4rRotatedSlots(ctx.n_tokens, routing.used, gate.cols());
+    std::size_t x_half_stride = 0;
+    const __half* x_half =
+        rotated
+            ? half(ctx.defaults.HalfRows(ctx, x, gate.cols(), &x_half_stride))
+            : nullptr;
+    if (!ctx.defaults.SharedExpert(ctx, routing, x, routing.overlap))
+      return false;
     // Streamed experts: the store makes this layer's routed experts readable
     // and names each one's slab.
     std::array<const std::uint8_t* const*, 3> tables{};
@@ -196,9 +203,8 @@ public:
         .group_n_items = Words<std::int32_t>(4),
         .xr = Words<__half>(5),
         .rotated_slots = rotated,
-        .x_half = rotated ? static_cast<const __half*>(
-                                ctx.defaults.HalfRows(ctx, x, gate.cols()))
-                          : nullptr,
+        .x_half = x_half,
+        .x_half_stride = x_half_stride,
         .gate_table = tables[0],
         .up_table = tables[1],
         .down_table = tables[2],

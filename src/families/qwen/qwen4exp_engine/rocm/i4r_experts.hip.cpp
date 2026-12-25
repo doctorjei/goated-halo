@@ -718,10 +718,11 @@ __global__ void RotateInputKernel(I4rExpertArgs a, int total) {
   const int lane = threadIdx.x & (kWave - 1);
   const int blocks = a.hidden / 128, b = w % blocks;
   const std::size_t base = std::size_t(w) * 128;
+  const std::size_t half = std::size_t(w / blocks) * a.x_half_stride + b * 128;
   float v[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j)
-    v[j] = (a.x_half != nullptr ? __half2float(a.x_half[base + lane + 32 * j])
+    v[j] = (a.x_half != nullptr ? __half2float(a.x_half[half + lane + 32 * j])
                                 : a.x[base + lane + 32 * j]) *
            At(a.su_experts, b * 128 + lane + 32 * j);
   Fwht128Wave(v);

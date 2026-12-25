@@ -56,6 +56,7 @@ struct I4rExpertArgs {
   /// rotation reads it instead of x (whose F32 rows the mixer may skip when
   /// the epilogue is deferred).
   const __half* x_half{nullptr};
+  std::size_t x_half_stride{0};  ///< halves between its rows
   /// Streamed experts (expert_stream::Store): device [n_experts] tables of
   /// each expert's slab; null: expert e's slab is at base + e * slab bytes.
   const std::uint8_t* const* gate_table{nullptr};
