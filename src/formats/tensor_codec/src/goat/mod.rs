@@ -18,10 +18,29 @@ mod encode;
 pub use decode::decode;
 pub use encode::encode;
 
+use crate::Layout;
 use crate::hadamard::BLOCK;
 
 /// Weights that share a pair of masters.
 const MASTER: usize = 256;
+
+/// The layout with `group` weights per gain and offset: codes, gains and
+/// offsets, and masters of a row's part. `None` when there is no such format.
+pub fn layout(group: usize) -> Option<Layout> {
+    let bytes = |weights: usize| weights / 2 + pair_bytes(weights, group) + 4;
+    matches!(group, 32 | 64 | 128).then(|| Layout {
+        block_weights: MASTER,
+        block_bytes: bytes(MASTER),
+        tail_weights: BLOCK,
+        tail_bytes: bytes(BLOCK),
+        rotation_block: BLOCK,
+    })
+}
+
+/// Bytes of the gains and offsets of `weights` weights of a row.
+fn pair_bytes(weights: usize, group: usize) -> usize {
+    (weights / group).div_ceil(2) * 3
+}
 
 /// A matrix some Goat format holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +55,7 @@ impl Shape {
     /// the matrix.
     pub fn new(group: usize, rows: usize, cols: usize) -> Option<Self> {
         let whole = |n: usize| n != 0 && n.is_multiple_of(BLOCK);
-        let known = matches!(group, 32 | 64 | 128) && whole(rows) && whole(cols);
+        let known = layout(group).is_some() && whole(rows) && whole(cols);
         // The decoded matrix is the largest buffer, so no size overflows.
         let floats = rows.checked_mul(cols)?.checked_mul(size_of::<f32>())?;
         (known && isize::try_from(floats).is_ok()).then_some(Self { group, rows, cols })
@@ -56,12 +75,12 @@ impl Shape {
 
     /// Bytes of the encoded matrix.
     pub fn bytes(self) -> usize {
-        self.rows * (self.cols / 2 + self.row_pairs() + self.row_masters())
+        layout(self.group).map_or(0, |layout| self.rows * layout.row_bytes(self.cols))
     }
 
     /// Bytes of a row's gains and offsets.
     fn row_pairs(self) -> usize {
-        (self.cols / self.group).div_ceil(2) * 3
+        pair_bytes(self.cols, self.group)
     }
 
     /// Bytes of a row's masters.
@@ -80,6 +99,10 @@ mod tests {
         let bytes = |group, cols| Shape::new(group, 128, cols).unwrap().bytes() / 128;
         assert_eq!([bytes(128, 256), bytes(64, 256), bytes(32, 256)], [135, 138, 144]);
         assert_eq!([bytes(128, 384), bytes(64, 384), bytes(32, 384)], [206, 209, 218]);
+        for (group, cols) in [(128, 640), (64, 640), (32, 640), (32, 128), (32, 2048)] {
+            let shape = Shape::new(group, 128, cols).unwrap();
+            assert_eq!(shape.bytes() / 128, cols / 2 + shape.row_pairs() + shape.row_masters());
+        }
         for (group, rows, cols) in
             [(16, 128, 128), (0, 128, 128), (128, 0, 128), (128, 64, 128), (128, 128, 192)]
         {

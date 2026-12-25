@@ -24,6 +24,23 @@ typedef enum GufoTensorCodecStatus {
   GUFO_TENSOR_CODEC_SEARCH = 5,
 } GufoTensorCodecStatus;
 
+/* How a format's bytes follow from the length of a row: every block_weights
+   take block_bytes, and the end of a row may be tail_weights that take
+   tail_bytes (zero: it may not). Matrices are rotated on both sides in blocks
+   of rotation_block. */
+typedef struct GufoTensorLayout {
+  uint32_t block_weights;
+  uint32_t block_bytes;
+  uint32_t tail_weights;
+  uint32_t tail_bytes;
+  uint32_t rotation_block;
+} GufoTensorLayout;
+
+/* The layout of Goat with `group` weights per gain and offset, and of EXL3 with
+   `bits` bits per weight; all zeros for one these codecs do not have. */
+GufoTensorLayout gufo_goat_layout(size_t group);
+GufoTensorLayout gufo_exl3_layout(size_t bits);
+
 /* A matrix of `rows` rows of `cols` weights, both multiples of 128, in a Goat
    format with `group` weights per gain and offset: 128, 64 or 32. */
 typedef struct GufoGoatShape {
@@ -63,6 +80,15 @@ typedef struct GufoExl3Shape {
 GufoTensorCodecStatus gufo_exl3_decode(GufoExl3Shape shape, const uint8_t* data,
                                        const uint8_t* input_signs,
                                        const uint8_t* output_signs, float* out);
+
+/* Copies the tiles of rows [first_row, first_row + count), whole groups of 128
+   of the matrix at data, to the count * cols / 8 * bits bytes at out
+   (initialized) in the order the GPU kernels read: by 128 outputs, then input
+   tile, then output tile. */
+GufoTensorCodecStatus gufo_exl3_tiles_by_band(GufoExl3Shape shape,
+                                              const uint8_t* data,
+                                              size_t first_row, size_t count,
+                                              uint8_t* out);
 
 /* Writes, for each of `tiles` tiles of 256 targets, the 256 trellis states
    whose values are nearest, joined in a circle; returns nonzero for a failure.

@@ -4,7 +4,7 @@
 
 #include <bit>
 #include <cstddef>
-#include <cstring>
+#include <exception>
 #include <vector>
 
 #include "src/runtime/quant/i4r_rotation.hpp"
@@ -84,24 +84,21 @@ void Exl3TilesByBand(const std::uint8_t* stored, unsigned bits,
                      std::size_t cols, std::size_t matrix_rows,
                      std::size_t first_row, std::size_t rows,
                      std::uint8_t* out) noexcept {
-  // The 8 output tiles of 128 outputs stay together.
-  const std::size_t bytes = std::size_t{8} * 32 * bits;
-  const std::size_t col_tiles = cols / 16;
-  for (std::size_t band = 0; band < rows / 128; ++band)
-    for (std::size_t c = 0; c < col_tiles; ++c)
-      std::memcpy(
-          out + (band * col_tiles + c) * bytes,
-          stored + (c * (matrix_rows / 128) + first_row / 128 + band) * bytes,
-          bytes);
+  // Only a caller's bug fails, and leaves weights that are not valid.
+  if (gufo_exl3_tiles_by_band({.bits = bits, .rows = matrix_rows, .cols = cols},
+                              stored, first_row, rows,
+                              out) != GUFO_TENSOR_CODEC_OK)
+    std::terminate();
 }
 
 void RegisterExl3Format() {
+  const GufoTensorLayout layout = gufo_exl3_layout(kBits);
   RegisterTensorFormat({.id = kExl3b5,
                         .name = "EXL3-5b",
-                        .block_cols = kI4rBlock,
-                        .block_bytes = kI4rBlock * kBits / 8,
+                        .block_cols = layout.block_weights,
+                        .block_bytes = layout.block_bytes,
                         .row_group = 0,
-                        .rotation_block = kI4rBlock,
+                        .rotation_block = layout.rotation_block,
                         .sides = Rotation128Signs,
                         .decode = Decode,
                         .golden = {Golden()}});
