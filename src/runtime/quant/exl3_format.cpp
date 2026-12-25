@@ -101,6 +101,7 @@ void RegisterExl3Format() {
                         .block_cols = kI4rBlock,
                         .block_bytes = kI4rBlock * kBits / 8,
                         .row_group = 0,
+                        .rotation_block = kI4rBlock,
                         .sides = Rotation128Signs,
                         .decode = Decode,
                         .golden = {Golden()}});
