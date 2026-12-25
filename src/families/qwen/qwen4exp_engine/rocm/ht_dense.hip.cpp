@@ -1,10 +1,7 @@
-// Matrix-vector products for ht weights of 4 or 5 bits, read in place (see
-// ht_dense.hpp). The notes below give HT4's numbers. The 5-bit tiles are 40
-// words, a lane's eight states span three of them (TileLane), and their values
-// sit where EXL3 puts them: value i of a tile, with t = i / 8 and j = i % 8, at
-// row t / 4 + 8 (j / 4) and column 2 (t % 4) + j % 2 + 8 (j / 2 % 2). A lane's
-// values then belong to two rows, and a wave takes 4 row tiles of 2 column
-// tiles at a time.
+// Matrix-vector products for trellis-coded weights, read in place (see
+// ht_dense.hpp). The kernels are templates over a format, which says how a
+// tile's bits and values are laid out (projection_formats.hip.hpp). The notes
+// below give HT4's numbers.
 //
 // Format (public hgn-spec v1.1.0, STORAGE.md "ht"): 16 x 16 tiles of 128
 // bytes, 32 little-endian words read from the most significant bit as one
@@ -43,15 +40,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/projection_formats.hip.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 namespace {
-
-/// The 5-bit format is EXL3's, which places the values of a tile differently.
-template<int B>
-constexpr bool kExl3Tile = B == 5;
 
 constexpr int kHtThreads = 256;
 constexpr int kWave = 32;
@@ -69,12 +65,6 @@ constexpr int kMinWorkgroups = 96;
 constexpr int kMaxTokens = static_cast<int>(kHtMaxTokens);
 constexpr int kMaxGroup = kHtMaxGroup;
 constexpr float kInvSqrt128 = 0.08838834764831845f;
-
-typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
-
-__device__ __forceinline__ half2_t AsHalf2(std::uint32_t bits) {
-  return __builtin_bit_cast(half2_t, bits);
-}
 
 __device__ __forceinline__ float Dot2(half2_t a, half2_t b, float c) {
   return __builtin_amdgcn_fdot2(a, b, c, false);
@@ -98,66 +88,6 @@ __device__ __forceinline__ void Fwht128Wave(float v[4]) {
   v[1] = (b + d) * kInvSqrt128;
   v[3] = (b - d) * kInvSqrt128;
 }
-
-// Two stored numbers from two 16-bit states (STORAGE.md "Codebook"): the
-// single f16 FMA (1024 + a) * 0x1EEE + 0xC931 of the spec.
-__device__ __forceinline__ half2_t Codebook2(std::uint32_t s0,
-                                             std::uint32_t s1) {
-  const std::uint32_t a0 = __builtin_amdgcn_sad_u8(s0 * 0x83DCD12Du, 0u, 0u);
-  const std::uint32_t a1 = __builtin_amdgcn_sad_u8(s1 * 0x83DCD12Du, 0u, 0u);
-  const half2_t h = AsHalf2((0x6400u | a0) | ((0x6400u | a1) << 16));
-  return __builtin_elementwise_fma(h, AsHalf2(0x1EEE1EEEu),
-                                   AsHalf2(0xC931C931u));
-}
-
-/// The words of an ht tile that hold lane l's values 8 l .. 8 l + 7.
-template<int B>
-struct TileLane;
-
-template<>
-struct TileLane<4> {
-  std::uint32_t cur, prv;
-  __device__ __forceinline__ void Load(const std::uint32_t* tile, int lane) {
-    cur = __builtin_nontemporal_load(tile + lane);
-    prv = tile[(lane + kWave - 1) & (kWave - 1)];
-  }
-  __device__ __forceinline__ std::uint64_t Bits(int) const {
-    return (static_cast<std::uint64_t>(prv) << 32) | cur;
-  }
-  /// The state of value 8 l + j in Bits().
-  __device__ static __forceinline__ std::uint32_t State(std::uint64_t v,
-                                                        int j) {
-    return static_cast<std::uint32_t>(v >> (28 - 4 * j)) & 0xFFFFu;
-  }
-};
-
-template<>
-struct TileLane<5> {
-  // The states are stream bits 40 l - 11 .. 40 l + 39, never at the start of
-  // a word.
-  static constexpr int kWords = 40;
-  std::uint32_t w[3];
-  __device__ static __forceinline__ int First(int lane) {
-    return lane == 0 ? kWords * 32 - 11 : 40 * lane - 11;
-  }
-  __device__ __forceinline__ void Load(const std::uint32_t* tile, int lane) {
-    const int first = First(lane) / 32;
-#pragma unroll
-    for (int i = 0; i < 3; ++i) {
-      const int at = first + i;
-      w[i] = tile[at < kWords ? at : at - kWords];
-    }
-  }
-  __device__ __forceinline__ std::uint64_t Bits(int lane) const {
-    const int shift = First(lane) & 31;
-    const std::uint64_t top = (static_cast<std::uint64_t>(w[0]) << 32) | w[1];
-    return (top << shift) | (w[2] >> (32 - shift));
-  }
-  __device__ static __forceinline__ std::uint32_t State(std::uint64_t v,
-                                                        int j) {
-    return static_cast<std::uint32_t>(v >> (48 - 5 * j)) & 0xFFFFu;
-  }
-};
 
 __device__ __forceinline__ bool LastArrival(unsigned* counter,
                                             unsigned expected) {
@@ -198,7 +128,7 @@ struct HtDenseArgs {
 };
 
 // One workgroup's work for matrix `a`: band and input slice from `block`.
-template<int T, int B>
+template<int T, class F>
 __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
                                        int per, int block) {
   extern __shared__ __align__(16) unsigned char smem[];
@@ -244,24 +174,25 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
   const std::size_t col_tiles = static_cast<std::size_t>(a.cols) / 16;
   const std::uint32_t* words = reinterpret_cast<const std::uint32_t*>(a.codes);
   const int ntile = nb * 8;
-  TileLane<B> cur[8], next[8];
+  using Lane = typename F::Lane;
+  Lane cur[8], next[8];
   // A wave takes 8 tiles a step and keeps 8 sums a lane in both tile orders:
   // kStepRows row tiles from `rt0` of kStepCols column tiles from `first`.
-  constexpr int kStepCols = kExl3Tile<B> ? 2 : 1;
+  constexpr int kStepCols = F::kStepCols;
   constexpr int kStepRows = 8 / kStepCols;
   const int rt0 = kStepRows * (wave % kStepCols);
   const int first = wave / kStepCols * kStepCols;
-  const auto load = [&](int ctl, TileLane<B>(&c)[8]) {
+  const auto load = [&](int ctl, Lane(&c)[8]) {
 #pragma unroll
     for (int s = 0; s < kStepCols; ++s) {
       const std::uint32_t* t0 =
           words +
           ((static_cast<std::size_t>(band) * col_tiles + b0 * 8 + ctl + s) * 8 +
            rt0) *
-              (8 * B);
+              Lane::kWords;
 #pragma unroll
       for (int rt = 0; rt < kStepRows; ++rt)
-        c[s * kStepRows + rt].Load(t0 + rt * (8 * B), lane);
+        c[s * kStepRows + rt].Load(t0 + rt * Lane::kWords, lane);
     }
   };
   int ctl = first;
@@ -271,15 +202,15 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
     const bool more = ctl + 8 < ntile;
     if (more)
       load(ctl + 8, next);
-    const int xo = ctl * 16 + (kExl3Tile<B> ? 2 * (lane & 3) : 8 * (lane >> 4));
-    // Input pairs of the step: k of ours, or pair k % 2 of column tile k / 2.
+    const int xo = ctl * 16 + F::Column(lane);
+    // The step's input pairs.
     half2_t xin[T][4];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
       const half2_t* p = reinterpret_cast<const half2_t*>(xs + t * xw + xo);
 #pragma unroll
       for (int k = 0; k < 4; ++k)
-        xin[t][k] = p[kExl3Tile<B> ? 4 * k : k];
+        xin[t][k] = p[F::kPairStep * k];
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -289,11 +220,11 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
         // Values 2k and 2k + 1 of the lane.
-        const std::uint32_t s0 = TileLane<B>::State(v, 2 * k);
-        const std::uint32_t s1 = TileLane<B>::State(v, 2 * k + 1);
-        const half2_t w2 = Codebook2(s0, s1);
-        const int row = kExl3Tile<B> ? rt * 2 + (k >> 1) : rt;
-        const int in = kExl3Tile<B> ? col * 2 + (k & 1) : k;
+        const std::uint32_t s0 = Lane::State(v, 2 * k);
+        const std::uint32_t s1 = Lane::State(v, 2 * k + 1);
+        const half2_t w2 = Mul1Codebook(s0, s1);
+        const int row = F::Sum(rt, k);
+        const int in = F::Input(col, k);
 #pragma unroll
         for (int t = 0; t < T; ++t)
           acc[row][t] = Dot2(w2, xin[t][in], acc[row][t]);
@@ -306,32 +237,21 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
     }
   }
 
-  // Lanes l and l+16 share a row; then the 8 waves add through shared memory
+  // Lanes that share a row add up; then the waves add through shared memory
   // (reusing the staging area).
 #pragma unroll
   for (int r = 0; r < kStepRows; ++r)
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
-      if constexpr (kExl3Tile<B>) {
-        // Lanes 4c..4c+3 share output rows c and c + 8: even lanes gather the
-        // first, odd lanes the second.
-        const bool odd = (lane & 1) != 0;
-        const float lo = acc[2 * r][t];
-        const float hi = acc[2 * r + 1][t];
-        const float s = (odd ? hi : lo) + __shfl_xor(odd ? lo : hi, 1, kWave);
-        acc[r][t] = s + __shfl_xor(s, 2, kWave);
-      } else {
-        acc[r][t] += __shfl_xor(acc[r][t], 16, kWave);
-      }
-    }
+    for (int t = 0; t < T; ++t)
+      acc[r][t] = F::Gather(acc, r, t, lane);
   // The 8 waves add into one [T][128] buffer in turn (fixed order, so the
   // result is deterministic); a per-wave buffer would cost 32 KiB of LDS at
   // 8 tokens and cap occupancy.
   __syncthreads();
   float* red = reinterpret_cast<float*>(smem);
   for (int w = 0; w < 8 / kStepCols; ++w) {
-    if (wave / kStepCols == w && (kExl3Tile<B> ? (lane & 2) == 0 : lane < 16)) {
-      const int row = kExl3Tile<B> ? (lane >> 2) + 8 * (lane & 1) : lane;
+    if (wave / kStepCols == w && F::Gathers(lane)) {
+      const int row = F::GatheredRow(lane);
 #pragma unroll
       for (int r = 0; r < kStepRows; ++r)
 #pragma unroll
@@ -405,7 +325,7 @@ struct GroupPlan {
   unsigned* counters;
 };
 
-template<int T, int B>
+template<int T, class F>
 __global__ __launch_bounds__(kHtThreads) void HtGroupKernel(GroupPlan g) {
   int mi = 0;
   while (mi + 1 < g.count && static_cast<int>(blockIdx.x) >= g.wg_begin[mi + 1])
@@ -422,7 +342,7 @@ __global__ __launch_bounds__(kHtThreads) void HtGroupKernel(GroupPlan g) {
                       g.n_tokens,
                       g.x_stride,
                       g.m[mi].out_stride};
-  HtBody<T, B>(a, g.splits[mi], g.per[mi],
+  HtBody<T, F>(a, g.splits[mi], g.per[mi],
                static_cast<int>(blockIdx.x) - g.wg_begin[mi]);
 }
 
@@ -458,11 +378,9 @@ Plan PlanFor(int rows, int cols) {
 // kQ8 stores those f16 values as Q8_0 blocks instead: the eight lanes of a
 // row's 32 columns share their largest magnitude, and each writes its four
 // codes (the block's scale from its first lane).
-template<int B>
+template<class F>
 __device__ __forceinline__ int Sw(int r, int c) {
-  // EXL3's tiles put lane l at row l / 4, pair l % 4: spread those apart.
-  const int spread = kExl3Tile<B> ? ((r & 7) << 2) | ((r >> 3) & 3) : r & 31;
-  return r * 128 + (c ^ (spread << 1));
+  return r * 128 + (c ^ (F::Spread(r) << 1));
 }
 
 /// f16 -> f32 keeping subnormals, as the host's Q8_0 quantizer does:
@@ -475,7 +393,7 @@ __device__ __forceinline__ float WidenExact(_Float16 h) {
   return (b & 0x8000u) != 0 ? -m : m;
 }
 
-template<bool kQ8, int B>
+template<bool kQ8, class F>
 __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     const std::uint32_t* __restrict__ words, const float* __restrict__ su,
     const float* __restrict__ sv, int cols, void* __restrict__ out, int ld) {
@@ -487,27 +405,26 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
   const int wave = threadIdx.x / kWave;
   const int lane = threadIdx.x & (kWave - 1);
   {
+    using Lane = typename F::Lane;
     const int ct = cb * 8 + wave;
     const std::uint32_t* t0 =
         words +
-        ((static_cast<std::size_t>(band) * col_tiles + ct) * 8) * (8 * B);
-    TileLane<B> cur[8];
+        ((static_cast<std::size_t>(band) * col_tiles + ct) * 8) * Lane::kWords;
+    Lane cur[8];
 #pragma unroll
     for (int rt = 0; rt < 8; ++rt)
-      cur[rt].Load(t0 + rt * (8 * B), lane);
-    const int c0 =
-        wave * 16 + (kExl3Tile<B> ? 2 * (lane & 3) : 8 * (lane >> 4));
+      cur[rt].Load(t0 + rt * Lane::kWords, lane);
+    const int c0 = wave * 16 + F::Column(lane);
 #pragma unroll
     for (int rt = 0; rt < 8; ++rt) {
       const std::uint64_t v = cur[rt].Bits(lane);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        const std::uint32_t s0 = TileLane<B>::State(v, 2 * k);
-        const std::uint32_t s1 = TileLane<B>::State(v, 2 * k + 1);
-        const int r =
-            rt * 16 + (kExl3Tile<B> ? (lane >> 2) + 8 * (k >> 1) : (lane & 15));
-        const int c = c0 + (kExl3Tile<B> ? 8 * (k & 1) : 2 * k);
-        *reinterpret_cast<half2_t*>(&tile[Sw<B>(r, c)]) = Codebook2(s0, s1);
+        const std::uint32_t s0 = Lane::State(v, 2 * k);
+        const std::uint32_t s1 = Lane::State(v, 2 * k + 1);
+        const int r = rt * 16 + F::Row(lane, k);
+        const int c = c0 + 2 * F::kPairStep * F::Input(0, k);
+        *reinterpret_cast<half2_t*>(&tile[Sw<F>(r, c)]) = Mul1Codebook(s0, s1);
       }
     }
   }
@@ -518,11 +435,11 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-      v[j] = static_cast<float>(tile[Sw<B>(r, lane + 32 * j)]);
+      v[j] = static_cast<float>(tile[Sw<F>(r, lane + 32 * j)]);
     Fwht128Wave(v);
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-      tile[Sw<B>(r, lane + 32 * j)] = static_cast<_Float16>(v[j]);
+      tile[Sw<F>(r, lane + 32 * j)] = static_cast<_Float16>(v[j]);
   }
   __syncthreads();
   // Row-side transform per column and the scales, back into the tile.
@@ -531,13 +448,13 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-      v[j] = static_cast<float>(tile[Sw<B>(lane + 32 * j, c)]);
+      v[j] = static_cast<float>(tile[Sw<F>(lane + 32 * j, c)]);
     Fwht128Wave(v);
     const float scol = su[cb * 128 + c];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int r = lane + 32 * j;
-      tile[Sw<B>(r, c)] =
+      tile[Sw<F>(r, c)] =
           static_cast<_Float16>(v[j] * sv[band * 128 + r] * scol);
     }
   }
@@ -546,9 +463,9 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
 #pragma unroll 1
   for (int r = wave; r < 128; r += 8) {
     const half2_t a0 =
-        *reinterpret_cast<const half2_t*>(&tile[Sw<B>(r, 4 * lane)]);
+        *reinterpret_cast<const half2_t*>(&tile[Sw<F>(r, 4 * lane)]);
     const half2_t a1 =
-        *reinterpret_cast<const half2_t*>(&tile[Sw<B>(r, 4 * lane + 2)]);
+        *reinterpret_cast<const half2_t*>(&tile[Sw<F>(r, 4 * lane + 2)]);
     if constexpr (kQ8) {
       // Rounded as gufo::quant::QuantizeHalfToQ8_0 rounds: d = amax / 127
       // (stored as f16), q = round(x / d), halves away from zero. The f16
@@ -609,28 +526,28 @@ __global__ __launch_bounds__(256) void HtNarrowKernel(
     out[(i / cols) * stride + i % cols] = static_cast<_Float16>(x[i]);
 }
 
-template<int B>
+template<class F>
 void LaunchGroup(const GroupPlan& g, int tokens, std::size_t lds,
                  hipStream_t stream) {
   const dim3 grid(static_cast<unsigned>(g.wg_begin[g.count]));
   switch (tokens) {
     case 1:
-      HtGroupKernel<1, B><<<grid, kHtThreads, lds, stream>>>(g);
+      HtGroupKernel<1, F><<<grid, kHtThreads, lds, stream>>>(g);
       break;
     case 2:
-      HtGroupKernel<2, B><<<grid, kHtThreads, lds, stream>>>(g);
+      HtGroupKernel<2, F><<<grid, kHtThreads, lds, stream>>>(g);
       break;
     case 4:
-      HtGroupKernel<4, B><<<grid, kHtThreads, lds, stream>>>(g);
+      HtGroupKernel<4, F><<<grid, kHtThreads, lds, stream>>>(g);
       break;
     case 5:
-      HtGroupKernel<5, B><<<grid, kHtThreads, lds, stream>>>(g);
+      HtGroupKernel<5, F><<<grid, kHtThreads, lds, stream>>>(g);
       break;
     case 6:
-      HtGroupKernel<6, B><<<grid, kHtThreads, lds, stream>>>(g);
+      HtGroupKernel<6, F><<<grid, kHtThreads, lds, stream>>>(g);
       break;
     default:
-      HtGroupKernel<8, B><<<grid, kHtThreads, lds, stream>>>(g);
+      HtGroupKernel<8, F><<<grid, kHtThreads, lds, stream>>>(g);
       break;
   }
 }
@@ -658,7 +575,7 @@ std::size_t HtDensePartialFloats(int rows, int cols) {
 
 bool HtDenseGroup(const HtGroupArgs& a, hipStream_t stream) {
   if (a.count < 1 || a.count > kMaxGroup || a.cols <= 0 || a.cols % 128 != 0 ||
-      a.n_tokens < 1 || a.n_tokens > kMaxTokens || (a.bits != 4 && a.bits != 5))
+      a.n_tokens < 1 || a.n_tokens > kMaxTokens)
     return false;
   GroupPlan g{};
   g.count = a.count;
@@ -702,47 +619,58 @@ bool HtDenseGroup(const HtGroupArgs& a, hipStream_t stream) {
       counters > a.counter_capacity ||
       (partials > 0 && a.partials == nullptr) || a.counters == nullptr)
     return false;
-  if (a.bits == 5)
-    LaunchGroup<5>(g, T, lds, stream);
-  else
-    LaunchGroup<4>(g, T, lds, stream);
-  return hipGetLastError() == hipSuccess;
+  return WithProjectionFormat(
+             ProjectionFormats{}, a.format,
+             [&]<class F>() { LaunchGroup<F>(g, T, lds, stream); }) &&
+         hipGetLastError() == hipSuccess;
 }
 
 bool HtDecodeRotatedF16(const std::uint8_t* codes, const float* su,
                         const float* sv, int rows, int cols, void* out, int ld,
-                        hipStream_t stream, unsigned bits) {
+                        hipStream_t stream, std::uint32_t format) {
   if (rows <= 0 || cols <= 0 || rows % 128 != 0 || cols % 128 != 0 ||
-      ld < cols || ld % 4 != 0 || (bits != 4 && bits != 5))
+      ld < cols || ld % 4 != 0)
     return false;
   const unsigned grid =
       static_cast<unsigned>(rows / 128) * static_cast<unsigned>(cols / 128);
   const auto* words = reinterpret_cast<const std::uint32_t*>(codes);
-  if (bits == 5)
-    HtDecodeRotatedKernel<false, 5>
-        <<<grid, 256, 0, stream>>>(words, su, sv, cols, out, ld);
-  else
-    HtDecodeRotatedKernel<false, 4>
-        <<<grid, 256, 0, stream>>>(words, su, sv, cols, out, ld);
-  return hipGetLastError() == hipSuccess;
+  return WithProjectionFormat(ProjectionFormats{}, format,
+                              [&]<class F>() {
+                                HtDecodeRotatedKernel<false, F>
+                                    <<<grid, 256, 0, stream>>>(words, su, sv,
+                                                               cols, out, ld);
+                              }) &&
+         hipGetLastError() == hipSuccess;
 }
 
 bool HtDecodeRotatedQ8(const std::uint8_t* codes, const float* su,
                        const float* sv, int rows, int cols, void* out,
-                       hipStream_t stream, unsigned bits) {
-  if (rows <= 0 || cols <= 0 || rows % 128 != 0 || cols % 128 != 0 ||
-      (bits != 4 && bits != 5))
+                       hipStream_t stream, std::uint32_t format) {
+  if (rows <= 0 || cols <= 0 || rows % 128 != 0 || cols % 128 != 0)
     return false;
   const unsigned grid =
       static_cast<unsigned>(rows / 128) * static_cast<unsigned>(cols / 128);
   const auto* words = reinterpret_cast<const std::uint32_t*>(codes);
-  if (bits == 5)
-    HtDecodeRotatedKernel<true, 5>
-        <<<grid, 256, 0, stream>>>(words, su, sv, cols, out, 0);
-  else
-    HtDecodeRotatedKernel<true, 4>
-        <<<grid, 256, 0, stream>>>(words, su, sv, cols, out, 0);
-  return hipGetLastError() == hipSuccess;
+  return WithProjectionFormat(ProjectionFormats{}, format,
+                              [&]<class F>() {
+                                HtDecodeRotatedKernel<true, F>
+                                    <<<grid, 256, 0, stream>>>(words, su, sv,
+                                                               cols, out, 0);
+                              }) &&
+         hipGetLastError() == hipSuccess;
+}
+
+bool HtArrangeRows(std::uint32_t format, const std::uint8_t* stored,
+                   std::size_t cols, std::size_t matrix_rows,
+                   std::size_t first_row, std::size_t rows, std::uint8_t* out) {
+  return WithProjectionFormat(ProjectionFormats{}, format, [&]<class F>() {
+    if constexpr (std::is_null_pointer_v<decltype(F::kArrange)>) {
+      const std::size_t row_bytes = cols / 8 * F::Lane::kWords / 8;
+      std::memcpy(out, stored + first_row * row_bytes, rows * row_bytes);
+    } else {
+      F::kArrange(stored, cols, matrix_rows, first_row, rows, out);
+    }
+  });
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

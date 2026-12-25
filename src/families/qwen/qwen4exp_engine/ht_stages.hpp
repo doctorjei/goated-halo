@@ -10,13 +10,14 @@
 
 namespace gufo::ext::qwen::qwen4exp {
 
-/// Uploads an HT4 tensor kept in place (format_state: its EncodedDense): the
-/// codes as they are, the rotation vectors widened to f32.
+/// Uploads a projection kept in place (format_state: its EncodedDense): the
+/// codes in the order its kernels read, the rotation vectors widened to f32.
 Tensor UploadHtDense(const TensorRef& tensor, UploadContext& upload);
 
-/// The HT4 projections of the stages. Every dense projection with a
-/// format_state is HT4 (I4R128 states sit only on routed experts, which the
-/// stages' MoeFfn runs itself), so its format_state is an EncodedDense. Up to
+/// The encoded projections of the stages, HT4 or in one of kProjectionFormats.
+/// The format_state of every dense projection that has one is an EncodedDense
+/// (expert states sit only on routed experts, which the stages' MoeFfn runs
+/// itself). Up to
 /// kWideRows - 1 token rows run on the matrix-vector kernels, 8 rows a
 /// launch; wider passes decode each matrix to f16, rotations folded in, for
 /// the F16 GEMM. Wide prompt passes take Q8Rows instead wherever it serves

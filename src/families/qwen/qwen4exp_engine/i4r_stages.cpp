@@ -17,7 +17,6 @@ namespace gufo::ext::qwen::qwen4exp {
 namespace {
 
 namespace rocm = ::gufo::models::qwen4exp::rocm;
-using ::gufo::models::qwen4exp::EncodedDense;
 
 const I4rExperts* State(const Tensor& t) {
   return static_cast<const I4rExperts*>(t.format_state());
@@ -85,7 +84,7 @@ public:
     return false;
   }
 
-  // Dense projections with a format_state are HT4 (ht_stages.hpp).
+  // Dense projections with a format_state are HtProjections' (ht_stages.hpp).
   bool Linear(const StageContext& ctx, const Tensor& w, const LinearInput& in,
               float* out) override {
     const LinearJob job{w, out};
@@ -108,12 +107,12 @@ public:
     return true;
   }
 
-  // HT4 projections of wide prompt passes: their Q8_0 rows for the
+  // Encoded projections of wide prompt passes: their Q8_0 rows for the
   // executor's Q8_0 routes.
   bool HasDenseQ8Rows(std::span<const Tensor> parts,
                       DenseSlot slot) const override {
     for (const Tensor& t : parts) {
-      if (Format(t) != core::GgmlType::kHT4)
+      if (t.format_state() == nullptr)
         return false;
     }
     return ht_.HasQ8Rows(parts, slot);
@@ -229,13 +228,8 @@ private:
     return reinterpret_cast<T*>(counters_ + offsets_[i]);
   }
 
-  // mutable: Stages::ScratchBytes is const, and it fixes the layout.
-  static core::GgmlType Format(const Tensor& t) {
-    const auto* d = static_cast<const EncodedDense*>(t.format_state());
-    return d != nullptr ? d->type : core::GgmlType::kI32;
-  }
-
   const bool streamed_;
+  // mutable: Stages::ScratchBytes is const, and it fixes the layout.
   mutable HtProjections ht_;
   mutable std::size_t ht_offset_{0};
   mutable std::size_t up_counters_{0};
@@ -283,7 +277,7 @@ public:
   void UploadDone(bool measuring) override { inner_->UploadDone(measuring); }
   Tensor Upload(const TensorRef& tensor, const UploadHint& hint,
                 UploadContext& upload) override {
-    if (::gufo::models::qwen4exp::HtBitsOf(tensor) != 0)
+    if (::gufo::models::qwen4exp::IsEncodedDense(tensor))
       return UploadHtDense(tensor, upload);
     for (const I4rExperts& s : i4r_) {
       if (tensor.format_state == &s)
