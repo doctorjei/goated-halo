@@ -17,11 +17,24 @@ pub use search::Search;
 
 use crate::hadamard::BLOCK;
 use crate::half::round_to_half;
+use crate::{Error, Layout};
 
 /// Inputs and outputs of a tile.
 const SIDE: usize = 16;
 /// Weights of a tile.
 const TILE: usize = SIDE * SIDE;
+
+/// The layout with `bits` bits per weight. `None` when these codecs do not have
+/// it.
+pub fn layout(bits: usize) -> Option<Layout> {
+    matches!(bits, 3..=5).then_some(Layout {
+        block_weights: BLOCK,
+        block_bytes: BLOCK / 8 * bits,
+        tail_weights: 0,
+        tail_bytes: 0,
+        rotation_block: BLOCK,
+    })
+}
 
 /// A matrix of `rows` outputs by `cols` inputs that EXL3 holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +48,7 @@ impl Shape {
     /// `None` when these codecs do not hold the matrix.
     pub fn new(bits: usize, rows: usize, cols: usize) -> Option<Self> {
         let whole = |n: usize| n != 0 && n.is_multiple_of(BLOCK);
-        let known = matches!(bits, 3..=5) && whole(rows) && whole(cols);
+        let known = layout(bits).is_some() && whole(rows) && whole(cols);
         // The decoded matrix is the largest buffer, so no size overflows.
         let floats = rows.checked_mul(cols)?.checked_mul(size_of::<f32>())?;
         (known && isize::try_from(floats).is_ok()).then_some(Self { bits, rows, cols })
@@ -59,7 +72,12 @@ impl Shape {
 
     /// Bytes of the encoded matrix.
     pub fn bytes(self) -> usize {
-        self.weights() / 8 * self.bits
+        layout(self.bits).map_or(0, |layout| self.rows * layout.row_bytes(self.cols))
+    }
+
+    /// A matrix with another number of rows.
+    pub fn with_rows(self, rows: usize) -> Option<Self> {
+        Self::new(self.bits, rows, self.cols)
     }
 
     fn tile_bytes(self) -> usize {
@@ -78,6 +96,36 @@ impl Shape {
         let input = i / 8 % 4 * 2 + i % 2 + i / 2 % 2 * 8;
         output * self.cols + input
     }
+}
+
+/// Copies the tiles of the rows from `first_row` on that fill `out`, whole
+/// groups of 128, from the stored order to the one the GPU kernels read: by 128
+/// outputs, then input tile, then output tile.
+pub fn tiles_by_band(
+    shape: Shape,
+    data: &[u8],
+    first_row: usize,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    // The tiles of 128 outputs by one input tile stay together.
+    let run = BLOCK / SIDE * shape.tile_bytes();
+    let band_bytes = shape.cols / SIDE * run;
+    let bands = shape.rows / BLOCK;
+    let first = first_row / BLOCK;
+    if data.len() != shape.bytes()
+        || !first_row.is_multiple_of(BLOCK)
+        || !out.len().is_multiple_of(band_bytes)
+        || first > bands
+        || out.len() / band_bytes > bands - first
+    {
+        return Err(Error::Shape);
+    }
+    for (b, band) in out.chunks_exact_mut(band_bytes).enumerate() {
+        for (input, to) in band.chunks_exact_mut(run).enumerate() {
+            to.copy_from_slice(&data[(input * bands + first + b) * run..][..run]);
+        }
+    }
+    Ok(())
 }
 
 /// The mul1 codebook, whose values are halves.
@@ -103,7 +151,6 @@ fn states(tile: &[u8], bits: usize, out: &mut [u16; TILE]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Error;
     use crate::hadamard::{along_columns, along_rows};
 
     #[test]
@@ -145,6 +192,25 @@ mod tests {
         assert_eq!(places[..9], [0, 1, 8, 9, 1024, 1025, 1032, 1033, 2]);
         places.sort_unstable();
         assert!(places.iter().enumerate().all(|(i, &p)| p == i / 16 * 128 + i % 16));
+    }
+
+    #[test]
+    fn tiles_by_band_picks_the_rows_asked_for() {
+        // Every run of 8 tiles holds its number: 3 bands of 8 input tiles.
+        let shape = Shape::new(4, 384, 128).unwrap();
+        let data: Vec<u8> = (0..24).flat_map(|run| [run; 1024]).collect();
+        let runs = |first_row, bands: usize| {
+            let mut out = vec![0; bands * 8 * 1024];
+            tiles_by_band(shape, &data, first_row, &mut out).map(|()| {
+                assert!(out.as_chunks::<1024>().0.iter().all(|run| *run == [run[0]; 1024]));
+                out.into_iter().step_by(1024).collect::<Vec<u8>>()
+            })
+        };
+        assert_eq!(runs(256, 1), Ok(vec![2, 5, 8, 11, 14, 17, 20, 23]));
+        assert_eq!(runs(0, 3).unwrap()[7..10], [21, 1, 4]);
+        for (first_row, bands) in [(256, 2), (64, 1), (512, 0)] {
+            assert_eq!(runs(first_row, bands), Err(Error::Shape));
+        }
     }
 
     #[test]

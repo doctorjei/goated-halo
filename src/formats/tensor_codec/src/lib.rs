@@ -9,10 +9,13 @@ pub mod exl3;
 pub mod goat;
 mod hadamard;
 mod half;
+mod layout;
 pub mod nvfp4;
 mod parallel;
 pub mod q6_k;
 pub mod rotation;
+
+pub use layout::Layout;
 
 use std::ffi::{c_int, c_void};
 
@@ -74,6 +77,48 @@ impl GufoGoatShape {
     fn checked(self) -> Option<goat::Shape> {
         goat::Shape::new(self.group, self.rows, self.cols)
     }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GufoTensorLayout {
+    pub block_weights: u32,
+    pub block_bytes: u32,
+    pub tail_weights: u32,
+    pub tail_bytes: u32,
+    pub rotation_block: u32,
+}
+
+impl GufoTensorLayout {
+    /// All zeros for no layout.
+    fn new(layout: Option<Layout>) -> Self {
+        let of = |field: fn(Layout) -> usize| {
+            layout.map_or(0, |layout| u32::try_from(field(layout)).unwrap_or(0))
+        };
+        Self {
+            block_weights: of(|l| l.block_weights),
+            block_bytes: of(|l| l.block_bytes),
+            tail_weights: of(|l| l.tail_weights),
+            tail_bytes: of(|l| l.tail_bytes),
+            rotation_block: of(|l| l.rotation_block),
+        }
+    }
+}
+
+/// The layout of the Goat format with `group` weights per gain and offset; all
+/// zeros when there is none.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gufo_goat_layout(group: usize) -> GufoTensorLayout {
+    guard(GufoTensorLayout::new(None), || GufoTensorLayout::new(goat::layout(group)))
+}
+
+/// The layout of EXL3 with `bits` bits per weight; all zeros when these codecs
+/// do not have it.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gufo_exl3_layout(bits: usize) -> GufoTensorLayout {
+    guard(GufoTensorLayout::new(None), || GufoTensorLayout::new(exl3::layout(bits)))
 }
 
 /// Encoded bytes of a matrix, or 0 when the format does not hold it.
@@ -188,6 +233,35 @@ pub unsafe extern "C" fn gufo_exl3_decode(
         // SAFETY: the caller guarantees the output, apart from the inputs.
         let out = unsafe { output(out, shape.weights()) }?;
         Some(exl3::decode(shape, data, input_signs, output_signs, out).into())
+    })
+}
+
+/// Copies the tiles of some rows in the order of the GPU kernels; see
+/// `exl3::tiles_by_band`.
+///
+/// # Safety
+/// For a shape `exl3::Shape::new` accepts, `data` points to the matrix's
+/// `rows * cols / 8 * bits` readable bytes, and `out` to
+/// `count * cols / 8 * bits` initialized, writable bytes apart from them.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gufo_exl3_tiles_by_band(
+    shape: GufoExl3Shape,
+    data: *const u8,
+    first_row: usize,
+    count: usize,
+    out: *mut u8,
+) -> GufoTensorCodecStatus {
+    guard_or(GufoTensorCodecStatus::Internal, || {
+        let shape = exl3::Shape::new(shape.bits, shape.rows, shape.cols);
+        let Some((shape, part)) = shape.and_then(|s| Some((s, s.with_rows(count)?))) else {
+            return Some(GufoTensorCodecStatus::Shape);
+        };
+        // SAFETY: the caller guarantees the input at this length.
+        let data = unsafe { input(data, shape.bytes()) }?;
+        // SAFETY: the caller guarantees the output, apart from the input.
+        let out = unsafe { output(out, part.bytes()) }?;
+        Some(exl3::tiles_by_band(shape, data, first_row, out).into())
     })
 }
 
@@ -317,6 +391,11 @@ mod tests {
     fn the_c_interface_reports_shapes_and_null_pointers() {
         let shape = GufoGoatShape { group: 128, rows: 128, cols: 256 };
         assert_eq!(gufo_goat_bytes(shape), 128 * 135);
+        let layout = gufo_goat_layout(32);
+        assert_eq!((layout.block_weights, layout.block_bytes), (256, 144));
+        assert_eq!((layout.tail_weights, layout.tail_bytes, layout.rotation_block), (128, 74, 128));
+        assert_eq!(gufo_exl3_layout(5).block_bytes, 80);
+        assert_eq!((gufo_goat_layout(16).block_weights, gufo_exl3_layout(8).block_weights), (0, 0));
         assert_eq!(gufo_goat_bytes(GufoGoatShape { group: 16, ..shape }), 0);
         let none = std::ptr::null();
         // SAFETY: null pointers and a refused shape are reported, not read.

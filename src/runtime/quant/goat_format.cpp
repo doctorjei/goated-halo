@@ -106,14 +106,15 @@ TensorFormatGolden Golden(std::size_t group, std::size_t cols) {
 
 template<std::size_t kGroup>
 void Register(std::uint32_t id, const char* name) {
+  const GufoTensorLayout layout = gufo_goat_layout(kGroup);
   RegisterTensorFormat({.id = id,
                         .name = name,
-                        .block_cols = kMasterWeights,
-                        .block_bytes = 132 + PairBytes(kMasterWeights, kGroup),
-                        .tail_cols = kI4rBlock,
-                        .tail_bytes = 68 + PairBytes(kI4rBlock, kGroup),
+                        .block_cols = layout.block_weights,
+                        .block_bytes = layout.block_bytes,
+                        .tail_cols = layout.tail_weights,
+                        .tail_bytes = layout.tail_bytes,
                         .row_group = 0,
-                        .rotation_block = kI4rBlock,
+                        .rotation_block = layout.rotation_block,
                         .sides = Rotation128Signs,
                         .decode = Decode<kGroup>,
                         .golden = {Golden(kGroup, 256), Golden(kGroup, 384)}});
