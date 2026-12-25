@@ -2,13 +2,13 @@
 
 #include <utility>
 
+#include "src/families/qwen/qwen4exp_engine/i4r_stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp"
 
 namespace gufo::ext::qwen::qwen4exp {
 
 namespace es = ::gufo::expert_stream;
 namespace rocm = ::gufo::models::qwen4exp::rocm;
-using ::gufo::core::GgmlType;
 using ::gufo::models::qwen4exp::Config;
 using ::gufo::models::qwen4exp::ModelWeights;
 using ::gufo::models::qwen4exp::TensorRef;
@@ -42,19 +42,20 @@ std::unique_ptr<I4rExpertStream> I4rExpertStream::Create(
     std::vector<es::Piece> pieces;
     for (const TensorRef* t :
          {&l.ffn_gate_exps, &l.ffn_up_exps, &l.ffn_down_exps}) {
-      if (t->type != GgmlType::kI4R7S)
+      const ExpertSlabs slabs = ExpertSlabsOf(*t);
+      if (slabs.bytes == 0)
         return fail("layer " + std::to_string(il) +
                     " experts are not I4R7S; convert the model with "
                     "tools/i4r128/to_i4r7s.py");
       // Store::Create refuses an invalid file handle.
-      if (t->shard >= regions.size())
+      if (slabs.shard >= regions.size())
         return fail("layer " + std::to_string(il) +
                     " experts are not in a mapped file");
       // One expert's slab: its rows' codes, then their scales.
       es::Piece piece;
       if (!es::FindPiece(
               shards.data(), static_cast<std::uint32_t>(shards.size()),
-              shard_offsets[t->shard] + t->file_offset, t->SizeBytes(),
+              shard_offsets[slabs.shard] + slabs.file_offset, slabs.bytes,
               static_cast<std::uint32_t>(t->experts), &piece))
         return fail("layer " + std::to_string(il) +
                     " experts do not split into whole experts in one file");

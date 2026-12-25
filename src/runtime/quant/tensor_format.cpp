@@ -169,6 +169,16 @@ std::shared_ptr<const FormattedTensor> BindFormattedTensor(
   const std::size_t matrix =
       TensorFormatBytes(*format, bound->rows * bound->cols, bound->cols);
   bound->data = payload(tensor);
+  const auto regions = file.GetMappedRegions();
+  for (std::uint32_t i = 0; i < regions.size(); ++i) {
+    const auto base = reinterpret_cast<std::uintptr_t>(regions[i].data);
+    const auto at = reinterpret_cast<std::uintptr_t>(bound->data.data());
+    if (at >= base && at - base < regions[i].size) {
+      bound->region = i;
+      bound->offset = at - base;
+      break;
+    }
+  }
   if (matrix == 0 || bound->data.size() != matrix * bound->matrices)
     return fail("has a shape its format does not hold, or is truncated");
   if (format->sides != nullptr) {

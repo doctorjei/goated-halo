@@ -108,7 +108,13 @@ struct LayerRotation {
   TensorRef sv_up;       ///< [expert_ff]
   TensorRef su_down;     ///< [expert_ff]
   TensorRef sv_down;     ///< [hidden]
+  /// Goat experts (goat_format.hpp): the signs are bound for kernels that run
+  /// them as stored; TensorRef::converted holds the unrotated weights.
+  bool goat{false};
 };
+
+/// Weights per group of a tensor stored as Goat, or zero.
+[[nodiscard]] std::uint32_t GoatGroupOf(const TensorRef& t) noexcept;
 
 /// Names the GGUF file, beside the model, that holds the n-gram table
 /// (per_layer_token_embd.weight) instead of the model, so model variants

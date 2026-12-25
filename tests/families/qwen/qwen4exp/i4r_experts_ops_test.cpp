@@ -4,8 +4,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp"
@@ -195,6 +197,158 @@ void TestBatch(std::uint32_t n_tokens, bool prompt = false) {
   }
 }
 
+// Goat slabs (goat_format.hpp) of `experts` [rows x cols] matrices with random
+// codes, gains, offsets and masters, and the values they stand for.
+Experts MakeGoat(std::uint32_t rows, std::uint32_t cols, std::uint32_t group,
+                 std::uint32_t seed) {
+  Experts e;
+  const std::size_t n = std::size_t{rows} * cols;
+  const std::size_t pairs = n / 2, masters = pairs + n / group * 3 / 2;
+  const std::size_t slab = masters + n / 64;
+  e.m.resize(kExperts * n);
+  std::vector<std::uint8_t> bytes(kExperts * slab, 0);
+  // Small enough for the prompt passes' f16 slot outputs.
+  constexpr std::uint16_t kHalves[] = {0x0800, 0x0C00, 0x0A00, 0x1000};
+  constexpr float kMasters[] = {0.0001220703125F, 0.000244140625F,
+                                0.00018310546875F, 0.00048828125F};
+  for (std::uint32_t x = 0; x < kExperts; ++x) {
+    std::uint8_t* out = &bytes[x * slab];
+    for (std::size_t i = 0; i < n; i += 256) {
+      std::memcpy(out + masters + i / 64, &kHalves[Hash(i, seed + x) % 4], 2);
+      std::memcpy(out + masters + i / 64 + 2, &kHalves[Hash(i, seed + 9) % 4],
+                  2);
+    }
+    for (std::size_t g = 0; g < n / group; ++g) {
+      const std::uint32_t gain = Hash(g, seed + 20 + x) % 64;
+      const std::uint32_t offset = Hash(g, seed + 30 + x) % 64;
+      const std::uint32_t pair = (gain | offset << 6) << (g % 2 * 12);
+      for (std::size_t b = 0; b < 3; ++b)
+        out[pairs + g / 2 * 3 + b] |= static_cast<std::uint8_t>(pair >> 8 * b);
+      const std::size_t master = g * group / 256 * 256;
+      const float scale = kMasters[Hash(master, seed + x) % 4] * gain;
+      const float bias = kMasters[Hash(master, seed + 9) % 4] * offset;
+      for (std::size_t i = g * group; i < (g + 1) * group; ++i) {
+        const std::uint32_t code = Hash(i, seed + 40 + x) % 16;
+        out[i / 128 * 64 + i % 64] |=
+            static_cast<std::uint8_t>(i % 128 < 64 ? code : code << 4);
+        e.m[x * n + i] = scale * static_cast<float>(code) - bias;
+      }
+    }
+  }
+  e.device = Device(bytes);
+  return e;
+}
+
+// Qwen4's widths; the inputs repeat every 16 tokens, for a short reference.
+void TestGoat(std::uint32_t n_tokens, bool prompt, std::uint32_t gate_group,
+              std::uint32_t down_group) {
+  constexpr std::uint32_t kH = 2048, kF = 512, kPeriod = 16;
+  const auto gate = MakeGoat(kF, kH, gate_group, 1),
+             up = MakeGoat(kF, kH, gate_group, 2),
+             down = MakeGoat(kH, kF, down_group, 3);
+  const auto su = Signs(kH, 4), sv_gate = Signs(kF, 5), sv_up = Signs(kF, 6),
+             su_down = Signs(kF, 7), sv_down = Signs(kH, 8);
+  const std::uint32_t slots = n_tokens * kUsed;
+  std::vector<float> x(std::size_t{n_tokens} * kH), weights(slots);
+  std::vector<std::int32_t> ids(slots);
+  for (std::size_t i = 0; i < x.size(); ++i)
+    x[i] = 0.05F * Value(static_cast<std::uint32_t>(i % (kPeriod * kH)), 9);
+  for (std::uint32_t s = 0; s < slots; ++s) {
+    ids[s] =
+        static_cast<std::int32_t>((s / kUsed + 3 * (s % kUsed)) % kExperts);
+    weights[s] = 0.25F + 0.5F * std::abs(Value(s, 12));
+  }
+  std::vector<std::vector<float>> outputs(kPeriod * kExperts);
+  std::vector<float> want(x.size(), 0.0F), g(kF), u(kF);
+  for (std::uint32_t s = 0; s < slots; ++s) {
+    const std::uint32_t t = s / kUsed, e = ids[s];
+    auto& y = outputs[t % kPeriod * kExperts + e];
+    if (y.empty()) {
+      y.resize(kH);
+      const std::size_t at = std::size_t{e} * kH * kF;
+      gufo::quant::RotatedGemv(&gate.m[at], kF, kH, &x[std::size_t{t} * kH],
+                               su.data(), sv_gate.data(), g.data());
+      gufo::quant::RotatedGemv(&up.m[at], kF, kH, &x[std::size_t{t} * kH],
+                               su.data(), sv_up.data(), u.data());
+      for (std::uint32_t i = 0; i < kF; ++i)
+        g[i] = g[i] / (1.0F + std::exp(-g[i])) * u[i];
+      gufo::quant::RotatedGemv(&down.m[at], kH, kF, g.data(), su_down.data(),
+                               sv_down.data(), y.data());
+    }
+    for (std::uint32_t i = 0; i < kH; ++i)
+      want[std::size_t{t} * kH + i] += weights[s] * y[i];
+  }
+  const auto zeros = [](std::size_t words) {
+    return Device(std::vector<std::int32_t>(words, 0));
+  };
+  const auto floats = [&](std::size_t n) {
+    return reinterpret_cast<float*>(zeros(n));
+  };
+  auto* counter = reinterpret_cast<unsigned*>(
+      zeros(slots * (kF / 128) + n_tokens * (kH / 128)));
+  float* out = floats(x.size());
+  rocm::I4rExpertArgs a{.gate = gate.device,
+                        .up = up.device,
+                        .down = down.device,
+                        .n_experts = kExperts,
+                        .su_experts = HalfSigns(su),
+                        .sv_gate = HalfSigns(sv_gate),
+                        .sv_up = HalfSigns(sv_up),
+                        .su_down = HalfSigns(su_down),
+                        .sv_down = HalfSigns(sv_down),
+                        .x = Device(x),
+                        .ids = Device(ids),
+                        .weights = Device(weights),
+                        .shared_out = floats(x.size()),
+                        .shared_gate = floats(n_tokens),
+                        .shared_gate_stride = 1,
+                        .gate_part = floats(std::size_t{slots} * kF),
+                        .up_part = floats(std::size_t{slots} * kF),
+                        .down_part = floats(std::size_t{slots} * kH),
+                        .up_counters = counter,
+                        .down_counters = counter + slots * (kF / 128),
+                        .out = out,
+                        .hidden = kH,
+                        .ff = kF,
+                        .used = kUsed,
+                        .n_tokens = n_tokens};
+  a.gate_group = gate_group;
+  a.down_group = down_group;
+  if (prompt) {
+    a.group_offsets = zeros(kExperts + 1);
+    a.group_cursor = zeros(kExperts);
+    a.group_slots = zeros(slots);
+    a.group_items = reinterpret_cast<int2*>(
+        zeros(2 * rocm::I4rPromptItems(slots, kExperts)));
+    a.group_n_items = zeros(1);
+    a.xr = reinterpret_cast<__half*>(zeros(x.size() / 2));
+  }
+  std::vector<float> got(x.size());
+  for (int run = 0; run < 2; ++run) {
+    Expect(rocm::I4rGateUp(a, nullptr) && rocm::I4rDown(a, nullptr) &&
+               hipMemcpy(got.data(), out, got.size() * sizeof(float),
+                         hipMemcpyDeviceToHost) == hipSuccess,
+           "Goat launch");
+    float scale = 0.0F, worst = 0.0F;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      scale = std::max(scale, std::abs(want[i]));
+      worst = std::max(
+          worst, std::isfinite(got[i]) ? std::abs(got[i] - want[i]) : INFINITY);
+    }
+    std::cout << "goat " << n_tokens << (prompt ? " prompt " : " decode ")
+              << gate_group << '/' << down_group << " error " << worst / scale
+              << '\n';
+    Expect(worst <= 5.0e-3F * scale, "Goat expert output");
+  }
+  for (const void* p :
+       {static_cast<const void*>(a.gate), static_cast<const void*>(a.up),
+        static_cast<const void*>(a.down), static_cast<const void*>(a.x),
+        static_cast<const void*>(a.gate_part),
+        static_cast<const void*>(a.up_part),
+        static_cast<const void*>(a.down_part), static_cast<const void*>(out)})
+    Expect(hipFree(const_cast<void*>(p)) == hipSuccess, "hipFree");
+}
+
 // RouterNearMisses against a host ranking: descending logit, lowest index on
 // ties, -1 past the experts. Rows are `stride` floats, wider than the experts.
 void TestNearMisses(std::uint32_t n_experts, std::uint32_t skip,
@@ -255,6 +409,15 @@ int main() {
   TestBatch(40, true);    // the same batch on the prompt-pass kernels
   TestBatch(300, true);   // several 64-token tiles per expert
   TestBatch(4200, true);  // 128-token tiles, full and partial
+
+  for (const auto& [gate, down] :
+       {std::pair{128U, 64U}, {64U, 32U}, {32U, 128U}}) {
+    TestGoat(1, false, gate, down);
+    TestGoat(3, false, gate, down);
+    TestGoat(40, true, gate, down);
+    TestGoat(300, true, gate, down);
+    TestGoat(4200, true, gate, down);
+  }
 
   TestNearMisses(512, 8, 8);  // Flash-Next: router ranks 9-16
   TestNearMisses(700, 8, 8);  // the 1024-expert kernel

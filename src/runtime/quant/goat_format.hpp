@@ -22,6 +22,11 @@ inline constexpr std::uint32_t kGoat4s7 = 129;  ///< Groups of 128.
 inline constexpr std::uint32_t kGoat4s6 = 130;  ///< Groups of 64.
 inline constexpr std::uint32_t kGoat4s5 = 131;  ///< Groups of 32.
 
+/// Weights per group of a Goat format, or zero for another id.
+[[nodiscard]] constexpr std::uint32_t GoatGroup(std::uint32_t id) noexcept {
+  return id == kGoat4s7 ? 128 : id == kGoat4s6 ? 64 : id == kGoat4s5 ? 32 : 0;
+}
+
 /// Registers the three formats (tensor_format.hpp). Repeating it is harmless.
 void RegisterGoatFormats();
 

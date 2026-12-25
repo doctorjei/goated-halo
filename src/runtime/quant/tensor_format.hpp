@@ -94,6 +94,9 @@ struct FormattedTensor {
   std::uint64_t rows{};  ///< Per matrix.
   std::uint64_t matrices{1};
   std::vector<std::span<const std::uint8_t>> sides;
+  /// Where `data` is: the mapped region of the file, and the offset in it.
+  std::uint32_t region{0};
+  std::uint64_t offset{0};
 };
 
 /// Looks up the format of `tensor` and the side tensors it decodes with. Null
