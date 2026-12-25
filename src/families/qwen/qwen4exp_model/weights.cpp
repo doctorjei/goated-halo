@@ -10,6 +10,7 @@
 #include "src/runtime/quant/goat_format.hpp"
 #include "src/runtime/quant/ht4_store.hpp"
 #include "src/runtime/quant/i4r_rotation.hpp"
+#include "src/runtime/quant/k_quant_formats.hpp"
 #include "src/runtime/quant/nvfp4_format.hpp"
 #include "src/runtime/quant/rotation_metadata.hpp"
 
@@ -64,8 +65,8 @@ struct Format {
   return std::ranges::find(formats, id) != formats.end();
 }
 
-/// What a tensor's place in the model takes: built-in types, and registered
-/// formats it runs as stored. Any other registered format is converted.
+/// What a tensor's place in the model runs as stored: built-in types, and
+/// registered formats. Any other registered format is converted.
 struct Accepts {
   // Implicit: most places take built-in types only.
   Accepts(std::initializer_list<GgmlType> built_in,
@@ -324,8 +325,11 @@ struct Binder {
            std::to_string(rows) + ", " + std::to_string(experts) + "]");
       return t;
     }
+    const bool type_ok = std::ranges::find(types, info->type) != types.end();
     std::string format_error;
-    if (auto stored = quant::BindFormattedTensor(reader, *info, format_error)) {
+    if (auto stored =
+            type_ok ? nullptr
+                    : quant::BindFormattedTensor(reader, *info, format_error)) {
       const quant::TensorFormat& format = *stored->format;
       if (format.rotation_block != 0) {
         if (Rotation128(name, format.name) == nullptr)
@@ -350,10 +354,6 @@ struct Binder {
         info->type != GgmlType::kHT4 && Rotation(name) != nullptr) {
       FailUnrotated(name, core::ToString(info->type));
       return t;
-    }
-    bool type_ok = false;
-    for (auto type : types) {
-      type_ok = type_ok || info->type == type;
     }
     // HT4 stays in place where the role runs it (a stage-run projection);
     // elsewhere it is decoded here.
@@ -444,10 +444,10 @@ struct Binder {
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
-    // Q5_K / Q6_K (the model file's own MTP block) are re-encoded as Q8_0 at
-    // upload, as is a BF16 down projection (UD-Q8_K_XL's MTP block).
-    const auto mixer_types = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                              GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
+    // Q5_K (the model file's own MTP block) is re-encoded as Q8_0 at upload, as
+    // is a BF16 down projection (UD-Q8_K_XL's MTP block).
+    const auto mixer_types = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kBF16,
+                              GgmlType::kF16, GgmlType::kF32};
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
     // Newer converters write [down | inject] as one weight, since both read
     // the same normalized streams.
@@ -478,13 +478,13 @@ struct Binder {
     const std::string p = "blk." + std::to_string(il) + ".";
     const std::uint64_t hidden = c.hidden_size;
     const std::uint64_t hc_dim = c.HcDim();
-    const auto dense = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                        GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
+    const auto dense = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kBF16,
+                        GgmlType::kF16, GgmlType::kF32};
     // Projections the stages run also take HT4 and some registered formats in
     // place.
-    const auto staged_types = {
-        GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K, GgmlType::kBF16,
-        GgmlType::kF16,  GgmlType::kF32,  GgmlType::kHT4};
+    const auto staged_types = {GgmlType::kQ8_0, GgmlType::kQ5_K,
+                               GgmlType::kBF16, GgmlType::kF16,
+                               GgmlType::kF32,  GgmlType::kHT4};
     const Accepts staged(staged_types, kProjectionFormats);
     // BF16 routed experts (UD-Q8_K_XL ships them in its MTP block) are
     // re-encoded as Q8_0 at upload, in any layer.
@@ -770,6 +770,7 @@ void RegisterWeightFormats() {
   quant::RegisterGoatFormats();
   quant::RegisterExl3Format();
   quant::RegisterNvfp4Format();
+  quant::RegisterQ6KFormat();
 }
 
 bool HasHadamardMetadata(const core::GgufReader& reader) {
@@ -800,8 +801,8 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   w.config = *config;
   w.hadamard_folded = HasHadamardMetadata(reader);
   const Config& c = w.config;
-  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
-                      GgmlType::kF16, GgmlType::kF32};
+  const auto dense = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
+                      GgmlType::kF32};
 
   {
     // The vocabulary is the embedding row count; no metadata key carries it.
@@ -813,8 +814,8 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     w.config.vocab_size = static_cast<std::uint32_t>(info->dimensions[1]);
   }
   w.token_embd = b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1,
-                       {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ6_K,
-                        GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
+                       {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kBF16,
+                        GgmlType::kF16, GgmlType::kF32});
   w.output = b.Get("output.weight", c.hidden_size, c.vocab_size, 1,
                    Accepts({GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
                             GgmlType::kF16, GgmlType::kF32, GgmlType::kHT4},

@@ -121,6 +121,13 @@ void TestRegistration() {
   };
   rejects([](auto& f) { f.name.clear(); }, "a format needs a name");
   rejects([](auto& f) { f.id = 8; }, "a core type cannot be replaced");
+  rejects(
+      [](auto& f) {
+        f.id = 14;
+        f.name = "Q6_K";
+        f.ggml_id = true;
+      },
+      "a core type keeps its layout");
   rejects([](auto& f) { f.id = 65536; }, "an id must fit GGUF's 16 bits");
   rejects([](auto& f) { f.id = gufo::quant::kExl3b5; },
           "an assigned id keeps its name");

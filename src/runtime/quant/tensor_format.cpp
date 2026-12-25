@@ -51,8 +51,13 @@ void RegisterTensorFormat(TensorFormat format) {
     fail("needs a name");
   if (format.id > std::numeric_limits<std::uint16_t>::max())
     fail("has an id outside GGUF's 16 bits");
-  if (core::ToString(static_cast<core::GgmlType>(format.id)) != "UNKNOWN")
-    fail("has the id of a type core defines");
+  const auto type = static_cast<core::GgmlType>(format.id);
+  if (const auto known = core::ToString(type); known != "UNKNOWN") {
+    // Core sizes its types itself, so the two must agree.
+    if (!format.ggml_id || format.name != known || format.tail_cols != 0 ||
+        core::EncodedSizeBytes(type, format.block_cols) != format.block_bytes)
+      fail("has the id of a type core defines differently");
+  }
   const std::string assigned = FormatIdName(format.id);
   if (!assigned.empty() && assigned != format.name)
     fail("has the id of " + assigned);
