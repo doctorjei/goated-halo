@@ -201,7 +201,9 @@ public:
                           : nullptr,
         .gate_table = tables[0],
         .up_table = tables[1],
-        .down_table = tables[2]};
+        .down_table = tables[2],
+        .gate_group = State(gate)->group,
+        .down_group = State(down)->group};
     if (rocm::I4rGateUp(a, ctx.stream) && ctx.defaults.JoinSide(ctx) &&
         rocm::I4rDown(a, ctx.stream)) {
       // Rotated f16 slot rows take the default epilogue, which the following
@@ -347,6 +349,18 @@ private:
 bool TagI4rLayer(const Config& c, models::qwen4exp::LayerWeights& l,
                  std::deque<I4rExperts>& states, std::string* error) {
   const auto& r = l.rotation;
+  const std::uint32_t used = c.num_experts_used;
+  if (r.goat && rocm::GoatExpertsSupported(c.hidden_size, c.expert_ff)) {
+    const auto tag = [&](TensorRef& t, const TensorRef& in,
+                         const TensorRef& out) {
+      t.format_state = &states.emplace_back(
+          in, out, used, ::gufo::models::qwen4exp::GoatGroupOf(t));
+    };
+    tag(l.ffn_gate_exps, r.su_experts, r.sv_gate);
+    tag(l.ffn_up_exps, r.su_experts, r.sv_up);
+    tag(l.ffn_down_exps, r.su_down, r.sv_down);
+    return true;
+  }
   if (!r.rotated)
     return true;
   if (!rocm::I4rExpertsSupported(c.hidden_size, c.expert_ff)) {
@@ -355,7 +369,6 @@ bool TagI4rLayer(const Config& c, models::qwen4exp::LayerWeights& l,
              std::to_string(c.expert_ff);
     return false;
   }
-  const std::uint32_t used = c.num_experts_used;
   l.ffn_gate_exps.format_state =
       &states.emplace_back(r.su_experts, r.sv_gate, used);
   l.ffn_up_exps.format_state =
@@ -370,13 +383,21 @@ std::unique_ptr<WeightSource> WithI4rExperts(
   return std::make_unique<I4rWeightSource>(std::move(inner));
 }
 
+ExpertSlabs ExpertSlabsOf(const TensorRef& t) {
+  if (t.type == ::gufo::core::GgmlType::kI4R7S)
+    return {t.shard, t.file_offset, t.SizeBytes()};
+  if (t.converted && t.format_state != nullptr)
+    return {t.converted->region, t.converted->offset, t.converted->data.size()};
+  return {};
+}
+
 bool I4rExpertsStreamable(const ModelWeights& weights) {
   if (weights.layers.empty())
     return false;
   for (const auto& l : weights.layers) {
     for (const TensorRef* t :
          {&l.ffn_gate_exps, &l.ffn_up_exps, &l.ffn_down_exps}) {
-      if (t->type != ::gufo::core::GgmlType::kI4R7S)
+      if (ExpertSlabsOf(*t).bytes == 0)
         return false;
     }
   }
@@ -457,15 +478,17 @@ bool TagI4rExperts(ModelWeights& weights, std::deque<I4rExperts>& states,
 Tensor UploadI4rExperts(const TensorRef& t, UploadContext& upload) {
   auto& s = *static_cast<I4rExperts*>(const_cast<void*>(t.format_state));
   const std::size_t blocks = t.experts * t.rows * (t.cols / 128);
+  const ExpertSlabs slabs = ExpertSlabsOf(t);
+  const std::size_t bytes = slabs.bytes != 0 ? slabs.bytes : blocks * 66;
   void* data = nullptr;
   void* in = nullptr;
   void* out = nullptr;
-  if (s.streamed && t.type != core::GgmlType::kI4R7S) {
+  if (s.streamed && slabs.bytes == 0) {
     upload.Fail("streamed experts must be I4R7S (tools/i4r128/to_i4r7s.py)");
     return {};
   }
   // Streamed experts stay in their files: only the sign vectors upload.
-  if (!(s.streamed || upload.Allocate(&data, blocks * 66)) ||
+  if (!(s.streamed || upload.Allocate(&data, bytes)) ||
       !upload.Allocate(&in, s.in_signs.cols * 2) ||
       !upload.Allocate(&out, s.out_signs.cols * 2)) {
     upload.Fail("I4R128 expert allocation failed");
@@ -481,10 +504,10 @@ Tensor UploadI4rExperts(const TensorRef& t, UploadContext& upload) {
   bool ok = false;
   if (s.streamed) {
     ok = signs;
-  } else if (t.type == core::GgmlType::kI4R7S) {
+  } else if (slabs.bytes != 0) {
     // Already per-expert slabs: copied as they are.
     ok = signs &&
-         upload.CopyFromRegion(t.shard, t.file_offset, blocks * 66, data);
+         upload.CopyFromRegion(slabs.shard, slabs.file_offset, bytes, data);
   } else {
     // I4R128: blocks become per-expert slabs on the device, from a staged
     // copy.

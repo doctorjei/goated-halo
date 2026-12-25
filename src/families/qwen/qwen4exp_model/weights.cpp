@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "src/families/qwen/config/hadamard_metadata.hpp"
+#include "src/runtime/quant/goat_format.hpp"
 #include "src/runtime/quant/ht4_store.hpp"
 #include "src/runtime/quant/i4r_rotation.hpp"
 #include "src/runtime/quant/rotation_metadata.hpp"
@@ -205,6 +206,37 @@ struct Binder {
     return t;
   }
 
+  /// Binds the sign vectors of Goat experts when the kernels can run them as
+  /// stored: gate and up in one format, with shared input signs. Others are
+  /// converted.
+  void BindGoatRotation(const std::string& p, std::uint64_t hidden,
+                        std::uint64_t ff, LayerWeights& l) {
+    const std::uint32_t gate_group = GoatGroupOf(l.ffn_gate_exps);
+    if (gate_group == 0 || GoatGroupOf(l.ffn_up_exps) != gate_group ||
+        GoatGroupOf(l.ffn_down_exps) == 0)
+      return;
+    const auto* gate = Rotation128(p + "ffn_gate_exps.weight", "Goat");
+    const auto* up = Rotation128(p + "ffn_up_exps.weight", "Goat");
+    const auto* down = Rotation128(p + "ffn_down_exps.weight", "Goat");
+    if (gate == nullptr || up == nullptr || down == nullptr ||
+        gate->input.signs != up->input.signs)
+      return;
+    BindSigns(*gate, *up, *down, hidden, ff, l);
+    l.rotation.goat = ok;
+  }
+
+  void BindSigns(const quant::RotationRecord& gate,
+                 const quant::RotationRecord& up,
+                 const quant::RotationRecord& down, std::uint64_t hidden,
+                 std::uint64_t ff, LayerWeights& l) {
+    const auto f16 = {GgmlType::kF16};
+    l.rotation.su_experts = Get(gate.input.signs, hidden, 1, 1, f16);
+    l.rotation.sv_gate = Get(gate.output.signs, ff, 1, 1, f16);
+    l.rotation.sv_up = Get(up.output.signs, ff, 1, 1, f16);
+    l.rotation.su_down = Get(down.input.signs, ff, 1, 1, f16);
+    l.rotation.sv_down = Get(down.output.signs, hidden, 1, 1, f16);
+  }
+
   /// Binds the sign vectors of layer `il` when its experts are I4R128.
   void BindRotation(std::uint32_t il, std::uint64_t hidden, std::uint64_t ff,
                     LayerWeights& l) {
@@ -213,9 +245,9 @@ struct Binder {
     };
     const int rotated = i4r(l.ffn_gate_exps.type) + i4r(l.ffn_up_exps.type) +
                         i4r(l.ffn_down_exps.type);
-    if (rotated == 0)
-      return;
     const std::string p = "blk." + std::to_string(il) + ".";
+    if (rotated == 0)
+      return BindGoatRotation(p, hidden, ff, l);
     if (rotated != 3 || l.ffn_up_exps.type != l.ffn_gate_exps.type ||
         l.ffn_down_exps.type != l.ffn_gate_exps.type)
       return Fail(p + "ffn_*_exps mix I4R128 or I4R7S with other formats");
@@ -228,12 +260,7 @@ struct Binder {
     if (gate->input.signs != up->input.signs)
       return Fail(p + "ffn_gate_exps and " + p +
                   "ffn_up_exps must share their input signs");
-    const auto f16 = {GgmlType::kF16};
-    l.rotation.su_experts = Get(gate->input.signs, hidden, 1, 1, f16);
-    l.rotation.sv_gate = Get(gate->output.signs, ff, 1, 1, f16);
-    l.rotation.sv_up = Get(up->output.signs, ff, 1, 1, f16);
-    l.rotation.su_down = Get(down->input.signs, ff, 1, 1, f16);
-    l.rotation.sv_down = Get(down->output.signs, hidden, 1, 1, f16);
+    BindSigns(*gate, *up, *down, hidden, ff, l);
     l.rotation.rotated = ok;
   }
 
@@ -639,6 +666,10 @@ std::unique_ptr<NgramTable> OpenPleTable(
                           t.rows, w.config.ple_head_dim, t.type, error_msg);
 }
 
+std::uint32_t GoatGroupOf(const TensorRef& t) noexcept {
+  return t.converted ? quant::GoatGroup(t.converted->format->id) : 0;
+}
+
 TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0, std::uint64_t n,
                     std::deque<EncodedDense>* states) {
   constexpr std::uint64_t kHt4Band = 128;
@@ -778,8 +809,11 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
 
 bool HasEncodedWeights(const ModelWeights& w, const MtpWeights* mtp) noexcept {
   return std::any_of(w.layers.begin(), w.layers.end(),
-                     [](const auto& l) { return l.rotation.rotated; }) ||
-         (mtp != nullptr && mtp->block.rotation.rotated) ||
+                     [](const auto& l) {
+                       return l.rotation.rotated || l.rotation.goat;
+                     }) ||
+         (mtp != nullptr &&
+          (mtp->block.rotation.rotated || mtp->block.rotation.goat)) ||
          (w.encoded_dense != nullptr && !w.encoded_dense->empty());
 }
 

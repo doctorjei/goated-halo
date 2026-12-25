@@ -61,6 +61,10 @@ struct I4rExpertArgs {
   const std::uint8_t* const* gate_table{nullptr};
   const std::uint8_t* const* up_table{nullptr};
   const std::uint8_t* const* down_table{nullptr};
+  /// Goat experts (goat_format.hpp): the weights per group of gate and up, and
+  /// of down, whose slabs are then Goat's. 0: I4R7S.
+  std::uint32_t gate_group{0};
+  std::uint32_t down_group{0};
 };
 
 /// Batches wider than verify take the prompt-pass kernels.
@@ -80,6 +84,8 @@ struct I4rExpertArgs {
 
 /// Whether the kernels are built for this hidden size and expert width.
 [[nodiscard]] bool I4rExpertsSupported(std::uint32_t hidden, std::uint32_t ff);
+/// The same for Goat experts.
+[[nodiscard]] bool GoatExpertsSupported(std::uint32_t hidden, std::uint32_t ff);
 /// Leaves the down input of every slot in gate_part.
 [[nodiscard]] bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream);
 /// Reads gate_part and shared_out; writes out.

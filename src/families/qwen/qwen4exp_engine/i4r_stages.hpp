@@ -21,6 +21,7 @@ struct I4rExperts {
   TensorRef in_signs;
   TensorRef out_signs;
   std::uint32_t used{0};
+  std::uint32_t group{0};    ///< Goat: weights per group; 0: I4R.
   const void* in{nullptr};   ///< device f16 [cols]
   const void* out{nullptr};  ///< device f16 [rows]
   /// A trunk layer's experts read from their files through `stream` (set by
@@ -43,7 +44,15 @@ Tensor UploadI4rExperts(const TensorRef& tensor, UploadContext& upload);
 /// UploadI4rExperts; everything else is forwarded.
 std::unique_ptr<WeightSource> WithI4rExperts(
     std::unique_ptr<WeightSource> inner);
-/// Whether every trunk layer's routed experts are I4R7S, which can stream.
+/// The file bytes of expert tensor `t` when they are one slab per expert, as
+/// the kernels read them (I4R7S, or Goat run as stored); else bytes is 0.
+struct ExpertSlabs {
+  std::uint32_t shard{0};
+  std::uint64_t file_offset{0};
+  std::size_t bytes{0};
+};
+[[nodiscard]] ExpertSlabs ExpertSlabsOf(const TensorRef& t);
+/// Whether every trunk layer's routed experts are slabs, which can stream.
 bool I4rExpertsStreamable(const ModelWeights& weights);
 /// Whether the trunk's experts must stream for the model to fit: they are
 /// I4R7S, and the model's files (the separate MTP file with `mtp`, the
