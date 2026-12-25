@@ -13,6 +13,7 @@
 // over each part's f16 decode), and every output row independent of its
 // batch position and of the batch width.
 
+#include <gufo/tensor_codec.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -127,8 +128,13 @@ Mat MakeMat(int rows, int cols, std::mt19937& rng, bool corrupt = false,
       !(bits == 4
             ? gufo::quant::DecodeHt4(m.codes.data(), cols, rows, su.data(),
                                      sv.data(), m.w.data(), &err)
-            : gufo::quant::DecodeExl3(m.codes.data(), bits, cols, rows,
-                                      su.data(), sv.data(), m.w.data()))) {
+            : gufo_exl3_decode({.bits = static_cast<std::size_t>(bits),
+                                .rows = static_cast<std::size_t>(rows),
+                                .cols = static_cast<std::size_t>(cols)},
+                               m.codes.data(),
+                               reinterpret_cast<const std::uint8_t*>(su.data()),
+                               reinterpret_cast<const std::uint8_t*>(sv.data()),
+                               m.w.data()) == GUFO_TENSOR_CODEC_OK)) {
     std::printf("CPU decode failed: %s\n", err.c_str());
     std::exit(2);
   }

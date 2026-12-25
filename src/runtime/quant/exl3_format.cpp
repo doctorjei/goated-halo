@@ -1,11 +1,12 @@
 #include "src/runtime/quant/exl3_format.hpp"
 
+#include <gufo/tensor_codec.h>
+
 #include <bit>
 #include <cstddef>
 #include <cstring>
 #include <vector>
 
-#include "src/runtime/quant/ht4_store.hpp"
 #include "src/runtime/quant/i4r_rotation.hpp"
 #include "src/runtime/quant/rotation_metadata.hpp"
 #include "src/runtime/quant/tensor_format.hpp"
@@ -17,13 +18,12 @@ constexpr unsigned kBits = 5;
 
 bool Decode(const TensorFormatMatrix& m, std::uint64_t first_row,
             std::uint64_t rows, float* out) noexcept {
-  if (m.sides.size() != 2 || m.sides[0].size() != 2 * m.cols ||
-      m.sides[1].size() != 2 * m.rows || first_row != 0 || rows != m.rows)
+  if (first_row != 0 || rows != m.rows || m.sides.size() != 2 ||
+      m.sides[0].size() != 2 * m.cols || m.sides[1].size() != 2 * rows)
     return false;
-  return DecodeExl3(m.data, kBits, m.cols, m.rows,
-                    reinterpret_cast<const std::uint16_t*>(m.sides[0].data()),
-                    reinterpret_cast<const std::uint16_t*>(m.sides[1].data()),
-                    out);
+  return gufo_exl3_decode({.bits = kBits, .rows = rows, .cols = m.cols}, m.data,
+                          m.sides[0].data(), m.sides[1].data(),
+                          out) == GUFO_TENSOR_CODEC_OK;
 }
 
 float Walsh(std::size_t i, std::size_t j) {
