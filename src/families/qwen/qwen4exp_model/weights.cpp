@@ -10,6 +10,7 @@
 #include "src/runtime/quant/goat_format.hpp"
 #include "src/runtime/quant/ht4_store.hpp"
 #include "src/runtime/quant/i4r_rotation.hpp"
+#include "src/runtime/quant/nvfp4_format.hpp"
 #include "src/runtime/quant/rotation_metadata.hpp"
 
 namespace gufo::models::qwen4exp {
@@ -765,6 +766,7 @@ std::size_t TensorRef::RowBytes() const noexcept {
 void RegisterWeightFormats() {
   quant::RegisterGoatFormats();
   quant::RegisterExl3Format();
+  quant::RegisterNvfp4Format();
 }
 
 bool HasHadamardMetadata(const core::GgufReader& reader) {

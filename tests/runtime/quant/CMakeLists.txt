@@ -28,6 +28,11 @@ gufo_add_test(exl3_format_test
   LIBS gufo_core
   LABELS cpu core quant)
 
+gufo_add_test(nvfp4_format_test
+  SOURCES nvfp4_format_test.cpp
+  LIBS gufo_core
+  LABELS cpu core quant)
+
 gufo_add_test(rotation_metadata_test
   SOURCES rotation_metadata_test.cpp
   LIBS gufo_core
