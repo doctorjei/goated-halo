@@ -10,7 +10,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/ht_dense.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
-#include "src/runtime/quant/exl3_format.hpp"
+#include "src/runtime/quant/tensor_format.hpp"
 
 namespace gufo::ext::qwen::qwen4exp {
 
@@ -64,10 +64,6 @@ std::size_t Align(std::size_t bytes) {
 // these rows as they read an uploaded Q8_0 matrix.
 constexpr std::size_t kQ8Tail = 4096;
 
-bool IsHt4(const Tensor& t) {
-  return t.format_state() != nullptr && State(t).type == core::GgmlType::kHT4;
-}
-
 // The stacked mixer inputs whose parts Q8Rows may decode together.
 constexpr TensorId kSsmInput[] = {TensorId::kSsmQkv, TensorId::kSsmGate};
 constexpr TensorId kAttnInput[] = {TensorId::kAttnQ, TensorId::kAttnK,
@@ -80,8 +76,10 @@ Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
   void* data = nullptr;
   void* su = nullptr;
   void* sv = nullptr;
-  const std::size_t row_bytes = t.cols * s.bits / 8;
-  const std::size_t bytes = t.rows * row_bytes;
+  const std::size_t bytes =
+      t.converted ? quant::TensorFormatBytes(*t.converted->format,
+                                             t.rows * t.cols, t.cols)
+                  : t.SizeBytes();
   if (!upload.Allocate(&data, bytes) ||
       !upload.Allocate(&su, t.cols * sizeof(float)) ||
       !upload.Allocate(&sv, t.rows * sizeof(float))) {
@@ -92,12 +90,15 @@ Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
     return {};
   bool copied = false;
   if (t.converted != nullptr) {
-    // EXL3 comes as a tensor the format provider would convert. Its tiles are
-    // put in the kernels' order on the way.
+    // A registered format comes as a tensor its provider would convert.
     std::vector<std::uint8_t> tiles(bytes);
-    quant::Exl3TilesByBand(t.converted->data.data(), s.bits, t.cols,
-                           t.converted->rows, t.converted_row, t.rows,
-                           tiles.data());
+    if (!rocm::HtArrangeRows(s.format, t.converted->data.data(), t.cols,
+                             t.converted->rows, t.converted_row, t.rows,
+                             tiles.data())) {
+      upload.Fail("no projection kernels for the format of " +
+                  std::string(t.name));
+      return {};
+    }
     copied = hipMemcpy(data, tiles.data(), bytes, hipMemcpyHostToDevice) ==
              hipSuccess;
   } else {
@@ -141,13 +142,14 @@ std::size_t HtProjections::ScratchBytes(const Limits& limits) {
     }
     partials = std::max(partials, p);
     counters = std::max(counters, c);
-    // A mixer input whose parts are all HT4 of one width, stacked.
+    // A mixer input whose parts are all encoded, of one width, stacked.
     const auto stack = [&](std::span<const TensorId> ids) {
       std::size_t rows = 0;
       const Tensor first = l.tensor(ids[0]);
       for (const TensorId id : ids) {
         const Tensor t = l.tensor(id);
-        if (t.empty() || !IsHt4(t) || t.cols() != first.cols())
+        if (t.empty() || t.format_state() == nullptr ||
+            t.cols() != first.cols())
           return;
         rows += t.rows();
       }
@@ -204,8 +206,8 @@ bool HtProjections::HasQ8Rows(std::span<const Tensor> parts,
   const std::uint32_t cols = parts[0].cols();
   std::size_t elems = 0;
   for (const Tensor& t : parts) {
-    if (t.empty() || !IsHt4(t) || t.experts() != 1 || t.cols() != cols ||
-        t.rows() % 128 != 0 || cols % 128 != 0)
+    if (t.empty() || t.format_state() == nullptr || t.experts() != 1 ||
+        t.cols() != cols || t.rows() % 128 != 0 || cols % 128 != 0)
       return false;
     elems += std::size_t{t.rows()} * cols;
   }
@@ -229,10 +231,11 @@ const void* HtProjections::Q8Rows(const StageContext& ctx,
   const std::uint32_t cols = parts[0].cols();
   std::size_t offset = 0;
   for (const Tensor& t : parts) {
-    if (!rocm::HtDecodeRotatedQ8(
-            static_cast<const std::uint8_t*>(t.data()), State(t).su_device,
-            State(t).sv_device, static_cast<int>(t.rows()),
-            static_cast<int>(cols), base + offset, ctx.stream, State(t).bits)) {
+    if (!rocm::HtDecodeRotatedQ8(static_cast<const std::uint8_t*>(t.data()),
+                                 State(t).su_device, State(t).sv_device,
+                                 static_cast<int>(t.rows()),
+                                 static_cast<int>(cols), base + offset,
+                                 ctx.stream, State(t).format)) {
       if (ctx.error != nullptr)
         *ctx.error = "HT4 decode to Q8_0 rows failed";
       return nullptr;
@@ -273,11 +276,11 @@ bool HtProjections::Narrow(const StageContext& ctx,
   const std::uint32_t cols = jobs[0].w.cols();
   std::size_t count = 0;
   for (std::size_t j0 = 0; j0 < jobs.size(); j0 += count) {
-    // One launch reads one bit width.
-    const unsigned bits = State(jobs[j0].w).bits;
+    // One launch reads one format.
+    const std::uint32_t format = State(jobs[j0].w).format;
     count = 1;
     while (count < std::size_t{rocm::kHtMaxGroup} && j0 + count < jobs.size() &&
-           State(jobs[j0 + count].w).bits == bits)
+           State(jobs[j0 + count].w).format == format)
       ++count;
     for (std::uint32_t r = 0; r < in.rows; r += rocm::kHtMaxTokens) {
       const std::uint32_t n = std::min(rocm::kHtMaxTokens, in.rows - r);
@@ -299,7 +302,7 @@ bool HtProjections::Narrow(const StageContext& ctx,
       }
       g.x = in.x + std::size_t{r} * cols;
       g.cols = static_cast<int>(cols);
-      g.bits = bits;
+      g.format = format;
       g.n_tokens = static_cast<int>(n);
       g.x_stride = static_cast<int>(cols);
       g.partials = partials_;
@@ -355,7 +358,7 @@ bool HtProjections::Wide(const StageContext& ctx,
             static_cast<const std::uint8_t*>(j.w.data()), State(j.w).su_device,
             State(j.w).sv_device, static_cast<int>(j.w.rows()),
             static_cast<int>(cols), w16_, static_cast<int>(cols), ctx.stream,
-            State(j.w).bits))
+            State(j.w).format))
       return fail("HT4 decode for a wide pass failed");
     for (std::uint32_t r0 = 0; r0 < in.rows; r0 += piece) {
       const std::uint32_t rows = std::min(piece, in.rows - r0);

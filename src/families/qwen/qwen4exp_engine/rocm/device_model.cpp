@@ -209,7 +209,7 @@ struct Uploader {
     // (Q8_0 GEMVs, WMMA experts, tiled projections) declines kI32.
     DeviceTensor device = FromTensor(d);
     device.type = core::GgmlType::kI32;
-    if (max_ht4_cols != nullptr && HtBitsOf(t) != 0 && t.experts == 1)
+    if (max_ht4_cols != nullptr && IsEncodedDense(t) && t.experts == 1)
       *max_ht4_cols = std::max<std::size_t>(*max_ht4_cols, t.cols);
     return device;
   }

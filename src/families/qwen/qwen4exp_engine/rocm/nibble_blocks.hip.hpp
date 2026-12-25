@@ -5,19 +5,16 @@
 
 #include <cstdint>
 
+#include "src/families/qwen/qwen4exp_engine/rocm/half2.hip.hpp"
+
 namespace gufo::models::qwen4exp::rocm {
 
 // Blocks of 128 four-bit codes in 64 bytes: byte b holds value b in its low
 // nibble and value 64 + b in its high one. A code c counts as c - 8. Four
 // lanes share a block, a quarter of 16 bytes each.
 
-typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
 typedef std::uint32_t u32x4 __attribute__((ext_vector_type(4)));
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
-
-__device__ __forceinline__ half2_t AsHalf2(std::uint32_t bits) {
-  return __builtin_bit_cast(half2_t, bits);
-}
 
 // Input value v goes to LDS at [x0, x2, x1, x3] within its group of four, so
 // each code pair of a word meets one aligned half2.

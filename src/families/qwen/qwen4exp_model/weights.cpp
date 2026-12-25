@@ -155,15 +155,15 @@ struct Binder {
   /// `format`, or null on failure.
   const EncodedDense* BindDenseState(const std::string& name,
                                      std::uint64_t cols, std::uint64_t rows,
-                                     std::string_view format, unsigned bits) {
+                                     std::string_view format,
+                                     std::uint32_t id) {
     const auto* rotation = Rotation128(name, format);
     if (rotation == nullptr)
       return nullptr;
     const auto f16 = {GgmlType::kF16};
-    EncodedDense r{.type = GgmlType::kHT4,
+    EncodedDense r{.format = id,
                    .su = Get(rotation->input.signs, cols, 1, 1, f16),
-                   .sv = Get(rotation->output.signs, rows, 1, 1, f16),
-                   .bits = bits};
+                   .sv = Get(rotation->output.signs, rows, 1, 1, f16)};
     if (!ok || encoded == nullptr)
       return nullptr;
     return &encoded->emplace_back(r);
@@ -340,8 +340,8 @@ struct Binder {
       }
       t = Converted(std::move(stored), name, info->name, types);
       if (ok && Lists(accepts.stored, format.id))
-        t.format_state = BindDenseState(name, cols, rows, format.name,
-                                        quant::FormatBits(format.id));
+        t.format_state =
+            BindDenseState(name, cols, rows, format.name, format.id);
       return t;
     }
     if (!format_error.empty()) {
@@ -398,7 +398,8 @@ struct Binder {
       return TensorRef{};
     }
     if (t.type == GgmlType::kHT4)
-      t.format_state = BindDenseState(name, cols, rows, "HT4", 4);
+      t.format_state = BindDenseState(name, cols, rows, "HT4",
+                                      static_cast<std::uint32_t>(t.type));
     return t;
   }
 
@@ -715,19 +716,16 @@ std::unique_ptr<NgramTable> OpenPleTable(
                           t.rows, w.config.ple_head_dim, t.type, error_msg);
 }
 
-unsigned HtBitsOf(const TensorRef& t) noexcept {
-  if (t.type == GgmlType::kHT4)
-    return 4;
-  if (t.format_state == nullptr || !t.converted ||
-      !Lists(kProjectionFormats, t.converted->format->id))
-    return 0;
-  return quant::FormatBits(t.converted->format->id);
+bool IsEncodedDense(const TensorRef& t) noexcept {
+  return t.type == GgmlType::kHT4 ||
+         (t.format_state != nullptr && t.converted &&
+          Lists(kProjectionFormats, t.converted->format->id));
 }
 
 TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0, std::uint64_t n,
                     std::deque<EncodedDense>* states) {
   constexpr std::uint64_t kHt4Band = 128;
-  const bool ht = HtBitsOf(whole) != 0;
+  const bool ht = IsEncodedDense(whole);
   // An I4R7S tensor keeps all scales after all codes: rows aren't contiguous.
   if (whole.experts != 1 || whole.type == GgmlType::kI4R7S ||
       row0 > whole.rows || n > whole.rows - row0 ||

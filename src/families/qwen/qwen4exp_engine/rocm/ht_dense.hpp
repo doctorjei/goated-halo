@@ -1,9 +1,9 @@
 #ifndef GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_HT_DENSE_HPP_
 #define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_HT_DENSE_HPP_
 
-// Projections of ht weights of 4 or 5 bits (GgmlType::kHT4, src/runtime/quant/
-// ht4_store.hpp), read in place: W = diag(sv) Hn M Hn diag(su), with M the
-// trellis-coded numbers.
+// Projections of trellis-coded weights (the formats listed in
+// projection_formats.hip.hpp: HT4, src/runtime/quant/ht4_store.hpp, and EXL3),
+// read in place: W = diag(sv) Hn M Hn diag(su), with M the coded numbers.
 //
 // Decode and verify passes (up to 8 token rows a launch) take HtDenseGroup:
 // one launch for up to four matrices that read the same input, the input
@@ -47,13 +47,21 @@ struct HtGroupArgs {
   unsigned* counters;            ///< zeroed; each use resets them
   std::size_t partial_capacity;  ///< floats available at partials
   std::size_t counter_capacity;  ///< counters available
-  unsigned bits{4};              ///< per value of every matrix: 4 or 5
+  std::uint32_t format;          ///< GGUF tensor type of every matrix
 };
 
 /// y_i = W_i x for every matrix of the group, in one launch. False on a bad
-/// shape or too little scratch. Each matrix shape has one split plan at every
-/// token count, so a verify batch gives bit for bit the single-token results.
+/// shape, a format without kernels or too little scratch. Each matrix shape has
+/// one split plan at every token count, so a verify batch gives bit for bit the
+/// single-token results.
 bool HtDenseGroup(const HtGroupArgs& args, hipStream_t stream);
+
+/// Copies rows [first_row, first_row + rows), whole groups of 128, of a stored
+/// matrix of `matrix_rows` x `cols` in the order the kernels read. False for a
+/// format without kernels.
+bool HtArrangeRows(std::uint32_t format, const std::uint8_t* stored,
+                   std::size_t cols, std::size_t matrix_rows,
+                   std::size_t first_row, std::size_t rows, std::uint8_t* out);
 
 /// Scratch one matrix of `rows` x `cols` needs in a group.
 std::size_t HtDensePartialFloats(int rows, int cols);
@@ -66,7 +74,7 @@ inline std::size_t HtDenseCounters(int rows) {
 /// 128 block.
 bool HtDecodeRotatedF16(const std::uint8_t* codes, const float* su,
                         const float* sv, int rows, int cols, void* out, int ld,
-                        hipStream_t stream, unsigned bits = 4);
+                        hipStream_t stream, std::uint32_t format);
 
 /// Bytes of a Q8_0 block (GGUF block_q8_0: f16 scale, 32 int8 codes).
 inline constexpr std::size_t kHtQ8BlockBytes = 34;
@@ -80,7 +88,7 @@ inline constexpr std::size_t HtQ8Bytes(std::size_t rows, std::size_t cols) {
 /// included). One workgroup per 128 x 128 block.
 bool HtDecodeRotatedQ8(const std::uint8_t* codes, const float* su,
                        const float* sv, int rows, int cols, void* out,
-                       hipStream_t stream, unsigned bits = 4);
+                       hipStream_t stream, std::uint32_t format);
 
 /// The row stride (f16 values) of a wide pass's input rows for an m x k
 /// matrix: the output projections' 12 KiB rows are padded from 1,024 rows,

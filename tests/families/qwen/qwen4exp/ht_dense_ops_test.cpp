@@ -28,7 +28,8 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/ht_dense.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
-#include "src/runtime/quant/exl3_format.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/runtime/quant/format_ids.hpp"
 #include "src/runtime/quant/ht4_store.hpp"
 
 namespace rocm = gufo::models::qwen4exp::rocm;
@@ -90,6 +91,10 @@ struct Mat {
   float* d_su{nullptr};
   float* d_sv{nullptr};
   unsigned bits{4};
+  [[nodiscard]] std::uint32_t Format() const {
+    return bits == 5 ? gufo::quant::kExl3b5
+                     : static_cast<std::uint32_t>(gufo::core::GgmlType::kHT4);
+  }
 };
 
 Mat MakeMat(int rows, int cols, std::mt19937& rng, bool corrupt = false,
@@ -137,8 +142,8 @@ Mat MakeMat(int rows, int cols, std::mt19937& rng, bool corrupt = false,
     const auto stored = m.codes;
     const int half = rows / 256 * 128;
     for (const auto& [first, n] : {std::pair{0, half}, {half, rows - half}})
-      gufo::quant::Exl3TilesByBand(
-          stored.data(), bits, cols, rows, first, n,
+      rocm::HtArrangeRows(
+          m.Format(), stored.data(), cols, rows, first, n,
           m.codes.data() + std::size_t(first) * cols * bits / 8);
   }
   m.d_codes = Up(m.codes);
@@ -198,7 +203,7 @@ std::vector<std::vector<float>> Run(std::vector<Mat*> mats, const float* d_x,
       g.counters = s.counters;
       g.partial_capacity = s.floats;
       g.counter_capacity = s.words;
-      g.bits = mats[0]->bits;
+      g.format = mats[0]->Format();
       if (!rocm::HtDenseGroup(g, nullptr)) {
         std::printf("group launch refused\n");
         std::exit(2);
@@ -265,7 +270,7 @@ void* DecodeStacked(const std::vector<Mat*>& parts) {
     if (!rocm::HtDecodeRotatedF16(
             m->d_codes, m->d_su, m->d_sv, m->rows, cols,
             static_cast<std::uint8_t*>(d) + row0 * cols * 2, cols, nullptr,
-            m->bits)) {
+            m->Format())) {
       std::printf("stacked decode refused\n");
       std::exit(2);
     }
@@ -289,7 +294,7 @@ void* DecodeStackedQ8(const std::vector<Mat*>& parts) {
   for (const Mat* m : parts) {
     if (!rocm::HtDecodeRotatedQ8(m->d_codes, m->d_su, m->d_sv, m->rows, cols,
                                  static_cast<std::uint8_t*>(d) + offset,
-                                 nullptr, m->bits)) {
+                                 nullptr, m->Format())) {
       std::printf("stacked Q8_0 decode refused\n");
       std::exit(2);
     }
@@ -898,7 +903,7 @@ int main() {
     void* d = nullptr;
     HipOk(hipMalloc(&d, static_cast<std::size_t>(m.rows) * ld * 2));
     if (!rocm::HtDecodeRotatedF16(m.d_codes, m.d_su, m.d_sv, m.rows, m.cols, d,
-                                  ld, nullptr)) {
+                                  ld, nullptr, m.Format())) {
       std::printf("folded decode refused\n");
       std::exit(2);
     }

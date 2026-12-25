@@ -190,24 +190,24 @@ void RegisterWeightFormats();
 [[nodiscard]] bool HadamardFoldedOrUnreadable(const std::string& path,
                                               bool& unreadable);
 /// The format_state of a dense projection kept encoded for the stages: its
-/// storage type and, for HT4 (W = diag(sv) Hn M Hn diag(su)), its rotation,
-/// whose device copies (f32) are set when the tensor is uploaded.
+/// GGUF tensor type (HT4, or one of kProjectionFormats) and its rotation
+/// (W = diag(sv) Hn M Hn diag(su)), whose device copies (f32) are set when the
+/// tensor is uploaded.
 struct EncodedDense {
-  core::GgmlType type{core::GgmlType::kHT4};
+  std::uint32_t format{static_cast<std::uint32_t>(core::GgmlType::kHT4)};
   TensorRef su;  ///< f16 [cols]
   TensorRef sv;  ///< f16 [rows]
   const float* su_device{nullptr};
   const float* sv_device{nullptr};
-  unsigned bits{4};  ///< Per value.
 };
 
 /// The registered formats the projections the stages run take as stored. The
 /// other registered formats are converted there.
 inline constexpr std::uint32_t kProjectionFormats[] = {quant::kExl3b5};
 
-/// Bits per value of a projection kept in place for the stages (4 for HT4, else
-/// those of its kProjectionFormats format), or zero for another tensor.
-[[nodiscard]] unsigned HtBitsOf(const TensorRef& t) noexcept;
+/// Whether `t` is a projection kept in place for the stages: HT4, or in one of
+/// kProjectionFormats.
+[[nodiscard]] bool IsEncodedDense(const TensorRef& t) noexcept;
 
 /// Rows [row0, row0 + n) of the two-dimensional tensor `whole`, as a view of
 /// its payload. Rows are independent blocks in every format but HT4, which

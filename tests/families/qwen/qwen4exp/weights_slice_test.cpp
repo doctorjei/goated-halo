@@ -72,8 +72,8 @@ void TestHt4() {
   const auto su = RandomHalves(kCols, rng);
   const auto sv = RandomHalves(kRows, rng);
   std::deque<q::EncodedDense> states;
-  const q::EncodedDense& whole_state = states.emplace_back(q::EncodedDense{
-      .type = GgmlType::kHT4, .su = Vector(su), .sv = Vector(sv)});
+  const q::EncodedDense& whole_state =
+      states.emplace_back(q::EncodedDense{.su = Vector(su), .sv = Vector(sv)});
   const q::TensorRef whole{.data = payload.data(),
                            .type = GgmlType::kHT4,
                            .cols = kCols,
@@ -113,8 +113,7 @@ void TestHt4() {
 
   // The tail bound on its own (as a separate tensor with its own vectors).
   const std::vector<std::uint16_t> sv_tail(sv.begin() + 128, sv.end());
-  const q::EncodedDense apart_state{
-      .type = GgmlType::kHT4, .su = Vector(su), .sv = Vector(sv_tail)};
+  const q::EncodedDense apart_state{.su = Vector(su), .sv = Vector(sv_tail)};
   const q::TensorRef apart{.data = payload.data() + 128 * kCols / 2,
                            .type = GgmlType::kHT4,
                            .cols = kCols,
