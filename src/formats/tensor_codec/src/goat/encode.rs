@@ -1,7 +1,7 @@
 use super::{MASTER, Shape};
-use crate::Error;
 use crate::hadamard::BLOCK;
 use crate::half::{round_to_half, to_half};
+use crate::{Error, zeros};
 
 /// The largest gain and offset.
 const STEPS: f32 = 63.0;
@@ -41,7 +41,7 @@ pub fn encode(
     {
         return Err(Error::Values);
     }
-    let mut errors = zeros(rows * group)?;
+    let mut errors = zeros::<f32>(rows * group)?;
     // Per row, the masters and the fit of the first group they cover.
     let mut masters = Vec::new();
     masters.try_reserve_exact(rows).map_err(|_| Error::Memory)?;
@@ -101,13 +101,6 @@ pub fn encode(
         }
     }
     Ok(())
-}
-
-fn zeros(count: usize) -> Result<Vec<f32>, Error> {
-    let mut values = Vec::new();
-    values.try_reserve_exact(count).map_err(|_| Error::Memory)?;
-    values.resize(count, 0.0);
-    Ok(values)
 }
 
 /// Subtracts the `errors` of a group, times the ends of its rows of factors,

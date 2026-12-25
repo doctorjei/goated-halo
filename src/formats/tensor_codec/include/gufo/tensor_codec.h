@@ -20,6 +20,8 @@ typedef enum GufoTensorCodecStatus {
   GUFO_TENSOR_CODEC_MEMORY = 3,
   /* A caller bug (null pointer) or a codec bug. */
   GUFO_TENSOR_CODEC_INTERNAL = 4,
+  /* The caller's tile search failed. */
+  GUFO_TENSOR_CODEC_SEARCH = 5,
 } GufoTensorCodecStatus;
 
 /* A matrix of `rows` rows of `cols` weights, both multiples of 128, in a Goat
@@ -61,6 +63,34 @@ typedef struct GufoExl3Shape {
 GufoTensorCodecStatus gufo_exl3_decode(GufoExl3Shape shape, const uint8_t* data,
                                        const uint8_t* input_signs,
                                        const uint8_t* output_signs, float* out);
+
+/* Writes, for each of `tiles` tiles of 256 targets, the 256 trellis states
+   whose values are nearest, joined in a circle; returns nonzero for a failure.
+   For encoding with the search on a GPU. */
+typedef int (*GufoExl3SearchFn)(void* context, size_t bits,
+                                const float* targets, size_t tiles,
+                                uint16_t* states);
+
+typedef struct GufoExl3Options {
+  /* Picks the random signs. */
+  uint64_t seed;
+  /* Added to the diagonal of the moments, as a fraction of its mean. */
+  float damp;
+  size_t threads;
+  /* Null: searches on the CPU. */
+  GufoExl3SearchFn search;
+  void* context;
+} GufoExl3Options;
+
+/* Encodes rows * cols weights into the three buffers gufo_exl3_decode reads
+   (initialized). moments is the cols * cols matrix of the inputs' second
+   moments. */
+GufoTensorCodecStatus gufo_exl3_encode(GufoExl3Shape shape,
+                                       GufoExl3Options options,
+                                       const float* weights,
+                                       const float* moments, uint8_t* data,
+                                       uint8_t* input_signs,
+                                       uint8_t* output_signs);
 
 /* Decodes blocks of 36 bytes to 64 weights each (out: initialized). */
 GufoTensorCodecStatus gufo_nvfp4_decode(const uint8_t* data, size_t blocks,

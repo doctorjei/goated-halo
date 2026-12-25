@@ -10,8 +10,11 @@ pub mod goat;
 mod hadamard;
 mod half;
 pub mod nvfp4;
+mod parallel;
 pub mod q6_k;
 pub mod rotation;
+
+use std::ffi::{c_int, c_void};
 
 use gufo_ffi::{guard, guard_or, input, output};
 
@@ -24,6 +27,16 @@ pub enum Error {
     /// finite, not in its range or too large.
     Values,
     Memory,
+    /// The caller's tile search failed.
+    Search,
+}
+
+/// `count` zeros, or an error without memory for them.
+fn zeros<T: Clone + Default>(count: usize) -> Result<Vec<T>, Error> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(count).map_err(|_| Error::Memory)?;
+    values.resize(count, T::default());
+    Ok(values)
 }
 
 #[repr(C)]
@@ -34,6 +47,7 @@ pub enum GufoTensorCodecStatus {
     Values = 2,
     Memory = 3,
     Internal = 4,
+    Search = 5,
 }
 
 impl From<Result<(), Error>> for GufoTensorCodecStatus {
@@ -43,6 +57,7 @@ impl From<Result<(), Error>> for GufoTensorCodecStatus {
             Err(Error::Shape) => Self::Shape,
             Err(Error::Values) => Self::Values,
             Err(Error::Memory) => Self::Memory,
+            Err(Error::Search) => Self::Search,
         }
     }
 }
@@ -173,6 +188,81 @@ pub unsafe extern "C" fn gufo_exl3_decode(
         // SAFETY: the caller guarantees the output, apart from the inputs.
         let out = unsafe { output(out, shape.weights()) }?;
         Some(exl3::decode(shape, data, input_signs, output_signs, out).into())
+    })
+}
+
+/// Writes the states nearest the 256 targets of each tile; returns nonzero for
+/// a failure.
+pub type GufoExl3SearchFn = unsafe extern "C" fn(
+    context: *mut c_void,
+    bits: usize,
+    targets: *const f32,
+    tiles: usize,
+    states: *mut u16,
+) -> c_int;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GufoExl3Options {
+    pub seed: u64,
+    pub damp: f32,
+    pub threads: usize,
+    pub search: Option<GufoExl3SearchFn>,
+    pub context: *mut c_void,
+}
+
+/// Encodes a matrix; see `exl3::encode`.
+///
+/// # Safety
+/// For a shape `exl3::Shape::new` accepts, `weights` points to `rows * cols`
+/// and `moments` to `cols * cols` readable floats, and `data`, `input_signs`
+/// and `output_signs` to as many initialized, writable bytes as
+/// `gufo_exl3_decode` reads, which overlap nothing. `options.search` is null or
+/// accepts `options.context`, does not unwind and keeps to its buffers.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gufo_exl3_encode(
+    shape: GufoExl3Shape,
+    options: GufoExl3Options,
+    weights: *const f32,
+    moments: *const f32,
+    data: *mut u8,
+    input_signs: *mut u8,
+    output_signs: *mut u8,
+) -> GufoTensorCodecStatus {
+    guard_or(GufoTensorCodecStatus::Internal, || {
+        let factor = shape.cols.checked_mul(shape.cols);
+        let checked = exl3::Shape::new(shape.bits, shape.rows, shape.cols);
+        let (Some(shape), Some(factor)) = (checked, factor) else {
+            return Some(GufoTensorCodecStatus::Shape);
+        };
+        // SAFETY: the caller guarantees both inputs at these lengths.
+        let (weights, moments) =
+            unsafe { (input(weights, shape.weights())?, input(moments, factor)?) };
+        // SAFETY: the caller guarantees the outputs, apart from all else.
+        let out = unsafe {
+            exl3::Encoded {
+                data: output(data, shape.bytes())?,
+                input_signs: output(input_signs, 2 * shape.cols())?,
+                output_signs: output(output_signs, 2 * shape.rows())?,
+            }
+        };
+        let mut search = options.search.map(|search| {
+            move |targets: &[f32], states: &mut [u16]| {
+                let (tiles, states) = (targets.len() / 256, states.as_mut_ptr());
+                // SAFETY: both buffers hold `tiles` tiles of 256 values.
+                unsafe {
+                    search(options.context, shape.bits(), targets.as_ptr(), tiles, states) == 0
+                }
+            }
+        });
+        let options = exl3::Options {
+            seed: options.seed,
+            damp: options.damp,
+            threads: options.threads,
+            search: search.as_mut().map(|search| search as exl3::TileSearch),
+        };
+        Some(exl3::encode(shape, weights, moments, options, out).into())
     })
 }
 
