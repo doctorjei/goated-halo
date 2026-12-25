@@ -23,19 +23,6 @@ float HalfAt(const std::uint8_t* halves, std::size_t i) noexcept {
   return Fp16ToFloat(half);
 }
 
-/// The input and output signs of a tensor rotated in blocks of 128.
-std::vector<std::string> Signs(const core::GgufReader& file,
-                               const core::GgufTensorInfo& tensor) {
-  const auto records = ReadRotationMetadata(file);
-  if (!records)
-    return {};
-  const auto record = records->find(tensor.name);
-  if (record == records->end() || record->second.input.block != kI4rBlock ||
-      record->second.output.block != kI4rBlock)
-    return {};
-  return {record->second.input.signs, record->second.output.signs};
-}
-
 template<std::size_t kGroup>
 bool Decode(const TensorFormatMatrix& m, std::uint64_t first_row,
             std::uint64_t rows, float* out) noexcept {
@@ -167,7 +154,7 @@ void Register(std::uint32_t id, const char* name) {
                         .block_cols = kMasterWeights,
                         .block_bytes = 132 + kMasterWeights / kGroup * 3 / 2,
                         .row_group = 0,
-                        .sides = Signs,
+                        .sides = Rotation128Signs,
                         .decode = Decode<kGroup>,
                         .golden = {Golden(kGroup)}});
 }

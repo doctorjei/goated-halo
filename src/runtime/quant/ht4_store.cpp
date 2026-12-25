@@ -46,14 +46,14 @@ const std::array<float, 65536>& Codebook() noexcept {
   return table;
 }
 
-/// One 128-row band of an ht tensor into true weights (STORAGE.md "Tiles",
-/// "The 128-point rotation"); `out` holds the band's 128 rows of `cols`.
-void DecodeHtBand(const std::uint8_t* payload, std::size_t cols,
+/// One 128-row band of an ht tensor of `bits` a value into true weights
+/// (STORAGE.md "Tiles", "The 128-point rotation"); `out` holds the band's 128
+/// rows of `cols`.
+void DecodeHtBand(const std::uint8_t* payload, unsigned bits, std::size_t cols,
                   std::size_t band, const std::uint16_t* su,
                   const std::uint16_t* sv, float* out, std::vector<float>& m) {
-  constexpr unsigned kBits = 4;
   const std::size_t k = cols;
-  const std::size_t tile_bytes = 32u * kBits;
+  const std::size_t tile_bytes = 32u * bits;
   const std::size_t col_tiles = k / 16;
   m.assign(128 * k, 0.0F);
   const auto& cb = Codebook();
@@ -62,7 +62,7 @@ void DecodeHtBand(const std::uint8_t* payload, std::size_t cols,
     for (std::size_t rt = 0; rt < 8; ++rt) {
       const std::uint8_t* tile =
           payload + ((band * col_tiles + ct) * 8 + rt) * tile_bytes;
-      HtTileStates(tile, kBits, states);
+      HtTileStates(tile, bits, states);
       for (unsigned i = 0; i < 256; ++i) {
         const std::size_t tr = (i / 8) % 16;
         const std::size_t tc = 8 * (i / 128) + (i % 8);
@@ -143,8 +143,8 @@ bool Decode(const void* payload, std::uint64_t cols, std::uint64_t rows,
       thread_local std::vector<float> m;
       thread_local std::vector<float> rows_f;
       rows_f.resize(128 * k);
-      DecodeHtBand(static_cast<const std::uint8_t*>(payload), k, band, su, sv,
-                   rows_f.data(), m);
+      DecodeHtBand(static_cast<const std::uint8_t*>(payload), 4, k, band, su,
+                   sv, rows_f.data(), m);
       emit(band * 128, 128, rows_f.data());
     });
     return true;
@@ -202,7 +202,7 @@ void HtTileStates(const std::uint8_t* tile, unsigned b,
   // STORAGE.md "Trellis decode": one circular bitstream of 256 b bits, each
   // u32 word read from its most significant bit. The state of value i is bits
   // b(i+1)-16 .. b(i+1)-1; each value shifts in b new bits.
-  std::uint32_t words[32];
+  std::uint32_t words[40];
   std::memcpy(words, tile, 32U * b);
   const unsigned length = 256U * b;
   const auto bit = [&](unsigned n) noexcept -> std::uint32_t {
@@ -217,6 +217,24 @@ void HtTileStates(const std::uint8_t* tile, unsigned b,
     for (unsigned j = 0; j < b; ++j)
       s = (s << 1) | bit(b * i + j);
     states[i] = static_cast<std::uint16_t>(s & 0xFFFFU);
+  }
+}
+
+bool DecodeHtRows(const std::uint8_t* payload, unsigned b, std::uint64_t cols,
+                  std::uint64_t first_row, std::uint64_t rows,
+                  const std::uint16_t* su, const std::uint16_t* sv,
+                  float* out) noexcept {
+  if (b < 3 || b > 5 || cols == 0 || cols % 128 != 0 || first_row % 128 != 0 ||
+      rows % 128 != 0)
+    return false;
+  try {
+    thread_local std::vector<float> m;
+    for (std::uint64_t r = 0; r < rows; r += 128)
+      DecodeHtBand(payload, b, cols, (first_row + r) / 128, su, sv,
+                   out + r * cols, m);
+    return true;
+  } catch (...) {
+    return false;
   }
 }
 

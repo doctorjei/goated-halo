@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
 
@@ -64,6 +65,11 @@ using RotationRecords = std::map<std::string, RotationRecord, std::less<>>;
 /// `error`), never skipped.
 [[nodiscard]] std::optional<RotationRecords> ReadRotationMetadata(
     const core::GgufReader& reader, std::string* error = nullptr);
+
+/// The input and output signs of a tensor rotated in blocks of 128 on both
+/// sides (TensorFormat::sides); empty for another tensor.
+[[nodiscard]] std::vector<std::string> Rotation128Signs(
+    const core::GgufReader& file, const core::GgufTensorInfo& tensor);
 
 }  // namespace gufo::quant
 

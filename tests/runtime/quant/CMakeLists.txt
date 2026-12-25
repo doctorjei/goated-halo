@@ -23,6 +23,11 @@ gufo_add_test(ht4_store_test
   LIBS gufo_core
   LABELS cpu core quant)
 
+gufo_add_test(ht5_format_test
+  SOURCES ht5_format_test.cpp
+  LIBS gufo_core
+  LABELS cpu core quant)
+
 gufo_add_test(rotation_metadata_test
   SOURCES rotation_metadata_test.cpp
   LIBS gufo_core

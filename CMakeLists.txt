@@ -580,6 +580,7 @@ add_library(gufo_core STATIC
   src/runtime/quant/ggml_gemm.cpp
   src/runtime/quant/goat_format.cpp
   src/runtime/quant/ht4_store.cpp
+  src/runtime/quant/ht5_format.cpp
   src/runtime/quant/i4r_rotation.cpp
   src/runtime/quant/rotation_metadata.cpp
   src/runtime/quant/tensor_format.cpp
