@@ -22,13 +22,6 @@ namespace gufo::quant {
 void HtTileStates(const std::uint8_t* tile, unsigned b,
                   std::uint16_t* states) noexcept;
 
-/// Decodes an EXL3 matrix (exl3_format.hpp) of `b` bits per value, `rows`
-/// outputs by `cols` inputs, to row-major f32 on this thread. False for a shape
-/// EXL3 does not hold.
-bool DecodeExl3(const std::uint8_t* payload, unsigned b, std::uint64_t cols,
-                std::uint64_t rows, const std::uint16_t* su,
-                const std::uint16_t* sv, float* out) noexcept;
-
 /// Decodes a kHT4 tensor of `rows` rows of `cols` values into row-major f32
 /// (`out`) or f16 bits (`out16`), using up to `threads` threads (0: hardware
 /// concurrency). `su` (cols) and `sv` (rows) are f16 bits. Returns false with

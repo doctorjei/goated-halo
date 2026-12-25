@@ -4,11 +4,13 @@
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod exl3;
 pub mod goat;
 mod hadamard;
 mod half;
+pub mod nvfp4;
+pub mod q6_k;
 
-use goat::Shape;
 use gufo_ffi::{guard, guard_or, input, output};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,7 +18,8 @@ pub enum Error {
     /// The format does not hold a matrix of this shape, or a buffer has
     /// another size than the shape needs.
     Shape,
-    /// An input of the encoder is not finite, not in its range or too large.
+    /// Encoded bytes no encoder writes, or an input of the encoder that is not
+    /// finite, not in its range or too large.
     Values,
     Memory,
 }
@@ -51,8 +54,8 @@ pub struct GufoGoatShape {
 }
 
 impl GufoGoatShape {
-    fn checked(self) -> Option<Shape> {
-        Shape::new(self.group, self.rows, self.cols)
+    fn checked(self) -> Option<goat::Shape> {
+        goat::Shape::new(self.group, self.rows, self.cols)
     }
 }
 
@@ -126,6 +129,90 @@ pub unsafe extern "C" fn gufo_goat_encode(
         let (weights, out) =
             unsafe { (output(weights, shape.weights())?, output(out, shape.bytes())?) };
         Some(goat::encode(shape, weights, upper, importance, out).into())
+    })
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GufoExl3Shape {
+    pub bits: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// Decodes a matrix; see `exl3::decode`.
+///
+/// # Safety
+/// For a shape `exl3::Shape::new` accepts, `data` points to
+/// `rows * cols / 8 * bits` readable bytes, `input_signs` to `2 * cols`,
+/// `output_signs` to `2 * rows`, and `out` to `rows * cols` initialized,
+/// writable floats apart from them.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gufo_exl3_decode(
+    shape: GufoExl3Shape,
+    data: *const u8,
+    input_signs: *const u8,
+    output_signs: *const u8,
+    out: *mut f32,
+) -> GufoTensorCodecStatus {
+    guard_or(GufoTensorCodecStatus::Internal, || {
+        let Some(shape) = exl3::Shape::new(shape.bits, shape.rows, shape.cols) else {
+            return Some(GufoTensorCodecStatus::Shape);
+        };
+        // SAFETY: the caller guarantees the three inputs at these lengths.
+        let (data, input_signs, output_signs) = unsafe {
+            (
+                input(data, shape.bytes())?,
+                input(input_signs, 2 * shape.cols())?,
+                input(output_signs, 2 * shape.rows())?,
+            )
+        };
+        // SAFETY: the caller guarantees the output, apart from the inputs.
+        let out = unsafe { output(out, shape.weights()) }?;
+        Some(exl3::decode(shape, data, input_signs, output_signs, out).into())
+    })
+}
+
+/// Decodes `blocks` blocks of 36 bytes to 64 weights each; see
+/// `nvfp4::decode`.
+///
+/// # Safety
+/// `data` points to `36 * blocks` readable bytes and `out` to `64 * blocks`
+/// initialized, writable floats apart from them.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gufo_nvfp4_decode(
+    data: *const u8,
+    blocks: usize,
+    out: *mut f32,
+) -> GufoTensorCodecStatus {
+    // SAFETY: the caller upholds the contract above.
+    guard_or(GufoTensorCodecStatus::Internal, || unsafe {
+        let data = input(data, blocks.checked_mul(nvfp4::BYTES)?)?;
+        let out = output(out, blocks.checked_mul(nvfp4::WEIGHTS)?)?;
+        Some(nvfp4::decode(data, out).into())
+    })
+}
+
+/// Decodes `blocks` blocks of 210 bytes to 256 weights each; see
+/// `q6_k::decode`.
+///
+/// # Safety
+/// `data` points to `210 * blocks` readable bytes and `out` to `256 * blocks`
+/// initialized, writable floats apart from them.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gufo_q6_k_decode(
+    data: *const u8,
+    blocks: usize,
+    out: *mut f32,
+) -> GufoTensorCodecStatus {
+    // SAFETY: the caller upholds the contract above.
+    guard_or(GufoTensorCodecStatus::Internal, || unsafe {
+        let data = input(data, blocks.checked_mul(q6_k::BYTES)?)?;
+        let out = output(out, blocks.checked_mul(q6_k::WEIGHTS)?)?;
+        Some(q6_k::decode(data, out).into())
     })
 }
 

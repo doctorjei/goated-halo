@@ -14,7 +14,8 @@ typedef enum GufoTensorCodecStatus {
   GUFO_TENSOR_CODEC_OK = 0,
   /* The format does not hold a matrix of this shape. */
   GUFO_TENSOR_CODEC_SHAPE = 1,
-  /* Encoding: an input is not finite, not in its range or too large. */
+  /* Decoding: bytes no encoder writes. Encoding: an input is not finite, not
+     in its range or too large. */
   GUFO_TENSOR_CODEC_VALUES = 2,
   GUFO_TENSOR_CODEC_MEMORY = 3,
   /* A caller bug (null pointer) or a codec bug. */
@@ -47,6 +48,27 @@ GufoTensorCodecStatus gufo_goat_decode(GufoGoatShape shape, const uint8_t* data,
 GufoTensorCodecStatus gufo_goat_encode(GufoGoatShape shape, float* weights,
                                        const float* upper,
                                        const float* importance, uint8_t* out);
+
+/* An EXL3 matrix of `rows` outputs by `cols` inputs, both multiples of 128, in
+   3 to 5 bits per weight. */
+typedef struct GufoExl3Shape {
+  size_t bits;
+  size_t rows;
+  size_t cols;
+} GufoExl3Shape;
+
+/* Decodes the rows * cols / 8 * bits bytes at data like gufo_goat_decode. */
+GufoTensorCodecStatus gufo_exl3_decode(GufoExl3Shape shape, const uint8_t* data,
+                                       const uint8_t* input_signs,
+                                       const uint8_t* output_signs, float* out);
+
+/* Decodes blocks of 36 bytes to 64 weights each (out: initialized). */
+GufoTensorCodecStatus gufo_nvfp4_decode(const uint8_t* data, size_t blocks,
+                                        float* out);
+
+/* Decodes blocks of 210 bytes to 256 weights each (out: initialized). */
+GufoTensorCodecStatus gufo_q6_k_decode(const uint8_t* data, size_t blocks,
+                                       float* out);
 
 #ifdef __cplusplus
 }
