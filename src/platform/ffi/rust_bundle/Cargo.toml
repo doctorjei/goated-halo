@@ -49,6 +49,7 @@ gufo-model-record = { path = "../../../serving/text/model_record" }
 gufo-png = { path = "../../../formats/png" }
 gufo-safetensors = { path = "../../../formats/safetensors" }
 gufo-serve-host = { path = "../../../serving/launch/serve_host" }
+gufo-tensor-codec = { path = "../../../formats/tensor_codec" }
 gufo-text-backend = { path = "../../../serving/text/backend" }
 gufo-text-launch = { path = "../../../serving/text/launch" }
 gufo-text-scheduler = { path = "../../../serving/text/scheduler" }

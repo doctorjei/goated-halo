@@ -1,0 +1,198 @@
+//! Goat (Gain-Offset-Angle Tensor): 4-bit codes with a 6-bit gain and a 6-bit
+//! offset per group of weights. A matrix takes, in this order:
+//!
+//! - codes, rows * cols / 2 bytes: per 128 weights, byte b holds weight b in
+//!   its low nibble and weight 64 + b in its high nibble;
+//! - gains and offsets, 12 bits per group, gain | offset << 6: two groups in
+//!   three bytes, the first in the low bits; a row with an odd number of
+//!   groups leaves its last 12 bits unused;
+//! - masters: per 256 weights an f16 gain and an f16 offset; the last 128 of a
+//!   row that is no multiple of 256 have their own.
+//!
+//! A code c stands for master_gain * gain * c - master_offset * offset, an
+//! entry of the weights rotated on both sides in blocks of 128.
+
+mod decode;
+mod encode;
+
+pub use decode::decode;
+pub use encode::encode;
+
+use crate::hadamard::BLOCK;
+
+/// Weights that share a pair of masters.
+const MASTER: usize = 256;
+
+/// A matrix some Goat format holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    group: usize,
+    rows: usize,
+    cols: usize,
+}
+
+impl Shape {
+    /// `group` weights share a gain and an offset. `None` when no format holds
+    /// the matrix.
+    pub fn new(group: usize, rows: usize, cols: usize) -> Option<Self> {
+        let whole = |n: usize| n != 0 && n.is_multiple_of(BLOCK);
+        let known = matches!(group, 32 | 64 | 128) && whole(rows) && whole(cols);
+        // The decoded matrix is the largest buffer, so no size overflows.
+        let floats = rows.checked_mul(cols)?.checked_mul(size_of::<f32>())?;
+        (known && isize::try_from(floats).is_ok()).then_some(Self { group, rows, cols })
+    }
+
+    pub fn rows(self) -> usize {
+        self.rows
+    }
+
+    pub fn cols(self) -> usize {
+        self.cols
+    }
+
+    pub fn weights(self) -> usize {
+        self.rows * self.cols
+    }
+
+    /// Bytes of the encoded matrix.
+    pub fn bytes(self) -> usize {
+        self.rows * (self.cols / 2 + self.row_pairs() + self.row_masters())
+    }
+
+    /// Bytes of a row's gains and offsets.
+    fn row_pairs(self) -> usize {
+        (self.cols / self.group).div_ceil(2) * 3
+    }
+
+    /// Bytes of a row's masters.
+    fn row_masters(self) -> usize {
+        self.cols.div_ceil(MASTER) * 4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+
+    #[test]
+    fn sizes_follow_from_the_layout() {
+        let bytes = |group, cols| Shape::new(group, 128, cols).unwrap().bytes() / 128;
+        assert_eq!([bytes(128, 256), bytes(64, 256), bytes(32, 256)], [135, 138, 144]);
+        assert_eq!([bytes(128, 384), bytes(64, 384), bytes(32, 384)], [206, 209, 218]);
+        for (group, rows, cols) in
+            [(16, 128, 128), (0, 128, 128), (128, 0, 128), (128, 64, 128), (128, 128, 192)]
+        {
+            assert_eq!(Shape::new(group, rows, cols), None);
+        }
+        assert_eq!(Shape::new(32, 1 << 40, 1 << 40), None);
+    }
+
+    /// Repeatable values in [-1, 1).
+    fn noise(count: usize, mut state: u32) -> Vec<f32> {
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1 << 23) as f32 - 1.0
+        };
+        (0..count).map(|_| next()).collect()
+    }
+
+    fn identity(cols: usize) -> Vec<f32> {
+        (0..cols * cols).map(|i| f32::from(i % (cols + 1) == 0)).collect()
+    }
+
+    /// Relative squared error of coding `weights` and decoding them, both in
+    /// the rotated basis, whose transform keeps squared sums.
+    fn round_trip(shape: Shape, weights: &[f32], upper: &[f32]) -> f32 {
+        let mut data = vec![0xA5; shape.bytes()];
+        let mut work = weights.to_vec();
+        encode(shape, &mut work, upper, &vec![1.0; shape.cols()], &mut data).unwrap();
+        let ones = |n: usize| [0x00, 0x3C].repeat(n);
+        let mut out = vec![0.0; shape.weights()];
+        decode(shape, &data, &ones(shape.cols()), &ones(shape.rows()), &mut out).unwrap();
+        // Rotate the result back: the transform is its own inverse.
+        crate::hadamard::along_rows(&mut out);
+        crate::hadamard::along_columns(&mut out, shape.cols());
+        let error: f32 = out.iter().zip(weights).map(|(o, w)| (o / 128.0 - w).powi(2)).sum();
+        error / weights.iter().map(|w| w * w).sum::<f32>()
+    }
+
+    #[test]
+    fn coded_weights_decode_close_to_the_originals() {
+        for cols in [128, 384] {
+            let weights = noise(128 * cols, 7);
+            let error = |group| {
+                round_trip(Shape::new(group, 128, cols).unwrap(), &weights, &identity(cols))
+            };
+            let errors = [error(128), error(64), error(32)];
+            // Uniform values on 16 levels leave 1/256 of their variance.
+            assert!(errors[0] < 0.0045, "{errors:?}");
+            assert!(errors[1] < errors[0] && errors[2] < errors[1], "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn weights_on_the_grid_are_exact() {
+        // Gain 63/63 and offset 63/63 of masters that halves hold.
+        let shape = Shape::new(32, 128, 256).unwrap();
+        let weights: Vec<f32> =
+            (0..shape.weights()).map(|i| 0.984_375 * ((i * 7 % 16) as f32 - 8.0)).collect();
+        assert!(round_trip(shape, &weights, &identity(256)) < 1e-10);
+        assert_eq!(encode_zeros(shape), vec![0; shape.bytes()]);
+    }
+
+    fn encode_zeros(shape: Shape) -> Vec<u8> {
+        let mut data = vec![0xA5; shape.bytes()];
+        let mut weights = vec![0.0; shape.weights()];
+        let ones = vec![1.0; shape.cols()];
+        encode(shape, &mut weights, &identity(shape.cols()), &ones, &mut data).unwrap();
+        data
+    }
+
+    #[test]
+    fn the_factor_moves_errors_to_later_columns() {
+        // Inputs i and i + 1 almost equal: H = I + 0.9 on the first
+        // off-diagonals of pairs, whose inverse has this factor.
+        let (cols, rho) = (256, 0.9f32);
+        let shape = Shape::new(128, 128, cols).unwrap();
+        let scale = 1.0 / (1.0 - rho * rho).sqrt();
+        let mut upper = identity(cols);
+        for i in (0..cols).step_by(2) {
+            upper[i * cols + i] = scale;
+            upper[i * cols + i + 1] = -rho * scale;
+        }
+        let weights = noise(shape.weights(), 11);
+        let loss = |upper: &[f32]| {
+            let mut data = vec![0; shape.bytes()];
+            encode(shape, &mut weights.clone(), upper, &vec![1.0; cols], &mut data).unwrap();
+            let ones = |n: usize| [0x00, 0x3C].repeat(n);
+            let mut out = vec![0.0; shape.weights()];
+            decode(shape, &data, &ones(cols), &ones(128), &mut out).unwrap();
+            crate::hadamard::along_rows(&mut out);
+            crate::hadamard::along_columns(&mut out, cols);
+            let error: Vec<f32> = out.iter().zip(&weights).map(|(o, w)| o / 128.0 - w).collect();
+            error.as_chunks::<2>().0.iter().map(|[a, b]| a * a + b * b + 2.0 * rho * a * b).sum()
+        };
+        let (with, without): (f32, f32) = (loss(&upper), loss(&identity(cols)));
+        assert!(with < 0.8 * without, "{with} {without}");
+    }
+
+    #[test]
+    fn wrong_buffers_and_values_are_refused() {
+        let shape = Shape::new(64, 128, 128).unwrap();
+        let (upper, ones) = (identity(128), vec![1.0; 128]);
+        let mut data = vec![0; shape.bytes()];
+        let mut code = |weight: f32, upper: &[f32], ones: &[f32]| {
+            encode(shape, &mut vec![weight; shape.weights()], upper, ones, &mut data)
+        };
+        assert_eq!(code(1.0, &upper, &ones), Ok(()));
+        assert_eq!(code(1.0, &upper[1..], &ones), Err(Error::Shape));
+        assert_eq!(code(f32::NAN, &upper, &ones), Err(Error::Values));
+        assert_eq!(code(1e30, &upper, &ones), Err(Error::Values));
+        assert_eq!(code(1.0, &vec![0.0; 128 * 128], &ones), Err(Error::Values));
+        assert_eq!(code(1.0, &upper, &[-1.0; 128]), Err(Error::Values));
+        let mut out = vec![0.0; shape.weights()];
+        assert_eq!(decode(shape, &data[1..], &[0; 256], &[0; 256], &mut out), Err(Error::Shape));
+        assert_eq!(decode(shape, &data, &[0; 255], &[0; 256], &mut out), Err(Error::Shape));
+    }
+}

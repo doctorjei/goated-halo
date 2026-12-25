@@ -40,6 +40,7 @@ extern crate gufo_model_record;
 extern crate gufo_png;
 extern crate gufo_safetensors;
 extern crate gufo_serve_host;
+extern crate gufo_tensor_codec;
 extern crate gufo_text_backend;
 extern crate gufo_text_launch;
 extern crate gufo_text_scheduler;
