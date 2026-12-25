@@ -5,23 +5,26 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/goat_expert_format.hip.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/i4r7s_expert_format.hip.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/nvfp4_expert_format.hip.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
-// The formats the rotated-expert kernels (i4r_experts.hip.cpp) run. A kernel is
+// The formats the expert kernels (i4r_experts.hip.cpp) run. A kernel is
 // a template over a format and knows nothing else about it; a new format is a
 // struct with the members below and a line in ExpertFormats. All decode at
 // compile time: a kernel is built per format.
 //
 //   kType              the GGUF tensor type
+//   kRotated           whether the matrix is stored rotated on both sides
+//                      (i4r_rotation.hpp); a layer's three formats agree
 //   kInputSums         whether Lane::Dot reads the input's sums
 //   Row<NB>            row `row` of expert `expert`, NB blocks of 128 weights
 //   Lane<NB>           what quarter q of a row needs for its dot product, in
 //                      registers. Repeat() before each use makes the compiler
 //                      unpack the codes there, not once for all of them.
-//     Dot(xs, sums)    the quarter's part of row * input. xs is the rotated
-//                      input as Stage leaves it, sums[4 b + j] the sum of
-//                      values 32 j.. of its block b.
+//     Dot(xs, sums)    the quarter's part of row * input. xs is the input,
+//                      rotated if kRotated, as Stage leaves it, sums[4 b + j]
+//                      the sum of values 32 j.. of its block b.
 //   Block              one block of a row, decoded as it is used
 //     Load(row, b)
 //     Weights(q, part) f16 weights 16 part.. of the block, where q = part % 4
@@ -52,7 +55,14 @@ using ExpertFormats = FormatList<
     // Hidden 2,048 and ff 512 (Qwen4), 2,560 and 640 (Flash-Next).
     ExpertFormat<Goat<quant::kGoat4s7>, Widths<16, 20>, Widths<4, 5>>,
     ExpertFormat<Goat<quant::kGoat4s6>, Widths<16, 20>, Widths<4, 5>>,
-    ExpertFormat<Goat<quant::kGoat4s5>, Widths<16, 20>, Widths<4, 5>>>;
+    ExpertFormat<Goat<quant::kGoat4s5>, Widths<16, 20>, Widths<4, 5>>,
+    ExpertFormat<Nvfp4, Widths<16, 20>, Widths<4, 5>>>;
+
+/// Whether the listed format of type `type` is stored rotated.
+template<class... Entries>
+constexpr bool RotatedExperts(FormatList<Entries...>, std::uint32_t type) {
+  return ((type == Entries::Format::kType && Entries::Format::kRotated) || ...);
+}
 
 /// Calls fn.operator()<NB, Format>() for the listed format of type `type` and
 /// its width of `width` weights (a hidden size with kHidden, else an expert

@@ -21,6 +21,7 @@ struct I4rExpertArgs {
   const std::uint8_t* up;    ///< [n_experts] slabs of [ff][hidden]
   const std::uint8_t* down;  ///< [n_experts] slabs of [hidden][ff]
   std::uint32_t n_experts;
+  /// The rotation's sign vectors; null for formats stored unrotated.
   const __half* su_experts;  ///< [hidden]
   const __half* sv_gate;     ///< [ff]
   const __half* sv_up;       ///< [ff]

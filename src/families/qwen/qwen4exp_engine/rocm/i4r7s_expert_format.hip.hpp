@@ -10,6 +10,7 @@ namespace gufo::models::qwen4exp::rocm {
 /// expert_formats.hip.hpp): a scale per block of 128.
 struct I4r7s {
   static constexpr std::uint32_t kType = quant::kI4r7s;
+  static constexpr bool kRotated = true;
   static constexpr bool kInputSums = false;
 
   // Each expert is one slab: its rows' codes, then its rows' f16 scales.

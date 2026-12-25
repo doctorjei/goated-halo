@@ -109,9 +109,9 @@ struct LayerRotation {
   TensorRef sv_up;       ///< [expert_ff]
   TensorRef su_down;     ///< [expert_ff]
   TensorRef sv_down;     ///< [hidden]
-  /// Experts in registered formats that are stored rotated: the signs are
-  /// bound for an engine whose kernels run them as stored. Another converts
-  /// them (TensorRef::converted), which undoes the rotation.
+  /// Experts in registered formats an engine may run as stored, if it has the
+  /// kernels: all three rotated, with the signs bound, or none. Another engine
+  /// converts them (TensorRef::converted), which undoes the rotation.
   bool stored{false};
 };
 
