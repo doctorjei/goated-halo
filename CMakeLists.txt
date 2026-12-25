@@ -582,6 +582,7 @@ add_library(gufo_core STATIC
   src/runtime/quant/goat_format.cpp
   src/runtime/quant/ht4_store.cpp
   src/runtime/quant/i4r_rotation.cpp
+  src/runtime/quant/nvfp4_format.cpp
   src/runtime/quant/rotation_metadata.cpp
   src/runtime/quant/tensor_format.cpp
   src/formats/audio_decode/cpp/audio.cpp

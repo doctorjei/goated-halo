@@ -77,6 +77,8 @@ const TensorFormat* FindTensorFormat(const core::GgufReader& file,
   const auto format = std::ranges::find(formats, id, &TensorFormat::id);
   if (format == formats.end())
     return nullptr;
+  if (format->ggml_id)
+    return &*format;
   std::array<char, 32> key{};
   constexpr std::string_view kPrefix = "gufo.format.";
   char* digits = std::ranges::copy(kPrefix, key.data()).out;

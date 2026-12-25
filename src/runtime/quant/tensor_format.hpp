@@ -43,6 +43,9 @@ struct TensorFormat {
   /// read as an extension's.
   std::uint32_t id{};
   std::string name;
+  /// `id` is the one GGML assigned to this very format, which files use
+  /// without declaring it.
+  bool ggml_id{false};
   /// Every `block_cols` weights of a row take `block_bytes` bytes of their
   /// matrix; a row is a whole number of blocks.
   std::uint32_t block_cols{};
@@ -75,7 +78,8 @@ struct TensorFormat {
 void RegisterTensorFormat(TensorFormat format);
 
 /// The format of tensors of type `id` in `file`, or null when none is
-/// registered or the file does not declare it. The pointer stays valid.
+/// registered, or the file does not declare one whose id is not GGML's. The
+/// pointer stays valid.
 [[nodiscard]] const TensorFormat* FindTensorFormat(const core::GgufReader& file,
                                                    std::uint32_t id) noexcept;
 
