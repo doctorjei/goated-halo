@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/runtime/quant/format_ids.hpp"
+
 namespace gufo::models::qwen4exp::rocm {
 
 /// I4R128 routed experts (i4r_rotation.hpp) for a batch of tokens: one launch
@@ -62,10 +64,9 @@ struct I4rExpertArgs {
   const std::uint8_t* const* gate_table{nullptr};
   const std::uint8_t* const* up_table{nullptr};
   const std::uint8_t* const* down_table{nullptr};
-  /// Goat experts (goat_format.hpp): the weights per group of gate and up, and
-  /// of down, whose slabs are then Goat's. 0: I4R7S.
-  std::uint32_t gate_group{0};
-  std::uint32_t down_group{0};
+  /// The GGUF types of gate and up, and of down (expert_formats.hip.hpp).
+  std::uint32_t gate_type{quant::kI4r7s};
+  std::uint32_t down_type{quant::kI4r7s};
 };
 
 /// Batches wider than verify take the prompt-pass kernels.
@@ -83,10 +84,10 @@ struct I4rExpertArgs {
   return n_experts + (slots + 63) / 64;
 }
 
-/// Whether the kernels are built for this hidden size and expert width.
-[[nodiscard]] bool I4rExpertsSupported(std::uint32_t hidden, std::uint32_t ff);
-/// The same for Goat experts.
-[[nodiscard]] bool GoatExpertsSupported(std::uint32_t hidden, std::uint32_t ff);
+/// Whether the kernels are built for experts of GGUF type `type`, this hidden
+/// size and this expert width.
+[[nodiscard]] bool ExpertsSupported(std::uint32_t type, std::uint32_t hidden,
+                                    std::uint32_t ff);
 /// Leaves the down input of every slot in gate_part.
 [[nodiscard]] bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream);
 /// Reads gate_part and shared_out; writes out.
