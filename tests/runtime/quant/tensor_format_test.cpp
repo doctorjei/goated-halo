@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/runtime/quant/format_ids.hpp"
 #include "tests/fixtures/gguf_builder.hpp"
 
 namespace {
@@ -121,6 +122,8 @@ void TestRegistration() {
   rejects([](auto& f) { f.name.clear(); }, "a format needs a name");
   rejects([](auto& f) { f.id = 8; }, "a core type cannot be replaced");
   rejects([](auto& f) { f.id = 65536; }, "an id must fit GGUF's 16 bits");
+  rejects([](auto& f) { f.id = gufo::quant::kExl3b5; },
+          "an assigned id keeps its name");
   rejects([](auto& f) { f.block_bytes = 0; }, "a format needs a block size");
   rejects([](auto& f) { f.decode = nullptr; }, "a format needs a decoder");
   rejects([](auto& f) { f.golden.clear(); }, "a format needs a golden block");
