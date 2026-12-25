@@ -5,7 +5,6 @@
 #include <limits>
 #include <set>
 #include <variant>
-#include <vector>
 
 namespace gufo::quant {
 namespace {
@@ -265,6 +264,19 @@ std::optional<RotationRecords> ReadRotationMetadata(
   if (!records.has_value() && error != nullptr)
     *error = "rotation metadata: " + parser.error;
   return records;
+}
+
+std::vector<std::string> Rotation128Signs(const core::GgufReader& file,
+                                          const core::GgufTensorInfo& tensor) {
+  constexpr std::uint32_t kBlock = 128;
+  const auto records = ReadRotationMetadata(file);
+  if (!records)
+    return {};
+  const auto record = records->find(tensor.name);
+  if (record == records->end() || record->second.input.block != kBlock ||
+      record->second.output.block != kBlock)
+    return {};
+  return {record->second.input.signs, record->second.output.signs};
 }
 
 }  // namespace gufo::quant
