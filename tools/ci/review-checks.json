@@ -7,7 +7,7 @@
      "check": "C ABI header: `python3 tools/ci/check-rust-abi.py` passes and every C++ caller handles new status codes."},
     {"paths": ["src/formats/**"],
      "check": "Byte format: malformed and adversarial files fail cleanly; golden files and round trips still match."},
-    {"paths": ["src/formats/gguf/**", "src/formats/safetensors/**", "src/runtime/quant/**"],
+    {"paths": ["src/formats/gguf/**", "src/formats/safetensors/**", "src/formats/tensor_codec/**", "src/runtime/quant/**"],
      "check": "Weights: load every affected model; dequantization and GEMM parity tests pass on gfx1151."},
     {"paths": ["src/formats/tokenizer_json/**", "src/formats/utf8/**"],
      "check": "Tokenization: token goldens of every affected model match."},

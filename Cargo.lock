@@ -667,6 +667,7 @@ dependencies = [
  "gufo-png",
  "gufo-safetensors",
  "gufo-serve-host",
+ "gufo-tensor-codec",
  "gufo-text-launch",
  "gufo-text-scheduler",
  "gufo-tokenizer-json",
@@ -711,6 +712,13 @@ name = "gufo-speech-stream"
 version = "0.0.0"
 dependencies = [
  "gufo-json",
+]
+
+[[package]]
+name = "gufo-tensor-codec"
+version = "0.0.0"
+dependencies = [
+ "gufo-ffi",
 ]
 
 [[package]]

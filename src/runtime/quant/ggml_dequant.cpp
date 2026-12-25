@@ -4,6 +4,8 @@
 #include <immintrin.h>
 #endif
 
+#include <gufo/tensor_codec.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -189,14 +191,7 @@ void DequantizeQ5_K(const void* src, float* dst, std::size_t k) {
 }
 
 void DequantizeQ6_K(const void* src, float* dst, std::size_t k) {
-  const auto* blocks = static_cast<const block_q6_K*>(src);
-  const std::size_t nb = k / 256;
-
-  for (std::size_t b = 0; b < nb; ++b) {
-    for (std::size_t i = 0; i < 256; ++i) {
-      dst[(b * 256) + i] = Q6Value(blocks[b], i);
-    }
-  }
+  gufo_q6_k_decode(static_cast<const std::uint8_t*>(src), k / 256, dst);
 }
 
 void DequantizeQ3_K(const void* src, float* dst, std::size_t k) {
