@@ -7,8 +7,13 @@
 //! codebook's for that state.
 
 mod decode;
+mod encode;
+mod feedback;
+mod search;
 
 pub use decode::decode;
+pub use encode::{Encoded, Options, TileSearch, encode};
+pub use search::Search;
 
 use crate::hadamard::BLOCK;
 use crate::half::round_to_half;
@@ -34,6 +39,10 @@ impl Shape {
         // The decoded matrix is the largest buffer, so no size overflows.
         let floats = rows.checked_mul(cols)?.checked_mul(size_of::<f32>())?;
         (known && isize::try_from(floats).is_ok()).then_some(Self { bits, rows, cols })
+    }
+
+    pub fn bits(self) -> usize {
+        self.bits
     }
 
     pub fn rows(self) -> usize {

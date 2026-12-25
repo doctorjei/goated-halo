@@ -29,3 +29,7 @@ inherits = "relwithdebinfo"
 debug = 2
 debug-assertions = true
 overflow-checks = true
+
+# The searches of the encoders take minutes in unoptimized tests; the checks stay.
+[profile.dev.package.gufo-tensor-codec]
+opt-level = 3
