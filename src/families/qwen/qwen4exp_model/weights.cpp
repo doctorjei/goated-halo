@@ -8,6 +8,7 @@
 #include "src/families/qwen/config/hadamard_metadata.hpp"
 #include "src/runtime/quant/goat_format.hpp"
 #include "src/runtime/quant/ht4_store.hpp"
+#include "src/runtime/quant/ht5_format.hpp"
 #include "src/runtime/quant/i4r_rotation.hpp"
 #include "src/runtime/quant/rotation_metadata.hpp"
 
@@ -129,14 +130,15 @@ struct Binder {
 
   /// The rotation of HT4 tensor `name` (cols x rows), or null on failure.
   const EncodedDense* BindHt4State(const std::string& name, std::uint64_t cols,
-                                   std::uint64_t rows) {
-    const auto* rotation = Rotation128(name, "HT4");
+                                   std::uint64_t rows, unsigned bits = 4) {
+    const auto* rotation = Rotation128(name, bits == 4 ? "HT4" : "HT5");
     if (rotation == nullptr)
       return nullptr;
     const auto f16 = {GgmlType::kF16};
     EncodedDense r{.type = GgmlType::kHT4,
                    .su = Get(rotation->input.signs, cols, 1, 1, f16),
-                   .sv = Get(rotation->output.signs, rows, 1, 1, f16)};
+                   .sv = Get(rotation->output.signs, rows, 1, 1, f16),
+                   .bits = bits};
     if (!ok || encoded == nullptr)
       return nullptr;
     return &encoded->emplace_back(r);
@@ -290,7 +292,13 @@ struct Binder {
     }
     std::string format_error;
     if (auto stored = quant::BindFormattedTensor(reader, *info, format_error)) {
-      return Converted(std::move(stored), name, info->name, types);
+      const bool ht5 = stored->format->id == quant::kHt5;
+      t = Converted(std::move(stored), name, info->name, types);
+      // Where the role runs HT4 in place it runs HT5 too.
+      if (ht5 && ok && experts == 1 &&
+          std::ranges::find(types, GgmlType::kHT4) != types.end())
+        t.format_state = BindHt4State(name, cols, rows, 5);
+      return t;
     }
     if (!format_error.empty()) {
       Fail(format_error);
@@ -670,26 +678,34 @@ std::uint32_t GoatGroupOf(const TensorRef& t) noexcept {
   return t.converted ? quant::GoatGroup(t.converted->format->id) : 0;
 }
 
+unsigned HtBitsOf(const TensorRef& t) noexcept {
+  if (t.type == GgmlType::kHT4)
+    return 4;
+  return t.format_state != nullptr && t.converted &&
+                 t.converted->format->id == quant::kHt5
+             ? 5
+             : 0;
+}
+
 TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0, std::uint64_t n,
                     std::deque<EncodedDense>* states) {
   constexpr std::uint64_t kHt4Band = 128;
-  const bool ht4 = whole.type == GgmlType::kHT4;
+  const bool ht = HtBitsOf(whole) != 0;
   // An I4R7S tensor keeps all scales after all codes: rows aren't contiguous.
   if (whole.experts != 1 || whole.type == GgmlType::kI4R7S ||
       row0 > whole.rows || n > whole.rows - row0 ||
-      (ht4 && (row0 % kHt4Band != 0 || n % kHt4Band != 0)))
+      (ht && (row0 % kHt4Band != 0 || n % kHt4Band != 0)))
     return TensorRef{};
   TensorRef t = whole;
   if (whole.converted) {
     t.converted_row = whole.converted_row + row0;
-    t.rows = n;
-    return t;
+  } else {
+    const std::uint64_t offset = whole.RowBytes() * row0;
+    t.data = static_cast<const std::uint8_t*>(whole.data) + offset;
+    t.file_offset = whole.file_offset + offset;
   }
-  const std::uint64_t offset = whole.RowBytes() * row0;
-  t.data = static_cast<const std::uint8_t*>(whole.data) + offset;
-  t.file_offset = whole.file_offset + offset;
   t.rows = n;
-  if (ht4 && whole.format_state != nullptr) {
+  if (ht && whole.format_state != nullptr) {
     if (states == nullptr)
       return TensorRef{};
     // The rows' own rotation: their sv entries, uploaded with the view.

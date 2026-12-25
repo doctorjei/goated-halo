@@ -195,14 +195,19 @@ struct EncodedDense {
   TensorRef sv;  ///< f16 [rows]
   const float* su_device{nullptr};
   const float* sv_device{nullptr};
+  unsigned bits{4};  ///< Per value; 5 for HT5 (ht5_format.hpp).
 };
+
+/// Bits per value of an ht tensor kept in place for the stages (4 for HT4, 5
+/// for HT5, whose bytes `converted` names), or zero for another tensor.
+[[nodiscard]] unsigned HtBitsOf(const TensorRef& t) noexcept;
 
 /// Rows [row0, row0 + n) of the two-dimensional tensor `whole`, as a view of
 /// its payload. Rows are independent blocks in every format but HT4, which
-/// codes and rotates them in 128-row bands; an HT4 view with a state gets its
-/// own, kept in `states`: su as is, and rows [row0, row0 + n) of sv. Empty
-/// when the rows run past `whole`, split an HT4 band, or need a state and
-/// `states` is null.
+/// codes and rotates them in 128-row bands (as HT5 kept in place); such a view
+/// with a state gets its own, kept in `states`: su as is, and rows [row0, row0
+/// + n) of sv. Empty when the rows run past `whole`, split an HT4 band, or need
+/// a state and `states` is null.
 [[nodiscard]] TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0,
                                   std::uint64_t n,
                                   std::deque<EncodedDense>* states);

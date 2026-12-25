@@ -283,7 +283,7 @@ public:
   void UploadDone(bool measuring) override { inner_->UploadDone(measuring); }
   Tensor Upload(const TensorRef& tensor, const UploadHint& hint,
                 UploadContext& upload) override {
-    if (tensor.type == ::gufo::core::GgmlType::kHT4)
+    if (::gufo::models::qwen4exp::HtBitsOf(tensor) != 0)
       return UploadHtDense(tensor, upload);
     for (const I4rExperts& s : i4r_) {
       if (tensor.format_state == &s)
