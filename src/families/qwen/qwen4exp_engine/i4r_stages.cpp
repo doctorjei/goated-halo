@@ -208,8 +208,8 @@ public:
         .gate_table = tables[0],
         .up_table = tables[1],
         .down_table = tables[2],
-        .gate_group = State(gate)->group,
-        .down_group = State(down)->group};
+        .gate_type = State(gate)->type,
+        .down_type = State(down)->type};
     if (rocm::I4rGateUp(a, ctx.stream) && ctx.defaults.JoinSide(ctx) &&
         rocm::I4rDown(a, ctx.stream)) {
       // Rotated f16 slot rows take the default epilogue, which the following
@@ -356,11 +356,17 @@ bool TagI4rLayer(const Config& c, models::qwen4exp::LayerWeights& l,
                  std::deque<I4rExperts>& states, std::string* error) {
   const auto& r = l.rotation;
   const std::uint32_t used = c.num_experts_used;
-  if (r.goat && rocm::GoatExpertsSupported(c.hidden_size, c.expert_ff)) {
+  const auto supported = [&](std::uint32_t type) {
+    return rocm::ExpertsSupported(type, c.hidden_size, c.expert_ff);
+  };
+  const auto stored = [](const TensorRef& t) {
+    return t.converted->format->id;
+  };
+  if (r.goat && supported(stored(l.ffn_gate_exps)) &&
+      supported(stored(l.ffn_down_exps))) {
     const auto tag = [&](TensorRef& t, const TensorRef& in,
                          const TensorRef& out) {
-      t.format_state = &states.emplace_back(
-          in, out, used, ::gufo::models::qwen4exp::GoatGroupOf(t));
+      t.format_state = &states.emplace_back(in, out, used, stored(t));
     };
     tag(l.ffn_gate_exps, r.su_experts, r.sv_gate);
     tag(l.ffn_up_exps, r.su_experts, r.sv_up);
@@ -369,7 +375,7 @@ bool TagI4rLayer(const Config& c, models::qwen4exp::LayerWeights& l,
   }
   if (!r.rotated)
     return true;
-  if (!rocm::I4rExpertsSupported(c.hidden_size, c.expert_ff)) {
+  if (!supported(::gufo::quant::kI4r7s)) {
     *error = "no I4R128 expert kernels for hidden " +
              std::to_string(c.hidden_size) + ", expert width " +
              std::to_string(c.expert_ff);

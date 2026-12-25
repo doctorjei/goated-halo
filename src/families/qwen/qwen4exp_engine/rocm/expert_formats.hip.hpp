@@ -1,0 +1,78 @@
+#ifndef GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_EXPERT_FORMATS_HIP_HPP_
+#define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_EXPERT_FORMATS_HIP_HPP_
+
+#include <type_traits>
+
+#include "src/families/qwen/qwen4exp_engine/rocm/goat_expert_format.hip.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/i4r7s_expert_format.hip.hpp"
+
+namespace gufo::models::qwen4exp::rocm {
+
+// The formats the rotated-expert kernels (i4r_experts.hip.cpp) run. A kernel is
+// a template over a format and knows nothing else about it; a new format is a
+// struct with the members below and a line in ExpertFormats. All decode at
+// compile time: a kernel is built per format.
+//
+//   kType              the GGUF tensor type
+//   kInputSums         whether Lane::Dot reads the input's sums
+//   Row<NB>            row `row` of expert `expert`, NB blocks of 128 weights
+//   Lane<NB>           what quarter q of a row needs for its dot product, in
+//                      registers. Repeat() before each use makes the compiler
+//                      unpack the codes there, not once for all of them.
+//     Dot(xs, sums)    the quarter's part of row * input. xs is the rotated
+//                      input as Stage leaves it, sums[4 b + j] the sum of
+//                      values 32 j.. of its block b.
+//   Block              one block of a row, decoded as it is used
+//     Load(row, b)
+//     Weights(q, part) f16 weights 16 part.. of the block, where q = part % 4
+//                      is a compile-time constant
+//
+// Kernels share a format's members. Where a measurement shows that one kernel
+// needs its own, derive from the format, replace that member and launch the
+// kernel with the derived struct; the format and the other kernels stay as is.
+
+/// Row widths kernels are built for, in blocks of 128.
+template<int... NB>
+struct Widths {};
+
+/// A format with the hidden sizes and expert widths its kernels are built for.
+template<class F, class HiddenWidths, class FfWidths>
+struct ExpertFormat {
+  using Format = F;
+  using Hidden = HiddenWidths;
+  using Ff = FfWidths;
+};
+
+template<class... Entries>
+struct FormatList {};
+
+using AnyWidth = Widths<1, 2, 4, 5, 8, 16, 20>;
+using ExpertFormats =
+    FormatList<ExpertFormat<I4r7s, AnyWidth, AnyWidth>,
+               // Qwen4: hidden 2,048, ff 512.
+               ExpertFormat<Goat<quant::kGoat4s7>, Widths<16>, Widths<4>>,
+               ExpertFormat<Goat<quant::kGoat4s6>, Widths<16>, Widths<4>>,
+               ExpertFormat<Goat<quant::kGoat4s5>, Widths<16>, Widths<4>>>;
+
+/// Calls fn.operator()<NB, Format>() for the listed format of type `type` and
+/// its width of `width` weights (a hidden size with kHidden, else an expert
+/// width). False when the list has none.
+template<bool kHidden, class Fn, class... Entries>
+bool WithExpertFormat(FormatList<Entries...>, std::uint32_t type,
+                      std::uint32_t width, Fn&& fn) {
+  const auto at = [&]<class F, int... NB>(Widths<NB...>) {
+    return ((width == NB * 128 && (fn.template operator()<NB, F>(), true)) ||
+            ...);
+  };
+  const auto entry = [&]<class E>() {
+    using Listed =
+        std::conditional_t<kHidden, typename E::Hidden, typename E::Ff>;
+    return type == E::Format::kType &&
+           at.template operator()<typename E::Format>(Listed{});
+  };
+  return (entry.template operator()<Entries>() || ...);
+}
+
+}  // namespace gufo::models::qwen4exp::rocm
+
+#endif  // GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_EXPERT_FORMATS_HIP_HPP_

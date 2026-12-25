@@ -10,6 +10,7 @@
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
+#include "src/runtime/quant/format_ids.hpp"
 
 namespace gufo::ext::qwen::qwen4exp {
 
@@ -21,7 +22,8 @@ struct I4rExperts {
   TensorRef in_signs;
   TensorRef out_signs;
   std::uint32_t used{0};
-  std::uint32_t group{0};    ///< Goat: weights per group; 0: I4R.
+  /// The GGUF type the kernels read; I4R128 is repacked to I4R7S.
+  std::uint32_t type{::gufo::quant::kI4r7s};
   const void* in{nullptr};   ///< device f16 [cols]
   const void* out{nullptr};  ///< device f16 [rows]
   /// A trunk layer's experts read from their files through `stream` (set by

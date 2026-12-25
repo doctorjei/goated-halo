@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 
+#include "src/families/qwen/qwen4exp_engine/rocm/expert_formats.hip.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 
 // After the published i4r expert decode specification,
@@ -26,13 +27,6 @@ constexpr int kThreads = 256;
 constexpr int kWave = 32;
 constexpr int kMaxMembers = 32;
 constexpr int kMaxScanSlots = 256;
-
-typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
-typedef std::uint32_t u32x4 __attribute__((ext_vector_type(4)));
-
-__device__ __forceinline__ half2_t AsHalf2(std::uint32_t bits) {
-  return __builtin_bit_cast(half2_t, bits);
-}
 
 __device__ __forceinline__ float Silu(float x) {
   return x / (1.0f + __expf(-x));
@@ -65,76 +59,6 @@ __device__ __forceinline__ void Fwht128Wave(float v[4]) {
 
 __device__ __forceinline__ float At(const __half* v, int i) {
   return __half2float(v[i]);
-}
-
-// Input value v goes to LDS at [x0, x2, x1, x3] within its group of four, so
-// each code pair of a word meets one aligned half2.
-__device__ __forceinline__ void Stage(_Float16* xs, int v, float x) {
-  const int i = v & 3;
-  xs[(v & ~3) | ((i & 1) << 1) | (i >> 1)] = static_cast<_Float16>(x);
-}
-
-// Goat experts (goat_format.hpp) keep a gain and an offset per group of kGroup
-// weights, where I4R7S keeps a scale per 128. With g and o a group's gain and
-// offset times their masters, a weight is g * (code - 8) + (8 g - o): the
-// centered codes the kernels multiply already, and a bias on the group's
-// input sum. kGroup is 0 for I4R7S.
-template<int NB, int kGroup>
-struct GoatRow {
-  static_assert(NB % 2 == 0, "a master pair covers two blocks of a row");
-  static constexpr int kGroups = 128 / kGroup;  // a block
-  const std::uint8_t* codes;
-  const std::uint8_t* pairs;
-  const __half* masters;
-  __device__ GoatRow(const std::uint8_t* base, const std::uint8_t* const* table,
-                     std::uint32_t rows, int expert, int row) {
-    constexpr std::size_t kPairBytes = NB * kGroups / 2 * 3;
-    constexpr std::size_t kRowBytes = NB * 64 + kPairBytes + NB * 2;
-    const std::uint8_t* slab =
-        table != nullptr
-            ? table[expert]
-            : base + static_cast<std::size_t>(expert) * rows * kRowBytes;
-    const auto r = static_cast<std::size_t>(row);
-    codes = slab + r * NB * 64;
-    pairs = slab + std::size_t{rows} * NB * 64 + r * kPairBytes;
-    masters = reinterpret_cast<const __half*>(
-                  slab + std::size_t{rows} * (NB * 64 + kPairBytes)) +
-              r * NB;
-  }
-  // Scale and bias of group g of block b.
-  __device__ __forceinline__ void Load(int b, int g, float& scale,
-                                       float& bias) const {
-    const int i = b * kGroups + g;
-    const std::uint8_t* p = pairs + i / 2 * 3;
-    const std::uint32_t pair = (i & 1) != 0
-                                   ? (p[1] >> 4) | (std::uint32_t{p[2]} << 4)
-                                   : p[0] | ((std::uint32_t{p[1]} & 0xFu) << 8);
-    const __half* m = masters + b / 2 * 2;
-    scale = __half2float(m[0]) * static_cast<float>(pair & 63u);
-    bias = 8.0f * scale - __half2float(m[1]) * static_cast<float>(pair >> 6);
-  }
-};
-
-// Dot of quarter q of a code block (values 16q.. and 64 + 16q..) with the
-// block's staged input. A nibble or'ed into 0x6400 is the f16 1024 + code.
-__device__ __forceinline__ float DotQuarter(u32x4 codes, const _Float16* xs,
-                                            int q) {
-  const half2_t bias = AsHalf2(0x64086408u);  // 1032 = 1024 + 8
-  const half2_t* lo = reinterpret_cast<const half2_t*>(xs + 16 * q);
-  const half2_t* hi = reinterpret_cast<const half2_t*>(xs + 64 + 16 * q);
-  float acc = 0.0f;
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const std::uint32_t w = codes[k];
-    const auto code = [&](int shift) {
-      return AsHalf2(((w >> shift) & 0x000F000Fu) | 0x64006400u) - bias;
-    };
-    acc = __builtin_amdgcn_fdot2(code(0), lo[2 * k], acc, false);
-    acc = __builtin_amdgcn_fdot2(code(8), lo[2 * k + 1], acc, false);
-    acc = __builtin_amdgcn_fdot2(code(4), hi[2 * k], acc, false);
-    acc = __builtin_amdgcn_fdot2(code(12), hi[2 * k + 1], acc, false);
-  }
-  return acc;
 }
 
 // True, uniformly, in the last workgroup to arrive; it resets the counter.
@@ -198,112 +122,18 @@ __device__ __forceinline__ int ExpertMembers(const std::int32_t* ids, int slot,
   return count;
 }
 
-// Codes then scales of row `row` of expert `expert`. Each expert is one
-// slab (I4R7S): its rows' codes, then its rows' f16 scales. The slab is at
-// table[expert] when the experts are streamed, else at expert * slab bytes.
-template<int NB>
-struct Row {
-  const std::uint8_t* codes;
-  const __half* scales;
-  __device__ Row(const std::uint8_t* base, const std::uint8_t* const* table,
-                 std::uint32_t rows, int expert, int row) {
-    const std::uint8_t* slab =
-        table != nullptr
-            ? table[expert]
-            : base + static_cast<std::size_t>(expert) * rows * NB * 66;
-    codes = slab + static_cast<std::size_t>(row) * NB * 64;
-    scales =
-        reinterpret_cast<const __half*>(slab + std::size_t{rows} * NB * 64) +
-        static_cast<std::size_t>(row) * NB;
-  }
-};
-
-template<int NB, int kGroup>
-struct ExpertRowOf {
-  using type = GoatRow<NB, kGroup>;
-};
-template<int NB>
-struct ExpertRowOf<NB, 0> {
-  using type = Row<NB>;
-};
-template<int NB, int kGroup>
-using ExpertRow = typename ExpertRowOf<NB, kGroup>::type;
-
-// DotQuarter with a scale for each half of the block.
-__device__ __forceinline__ float DotQuarter2(u32x4 codes, const _Float16* xs,
-                                             int q, float lo_scale,
-                                             float hi_scale) {
-  const half2_t bias = AsHalf2(0x64086408u);
-  const half2_t* lo = reinterpret_cast<const half2_t*>(xs + 16 * q);
-  const half2_t* hi = reinterpret_cast<const half2_t*>(xs + 64 + 16 * q);
-  float l = 0.0f, h = 0.0f;
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const std::uint32_t w = codes[k];
-    const auto code = [&](int shift) {
-      return AsHalf2(((w >> shift) & 0x000F000Fu) | 0x64006400u) - bias;
-    };
-    l = __builtin_amdgcn_fdot2(code(0), lo[2 * k], l, false);
-    l = __builtin_amdgcn_fdot2(code(8), lo[2 * k + 1], l, false);
-    h = __builtin_amdgcn_fdot2(code(4), hi[2 * k], h, false);
-    h = __builtin_amdgcn_fdot2(code(12), hi[2 * k + 1], h, false);
-  }
-  return fmaf(l, lo_scale, h * hi_scale);
-}
-
-// What lane q of a Goat row needs besides its codes: the scales of its two
-// quarters of every block, and the bias of values 32q.. to 32q + 31.
-template<int NB>
-struct GoatLane {
-  float lo[NB], hi[NB], bias[NB];
-  template<int kGroup>
-  __device__ __forceinline__ void Load(const GoatRow<NB, kGroup>& w, int q) {
-#pragma unroll
-    for (int b = 0; b < NB; ++b) {
-      float unused;
-      w.Load(b, 16 * q / kGroup, lo[b], unused);
-      w.Load(b, (64 + 16 * q) / kGroup, hi[b], unused);
-      w.Load(b, 32 * q / kGroup, unused, bias[b]);
-    }
-  }
-};
-
-// RowDot of a Goat row; sums[4 b + j] is the sum of the staged input's
-// values 32 j.. of block b.
-template<int NB>
-__device__ __forceinline__ float GoatRowDot(const u32x4 (&c)[NB],
-                                            const GoatLane<NB>& w,
-                                            const _Float16* xs,
-                                            const float* sums, int q) {
-  float acc = 0.0f;
-#pragma unroll
-  for (int b = 0; b < NB; ++b) {
-    acc += DotQuarter2(c[b], xs + b * 128, q, w.lo[b], w.hi[b]);
-    acc = fmaf(sums[4 * b + q], w.bias[b], acc);
-  }
-  acc += __shfl_xor(acc, 1, kWave);
-  return acc + __shfl_xor(acc, 2, kWave);
-}
-
-// Dot of this lane's quarters of a row with the staged input, summed over
-// the four lanes of the row.
-template<int NB>
-__device__ __forceinline__ float RowDot(const u32x4 (&c)[NB], const __half* s,
-                                        const _Float16* xs, int q) {
-  float acc = 0.0f;
-#pragma unroll
-  for (int b = 0; b < NB; ++b)
-    acc = fmaf(DotQuarter(c[b], xs + b * 128, q), __half2float(s[b]), acc);
+// The sum of a dot product over the four lanes of a row.
+__device__ __forceinline__ float SumRow(float acc) {
   acc += __shfl_xor(acc, 1, kWave);
   return acc + __shfl_xor(acc, 2, kWave);
 }
 
 // grid.x = slots * (ff / 128) * 4: per slot and 128-row tile, gate and up
 // (bit 1) times the two 64-row halves (bit 0).
-template<int NB, int kGroup = 0>
+template<int NB, class Format>
 __global__ __launch_bounds__(kThreads) void GateUpKernel(I4rExpertArgs a) {
   __shared__ __attribute__((aligned(16))) _Float16 xs[NB * 128];
-  __shared__ float sums[kGroup != 0 ? NB * 4 : 1];
+  __shared__ float sums[Format::kInputSums ? NB * 4 : 1];
   __shared__ int members[kMaxMembers];
   const int tiles = a.ff / 128;
   const int slot = blockIdx.x / (tiles * 4);
@@ -316,26 +146,16 @@ __global__ __launch_bounds__(kThreads) void GateUpKernel(I4rExpertArgs a) {
   const int tid = threadIdx.x, q = tid & 3;
   const int wave = tid / kWave, lane = tid & (kWave - 1);
   const int row = tile * 128 + half * 64 + (tid >> 2);
-  const ExpertRow<NB, kGroup> w(up ? a.up : a.gate,
-                                up ? a.up_table : a.gate_table, a.ff,
-                                a.ids[slot], row);
-  GoatLane<kGroup != 0 ? NB : 1> goat;
-  if constexpr (kGroup != 0)
-    goat.Load(w, q);
-  u32x4 c[NB];
-#pragma unroll
-  for (int b = 0; b < NB; ++b)
-    c[b] = __builtin_nontemporal_load(
-        reinterpret_cast<const u32x4*>(w.codes + b * 64 + q * 16));
+  const typename Format::template Row<NB> w(up ? a.up : a.gate,
+                                            up ? a.up_table : a.gate_table,
+                                            a.ff, a.ids[slot], row);
+  typename Format::template Lane<NB> weights(w, q);
 #pragma unroll 1
   for (int m = 0; m < n_mem; ++m) {
     const int ms = members[m];
     if (m > 0)
       __syncthreads();
-    // Unpack the codes per member, not once for all of them.
-#pragma unroll
-    for (int b = 0; b < NB; ++b)
-      asm volatile("" : "+v"(c[b]));
+    weights.Repeat();
     const float* x = a.x + static_cast<std::size_t>(ms / a.used) * NB * 128;
     for (int b = wave; b < NB; b += kThreads / kWave) {
       float v[4];
@@ -344,7 +164,7 @@ __global__ __launch_bounds__(kThreads) void GateUpKernel(I4rExpertArgs a) {
         const int i = b * 128 + lane + 32 * j;
         v[j] = x[i] * At(a.su_experts, i);
       }
-      if constexpr (kGroup != 0) {
+      if constexpr (Format::kInputSums) {
         // Summing the transform over values 32j.. to 32j + 31 leaves the four
         // inputs of lane 0: 32 / sqrt(128) times their 4-point transform.
         if (lane == 0) {
@@ -363,11 +183,7 @@ __global__ __launch_bounds__(kThreads) void GateUpKernel(I4rExpertArgs a) {
         Stage(xs, b * 128 + lane + 32 * j, v[j]);
     }
     __syncthreads();
-    float acc;
-    if constexpr (kGroup != 0)
-      acc = GoatRowDot<NB>(c, goat, xs, sums, q);
-    else
-      acc = RowDot<NB>(c, w.scales, xs, q);
+    const float acc = SumRow(weights.Dot(xs, sums));
     if (q == 0)
       (up ? a.up_part : a.gate_part)[std::size_t(ms) * a.ff + row] = acc;
   }
@@ -433,13 +249,14 @@ __device__ __forceinline__ void Combine(const I4rExpertArgs& a, int token,
 
 // grid.x = n_tokens * (hidden / 128) * used * 2: per token and 128-row tile,
 // its slots times the two 64-row halves.
-template<int NB, int kGroup = 0>
+template<int NB, class Format>
 __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
   // Verify batches: the inputs of up to kBatch member tokens are staged
   // together, then each member's dot runs as before (same arithmetic).
   constexpr int kBatch = NB <= 8 ? 8 : 2;
   __shared__ __attribute__((aligned(16))) _Float16 xs[kBatch][NB * 128];
-  __shared__ float sums[kGroup != 0 ? kBatch : 1][kGroup != 0 ? NB * 4 : 1];
+  __shared__ float sums[Format::kInputSums ? kBatch : 1]
+                       [Format::kInputSums ? NB * 4 : 1];
   __shared__ int members[kMaxMembers];
   const int tiles = a.hidden / 128;
   const int per_tile = a.used * 2;
@@ -453,16 +270,9 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
     return;
   const int tid = threadIdx.x, q = tid & 3;
   const int row = tile * 128 + half * 64 + (tid >> 2);
-  const ExpertRow<NB, kGroup> w(a.down, a.down_table, a.hidden, a.ids[slot],
-                                row);
-  GoatLane<kGroup != 0 ? NB : 1> goat;
-  if constexpr (kGroup != 0)
-    goat.Load(w, q);
-  u32x4 c[NB];
-#pragma unroll
-  for (int b = 0; b < NB; ++b)
-    c[b] = __builtin_nontemporal_load(
-        reinterpret_cast<const u32x4*>(w.codes + b * 64 + q * 16));
+  const typename Format::template Row<NB> w(a.down, a.down_table, a.hidden,
+                                            a.ids[slot], row);
+  typename Format::template Lane<NB> weights(w, q);
 #pragma unroll 1
   for (int m0 = 0; m0 < n_mem; m0 += kBatch) {
     const int nb = min(kBatch, n_mem - m0);
@@ -473,7 +283,7 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
       for (int i = tid; i < NB * 128; i += kThreads) {
         const float x = din[i];
         Stage(xs[k], i, x);
-        if constexpr (kGroup != 0) {
+        if constexpr (Format::kInputSums) {
           // A wave holds 32 consecutive values.
           float sum = x;
 #pragma unroll
@@ -487,15 +297,9 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
     __syncthreads();
 #pragma unroll 1
     for (int k = 0; k < nb; ++k) {
-      // Unpack the codes per member, not once for all of them.
-#pragma unroll
-      for (int b = 0; b < NB; ++b)
-        asm volatile("" : "+v"(c[b]));
-      float acc;
-      if constexpr (kGroup != 0)
-        acc = GoatRowDot<NB>(c, goat, xs[k], sums[k], q);
-      else
-        acc = RowDot<NB>(c, w.scales, xs[k], q);
+      weights.Repeat();
+      const float acc =
+          SumRow(weights.Dot(xs[k], sums[Format::kInputSums ? k : 0]));
       if (q == 0)
         a.down_part[std::size_t(members[m0 + k]) * a.hidden + row] = acc;
     }
@@ -533,7 +337,6 @@ __global__ void RepackKernel(const std::uint8_t* __restrict__ src,
 // finishes them), decodes the codes to f16 in registers and multiplies on
 // the matrix cores. Down writes each slot's output; CombineKernel then
 // combines every token.
-typedef _Float16 v16h __attribute__((ext_vector_type(16)));
 typedef float v8f __attribute__((ext_vector_type(8)));
 
 constexpr int kTileRows = 256;
@@ -552,44 +355,6 @@ struct Tile {
   };
 };
 
-// Sixteen f16 weights of one row: the low nibbles of a 16-byte quarter
-// (values 16q..) or the high ones (64 + 16q..), times the block scale.
-__device__ __forceinline__ v16h DecodeK16(u32x4 c, bool high, half2_t scale) {
-  const half2_t bias = AsHalf2(0x64086408u);
-  v16h f;
-  half2_t* h = reinterpret_cast<half2_t*>(&f);
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const std::uint32_t t = (high ? (c[k] >> 4) : c[k]) & 0x0F0F0F0Fu;
-    h[2 * k] =
-        (AsHalf2(__builtin_amdgcn_perm(0x64646464u, t, 0x04010400u)) - bias) *
-        scale;
-    h[2 * k + 1] =
-        (AsHalf2(__builtin_amdgcn_perm(0x64646464u, t, 0x04030402u)) - bias) *
-        scale;
-  }
-  return f;
-}
-
-// DecodeK16 of a Goat row: each weight also gets its group's bias.
-__device__ __forceinline__ v16h DecodeK16(u32x4 c, bool high, half2_t scale,
-                                          half2_t offset) {
-  const half2_t bias = AsHalf2(0x64086408u);
-  v16h f;
-  half2_t* h = reinterpret_cast<half2_t*>(&f);
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const std::uint32_t t = (high ? (c[k] >> 4) : c[k]) & 0x0F0F0F0Fu;
-    h[2 * k] = __builtin_elementwise_fma(
-        AsHalf2(__builtin_amdgcn_perm(0x64646464u, t, 0x04010400u)) - bias,
-        scale, offset);
-    h[2 * k + 1] = __builtin_elementwise_fma(
-        AsHalf2(__builtin_amdgcn_perm(0x64646464u, t, 0x04030402u)) - bias,
-        scale, offset);
-  }
-  return f;
-}
-
 // acc += a * b (wave32 16x16x16, f16 in, f32 accumulate). Written as
 // assembly: through the builtin, gfx1151's 16-bit lowering rebuilt the
 // decoded operand before every instruction.
@@ -601,65 +366,22 @@ __device__ __forceinline__ void WmmaF16(v8f& acc, const v16h& a,
       : "v"(__builtin_bit_cast(u32x8, a)), "v"(__builtin_bit_cast(u32x8, b)));
 }
 
-// A block's scales, by group, and for Goat its biases.
-template<int kGroup>
-struct BlockScales {
-  static constexpr int kGroups = 128 / kGroup;
-  half2_t scale[kGroups], bias[kGroups];
-  // Weights 16 kk.. of the block, from the codes that hold them.
-  __device__ __forceinline__ v16h Decode(u32x4 c, int kk) const {
-    // 128-token items know the half only at run time: both halves' groups are
-    // read at fixed places, since an indexed read would put them in scratch.
-    const bool high = kk >= 4;
-    const int lo = (kk & 3) * 16 / kGroup, hi = lo + kGroups / 2;
-    return DecodeK16(c, high, high ? scale[hi] : scale[lo],
-                     high ? bias[hi] : bias[lo]);
-  }
-};
-template<>
-struct BlockScales<0> {
-  half2_t scale;
-  __device__ __forceinline__ v16h Decode(u32x4 c, int kk) const {
-    return DecodeK16(c, kk >= 4, scale);
-  }
-};
-
-// The two row tiles of a wave: codes and scales of block b.
-template<int NB, int kGroup>
+// The two row tiles of a wave.
+template<int NB, class Format>
 struct Rows {
-  const ExpertRow<NB, kGroup> row[2];
-  __device__ void Load(int b, u32x4 (&c)[2][4],
-                       BlockScales<kGroup> (&s)[2]) const {
+  const typename Format::template Row<NB> row[2];
+  __device__ void Load(int b, typename Format::Block (&w)[2]) const {
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-#pragma unroll
-      for (int q = 0; q < 4; ++q)
-        c[i][q] =
-            *reinterpret_cast<const u32x4*>(row[i].codes + b * 64 + q * 16);
-      if constexpr (kGroup == 0) {
-        const _Float16 v = __builtin_bit_cast(_Float16, row[i].scales[b]);
-        s[i].scale = half2_t{v, v};
-      } else {
-#pragma unroll
-        for (int g = 0; g < BlockScales<kGroup>::kGroups; ++g) {
-          float scale, bias;
-          row[i].Load(b, g, scale, bias);
-          const auto v = static_cast<_Float16>(scale);
-          const auto o = static_cast<_Float16>(bias);
-          s[i].scale[g] = half2_t{v, v};
-          s[i].bias[g] = half2_t{o, o};
-        }
-      }
-    }
+    for (int i = 0; i < 2; ++i)
+      w[i].Load(row[i], b);
   }
 };
 
 // One staged part of a 128-value block against the wave's two row tiles,
 // for the item's filled 16-token groups (all of them with kFull).
-template<int kTok, bool kFull, int kGroup>
+template<int kTok, bool kFull, class Block>
 __device__ __forceinline__ void PromptStage(const typename Tile<kTok>::Lds& s,
-                                            int buf, const u32x4 (&c)[2][4],
-                                            const BlockScales<kGroup> (&sc)[2],
+                                            int buf, const Block (&w)[2],
                                             v8f (&acc)[2][kTok / 16],
                                             int n_groups, int stage) {
   using T = Tile<kTok>;
@@ -667,8 +389,8 @@ __device__ __forceinline__ void PromptStage(const typename Tile<kTok>::Lds& s,
 #pragma unroll
   for (int kk = 0; kk < T::kStage / 16; ++kk) {
     const int part = T::kStages == 1 ? kk : stage * 4 + kk;
-    const v16h a0 = sc[0].Decode(c[0][kk & 3], part);
-    const v16h a1 = sc[1].Decode(c[1][kk & 3], part);
+    const v16h a0 = w[0].Weights(kk & 3, part);
+    const v16h a1 = w[1].Weights(kk & 3, part);
 #pragma unroll
     for (int j = 0; j < T::kGroups; ++j) {
       if (!kFull && j >= n_groups)
@@ -753,10 +475,10 @@ struct Item {
 
 // Runs the K walk: the next stage's input (and, for 64-token items, codes)
 // is fetched while this stage multiplies.
-template<int NB, int kTok, bool kFull, typename X, int kGroup, typename Fetch,
+template<int NB, int kTok, bool kFull, typename X, class Format, typename Fetch,
          typename Put>
 __device__ __forceinline__ void PromptWalk(typename Tile<kTok>::Lds& s,
-                                           const Rows<NB, kGroup>& rows,
+                                           const Rows<NB, Format>& rows,
                                            v8f (&acc)[2][kTok / 16],
                                            int n_groups, Fetch fetch, Put put) {
   using T = Tile<kTok>;
@@ -765,9 +487,8 @@ __device__ __forceinline__ void PromptWalk(typename Tile<kTok>::Lds& s,
 #pragma unroll
     for (int j = 0; j < T::kGroups; ++j)
       acc[i][j] = v8f{};
-  u32x4 c[2][4], cn[2][4];
-  BlockScales<kGroup> sc[2], scn[2];
-  rows.Load(0, c, sc);
+  typename Format::Block w[2], next[2];
+  rows.Load(0, w);
   X x;
   fetch(0, x);
   put(0, x);
@@ -780,22 +501,18 @@ __device__ __forceinline__ void PromptWalk(typename Tile<kTok>::Lds& s,
     if (more) {
       // 128-token items hold twice the accumulators: no code prefetch.
       if constexpr (kTok == 64)
-        rows.Load(g + 1, cn, scn);
+        rows.Load(g + 1, next);
       fetch(g + 1, x);
     }
-    PromptStage<kTok, kFull, kGroup>(s, g & 1, c, sc, acc, n_groups, stage);
+    PromptStage<kTok, kFull>(s, g & 1, w, acc, n_groups, stage);
     if (more) {
       put((g + 1) & 1, x);
       if constexpr (kTok == 64) {
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-          sc[i] = scn[i];
-#pragma unroll
-          for (int q = 0; q < 4; ++q)
-            c[i][q] = cn[i][q];
-        }
+        for (int i = 0; i < 2; ++i)
+          w[i] = next[i];
       } else if (stage == T::kStages - 1) {
-        rows.Load(g / T::kStages + 1, c, sc);
+        rows.Load(g / T::kStages + 1, w);
       }
     }
     __syncthreads();
@@ -803,7 +520,7 @@ __device__ __forceinline__ void PromptWalk(typename Tile<kTok>::Lds& s,
 }
 
 // grid.x = (ff / 128) * items. 128-token items write the down input in f16.
-template<int NB, int kTok, int kGroup = 0>
+template<int NB, class Format, int kTok>
 __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
     I4rExpertArgs a) {
   using T = Tile<kTok>;
@@ -816,11 +533,11 @@ __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
   // Wave w: row tiles 2w, 2w + 1 of 16 rows; rows 0-127 gate, 128-255 up.
   const auto expert_row = [&](int i) {
     const int r = (2 * wave + i) * 16 + (lane & 15);
-    return ExpertRow<NB, kGroup>(r < 128 ? a.gate : a.up,
-                                 r < 128 ? a.gate_table : a.up_table, a.ff,
-                                 it.expert, tile * 128 + (r & 127));
+    return typename Format::template Row<NB>(
+        r < 128 ? a.gate : a.up, r < 128 ? a.gate_table : a.up_table, a.ff,
+        it.expert, tile * 128 + (r & 127));
   };
-  const Rows<NB, kGroup> rows{{expert_row(0), expert_row(1)}};
+  const Rows<NB, Format> rows{{expert_row(0), expert_row(1)}};
   const int st = tid / T::kPerToken, c0 = (tid % T::kPerToken) * 32;
   const __half* xr =
       st < it.n_tok
@@ -896,18 +613,18 @@ __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
 // Writes each slot's output: f32 stores, or with kHalf coalesced f16 rows;
 // kRot (with kHalf) rotates each 128-row block first (sv_down * H), so the
 // slot rows are final and the weighted sum can run elsewhere.
-template<int NB, int kTok, bool kHalf, bool kRot, bool kFull, int kGroup>
+template<int NB, class Format, int kTok, bool kHalf, bool kRot, bool kFull>
 __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
                                                typename Tile<kTok>::Lds& s,
                                                const Item& it, int tile) {
   using T = Tile<kTok>;
   const int tid = threadIdx.x, wave = tid / kWave, lane = tid & (kWave - 1);
   const auto expert_row = [&](int i) {
-    return ExpertRow<NB, kGroup>(
+    return typename Format::template Row<NB>(
         a.down, a.down_table, a.hidden, it.expert,
         tile * kTileRows + (2 * wave + i) * 16 + (lane & 15));
   };
-  const Rows<NB, kGroup> rows{{expert_row(0), expert_row(1)}};
+  const Rows<NB, Format> rows{{expert_row(0), expert_row(1)}};
   const int st = tid / T::kPerToken, c0 = (tid % T::kPerToken) * 32;
   const std::size_t din =
       st < it.n_tok ? std::size_t(a.group_slots[it.first + st]) * NB * 128 + c0
@@ -1029,7 +746,7 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
 }
 
 // grid.x = (hidden / 256) * items.
-template<int NB, int kTok, bool kHalf, bool kRot, int kGroup = 0>
+template<int NB, class Format, int kTok, bool kHalf, bool kRot>
 __global__ __launch_bounds__(kThreads) void DownPromptKernel(I4rExpertArgs a) {
   __shared__ __attribute__((aligned(16))) typename Tile<kTok>::Lds s;
   const int tiles = a.hidden / kTileRows, tile = blockIdx.x % tiles;
@@ -1039,9 +756,9 @@ __global__ __launch_bounds__(kThreads) void DownPromptKernel(I4rExpertArgs a) {
   // Full 128-token items skip the per-group checks.
   if constexpr (kTok == 128)
     if (it.n_tok == kTok)
-      return DownPromptBody<NB, kTok, kHalf, kRot, true, kGroup>(a, s, it,
+      return DownPromptBody<NB, Format, kTok, kHalf, kRot, true>(a, s, it,
                                                                  tile);
-  DownPromptBody<NB, kTok, kHalf, kRot, false, kGroup>(a, s, it, tile);
+  DownPromptBody<NB, Format, kTok, kHalf, kRot, false>(a, s, it, tile);
 }
 
 // One wave per (token, 128-row tile), as the decode combine. T is the slot
@@ -1054,113 +771,21 @@ __global__ __launch_bounds__(256) void CombineKernel(I4rExpertArgs a,
     Combine<T>(a, w / (a.hidden / 128), w % (a.hidden / 128));
 }
 
-#define GUFO_I4R_LAUNCH(kernel, blocks, grid, a, stream, ...)                  \
-  switch (blocks) {                                                            \
-    case 1:                                                                    \
-      kernel<1 __VA_OPT__(, ) __VA_ARGS__><<<grid, kThreads, 0, stream>>>(a);  \
-      break;                                                                   \
-    case 2:                                                                    \
-      kernel<2 __VA_OPT__(, ) __VA_ARGS__><<<grid, kThreads, 0, stream>>>(a);  \
-      break;                                                                   \
-    case 4:                                                                    \
-      kernel<4 __VA_OPT__(, ) __VA_ARGS__><<<grid, kThreads, 0, stream>>>(a);  \
-      break;                                                                   \
-    case 5:                                                                    \
-      kernel<5 __VA_OPT__(, ) __VA_ARGS__><<<grid, kThreads, 0, stream>>>(a);  \
-      break;                                                                   \
-    case 8:                                                                    \
-      kernel<8 __VA_OPT__(, ) __VA_ARGS__><<<grid, kThreads, 0, stream>>>(a);  \
-      break;                                                                   \
-    case 16:                                                                   \
-      kernel<16 __VA_OPT__(, ) __VA_ARGS__><<<grid, kThreads, 0, stream>>>(a); \
-      break;                                                                   \
-    case 20:                                                                   \
-      kernel<20 __VA_OPT__(, ) __VA_ARGS__><<<grid, kThreads, 0, stream>>>(a); \
-      break;                                                                   \
-    default:                                                                   \
-      return false;                                                            \
-  }                                                                            \
-  return hipGetLastError() == hipSuccess
-
-// The same kernels for Goat experts, for Qwen4's widths (hidden 2,048, ff 512).
-#define GUFO_GOAT_GROUP(kernel, NB, group, grid, a, stream, ...) \
-  switch (group) {                                               \
-    case 128:                                                    \
-      kernel<NB __VA_OPT__(, ) __VA_ARGS__, 128>                 \
-          <<<grid, kThreads, 0, stream>>>(a);                    \
-      break;                                                     \
-    case 64:                                                     \
-      kernel<NB __VA_OPT__(, ) __VA_ARGS__, 64>                  \
-          <<<grid, kThreads, 0, stream>>>(a);                    \
-      break;                                                     \
-    case 32:                                                     \
-      kernel<NB __VA_OPT__(, ) __VA_ARGS__, 32>                  \
-          <<<grid, kThreads, 0, stream>>>(a);                    \
-      break;                                                     \
-    default:                                                     \
-      return false;                                              \
-  }                                                              \
-  return hipGetLastError() == hipSuccess
-
-bool GoatGateUp(const I4rExpertArgs& a, int tile, std::uint32_t grid,
-                hipStream_t stream) {
-  if (!GoatExpertsSupported(a.hidden, a.ff))
-    return false;
-  if (tile == 128) {
-    GUFO_GOAT_GROUP(GateUpPromptKernel, 16, a.gate_group, grid, a, stream, 128);
-  }
-  if (tile == 64) {
-    GUFO_GOAT_GROUP(GateUpPromptKernel, 16, a.gate_group, grid, a, stream, 64);
-  }
-  GUFO_GOAT_GROUP(GateUpKernel, 16, a.gate_group, grid, a, stream);
-}
-
-bool GoatDown(const I4rExpertArgs& a, int tile, std::uint32_t grid,
-              hipStream_t stream) {
-  if (!GoatExpertsSupported(a.hidden, a.ff))
-    return false;
-  if (tile == 128) {
-    if (a.rotated_slots) {
-      GUFO_GOAT_GROUP(DownPromptKernel, 4, a.down_group, grid, a, stream, 128,
-                      true, true);
-    }
-    GUFO_GOAT_GROUP(DownPromptKernel, 4, a.down_group, grid, a, stream, 128,
-                    true, false);
-  }
-  if (tile == 64) {
-    if (a.rotated_slots) {
-      GUFO_GOAT_GROUP(DownPromptKernel, 4, a.down_group, grid, a, stream, 64,
-                      true, true);
-    }
-    GUFO_GOAT_GROUP(DownPromptKernel, 4, a.down_group, grid, a, stream, 64,
-                    true, false);
-  }
-  GUFO_GOAT_GROUP(DownKernel, 4, a.down_group, grid, a, stream);
-}
-
-bool Built(std::uint32_t width) {
-  switch (width / 128) {
-    case 1:
-    case 2:
-    case 4:
-    case 5:
-    case 8:
-    case 16:
-    case 20:
-      return width % 128 == 0;
-    default:
-      return false;
-  }
-}
+#define GUFO_EXPERT_LAUNCH(kernel, hidden, type, width, grid, a, stream, ...) \
+  (WithExpertFormat<hidden>(ExpertFormats{}, type, width,                     \
+                            [&]<int NB, class F>() {                          \
+                              kernel<NB, F __VA_OPT__(, ) __VA_ARGS__>        \
+                                  <<<grid, kThreads, 0, stream>>>(a);         \
+                            }) &&                                             \
+   hipGetLastError() == hipSuccess)
 
 }  // namespace
 
-bool I4rExpertsSupported(std::uint32_t hidden, std::uint32_t ff) {
-  return Built(hidden) && Built(ff);
-}
-
-bool GoatExpertsSupported(std::uint32_t hidden, std::uint32_t ff) {
-  return hidden == 2048 && ff == 512;
+bool ExpertsSupported(std::uint32_t type, std::uint32_t hidden,
+                      std::uint32_t ff) {
+  const auto listed = []<int NB, class F>() {};
+  return WithExpertFormat<true>(ExpertFormats{}, type, hidden, listed) &&
+         WithExpertFormat<false>(ExpertFormats{}, type, ff, listed);
 }
 
 // Tokens a prompt-pass item takes; 0 for the decode kernels.
@@ -1191,19 +816,15 @@ bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream) {
     GroupScatterKernel<<<(slots + 255) / 256, 256, 0, stream>>>(
         a.ids, slots, a.group_cursor, a.group_slots);
     RotateInputKernel<<<(blocks + 7) / 8, 256, 0, stream>>>(a, blocks);
-    if (a.gate_group != 0)
-      return GoatGateUp(a, tile, (a.ff / 128) * items, stream);
-    if (tile == 128) {
-      GUFO_I4R_LAUNCH(GateUpPromptKernel, a.hidden / 128, (a.ff / 128) * items,
-                      a, stream, 128);
-    }
-    GUFO_I4R_LAUNCH(GateUpPromptKernel, a.hidden / 128, (a.ff / 128) * items, a,
-                    stream, 64);
+    const std::uint32_t grid = (a.ff / 128) * items;
+    return tile == 128
+               ? GUFO_EXPERT_LAUNCH(GateUpPromptKernel, true, a.gate_type,
+                                    a.hidden, grid, a, stream, 128)
+               : GUFO_EXPERT_LAUNCH(GateUpPromptKernel, true, a.gate_type,
+                                    a.hidden, grid, a, stream, 64);
   }
-  if (a.gate_group != 0)
-    return GoatGateUp(a, 0, a.n_tokens * a.used * (a.ff / 32), stream);
-  GUFO_I4R_LAUNCH(GateUpKernel, a.hidden / 128,
-                  a.n_tokens * a.used * (a.ff / 32), a, stream);
+  return GUFO_EXPERT_LAUNCH(GateUpKernel, true, a.gate_type, a.hidden,
+                            a.n_tokens * a.used * (a.ff / 32), a, stream);
 }
 
 bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
@@ -1213,29 +834,17 @@ bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
     // Slot outputs are f16 rows; rotated ones leave the MoE epilogue to the
     // caller's combine.
     const bool rot = a.rotated_slots;
-    const auto down = [&]() -> bool {
-      if (a.down_group != 0)
-        return GoatDown(a, tile, (a.hidden / kTileRows) * items, stream);
-      if (rot) {
-        if (tile == 128) {
-          GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
-                          (a.hidden / kTileRows) * items, a, stream, 128, true,
-                          true);
-        }
-        GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
-                        (a.hidden / kTileRows) * items, a, stream, 64, true,
-                        true);
-      }
-      if (tile == 128) {
-        GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
-                        (a.hidden / kTileRows) * items, a, stream, 128, true,
-                        false);
-      }
-      GUFO_I4R_LAUNCH(DownPromptKernel, a.ff / 128,
-                      (a.hidden / kTileRows) * items, a, stream, 64, true,
-                      false);
+    const std::uint32_t grid = (a.hidden / kTileRows) * items;
+    const auto down = [&]<int kTok, bool kRot>() {
+      return GUFO_EXPERT_LAUNCH(DownPromptKernel, false, a.down_type, a.ff,
+                                grid, a, stream, kTok, true, kRot);
     };
-    if (!down())
+    const bool launched = tile == 128
+                              ? (rot ? down.template operator()<128, true>()
+                                     : down.template operator()<128, false>())
+                              : (rot ? down.template operator()<64, true>()
+                                     : down.template operator()<64, false>());
+    if (!launched)
       return false;
     if (rot)
       return true;  // the caller sums the rotated slot rows
@@ -1243,10 +852,9 @@ bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
     CombineKernel<_Float16><<<(total + 7) / 8, 256, 0, stream>>>(a, total);
     return hipGetLastError() == hipSuccess;
   }
-  if (a.down_group != 0)
-    return GoatDown(a, 0, a.n_tokens * (a.hidden / 128) * a.used * 2, stream);
-  GUFO_I4R_LAUNCH(DownKernel, a.ff / 128,
-                  a.n_tokens * (a.hidden / 128) * a.used * 2, a, stream);
+  return GUFO_EXPERT_LAUNCH(DownKernel, false, a.down_type, a.ff,
+                            a.n_tokens * (a.hidden / 128) * a.used * 2, a,
+                            stream);
 }
 
 bool I4rRepack(const void* src, void* dst, std::size_t n_blocks,

@@ -312,8 +312,13 @@ void TestGoat(std::uint32_t n_tokens, bool prompt, std::uint32_t gate_group,
                         .ff = kF,
                         .used = kUsed,
                         .n_tokens = n_tokens};
-  a.gate_group = gate_group;
-  a.down_group = down_group;
+  const auto type = [](std::uint32_t group) {
+    return group == 128  ? gufo::quant::kGoat4s7
+           : group == 64 ? gufo::quant::kGoat4s6
+                         : gufo::quant::kGoat4s5;
+  };
+  a.gate_type = type(gate_group);
+  a.down_type = type(down_group);
   if (prompt) {
     a.group_offsets = zeros(kExperts + 1);
     a.group_cursor = zeros(kExperts);
@@ -400,8 +405,8 @@ int main() {
     std::cout << "SKIP: no GPU\n";
     return 77;
   }
-  Expect(rocm::I4rExpertsSupported(2560, 640) &&
-             !rocm::I4rExpertsSupported(2560, 700),
+  Expect(rocm::ExpertsSupported(gufo::quant::kI4r7s, 2560, 640) &&
+             !rocm::ExpertsSupported(gufo::quant::kI4r7s, 2560, 700),
          "supported geometries");
   TestBatch(1);           // decode
   TestBatch(3);           // verify: tokens share experts
