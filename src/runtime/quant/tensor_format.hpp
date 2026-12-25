@@ -13,11 +13,11 @@
 
 namespace gufo::quant {
 
-// Tensor formats core does not define. An extension registers how a format is
-// laid out and how to decode it on the CPU; a model that finds a tensor it
-// cannot read natively asks for the decoder and converts the rows to a type it
-// runs. Formats are looked up when a file opens and when its weights load,
-// never during inference.
+// Tensor formats a model does not have to know. An extension, or Gufo for a
+// GGML type, registers how a format is laid out and how to decode it on the
+// CPU; a model that finds a tensor it cannot read natively asks for the decoder
+// and converts the rows to a type it runs. Formats are looked up when a file
+// opens and when its weights load, never during inference.
 
 /// One matrix of a tensor (a 3-D tensor holds several, back to back).
 struct TensorFormatMatrix {
@@ -76,8 +76,8 @@ struct TensorFormat {
 
 /// Registers a format, or replaces the one with its id. Like the other
 /// extension registrations this precedes any model load and is not
-/// synchronized with lookups. Throws std::invalid_argument for an id core
-/// defines or an incomplete description.
+/// synchronized with lookups. Throws std::invalid_argument for an incomplete
+/// description, or one that differs from core's for a type core defines.
 void RegisterTensorFormat(TensorFormat format);
 
 /// The format of tensors of type `id` in `file`, or null when none is
