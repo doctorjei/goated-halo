@@ -608,8 +608,12 @@ struct BlockScales {
   half2_t scale[kGroups], bias[kGroups];
   // Weights 16 kk.. of the block, from the codes that hold them.
   __device__ __forceinline__ v16h Decode(u32x4 c, int kk) const {
-    const int g = kk * 16 / kGroup;
-    return DecodeK16(c, kk >= 4, scale[g], bias[g]);
+    // 128-token items know the half only at run time: both halves' groups are
+    // read at fixed places, since an indexed read would put them in scratch.
+    const bool high = kk >= 4;
+    const int lo = (kk & 3) * 16 / kGroup, hi = lo + kGroups / 2;
+    return DecodeK16(c, high, high ? scale[hi] : scale[lo],
+                     high ? bias[hi] : bias[lo]);
   }
 };
 template<>
