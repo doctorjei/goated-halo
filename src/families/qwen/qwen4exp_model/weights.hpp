@@ -16,6 +16,7 @@
 
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
+#include "src/runtime/quant/format_ids.hpp"
 
 namespace gufo::models::qwen4exp {
 
@@ -108,13 +109,11 @@ struct LayerRotation {
   TensorRef sv_up;       ///< [expert_ff]
   TensorRef su_down;     ///< [expert_ff]
   TensorRef sv_down;     ///< [hidden]
-  /// Goat experts (goat_format.hpp): the signs are bound for kernels that run
-  /// them as stored; TensorRef::converted holds the unrotated weights.
-  bool goat{false};
+  /// Experts in registered formats that are stored rotated: the signs are
+  /// bound for an engine whose kernels run them as stored. Another converts
+  /// them (TensorRef::converted), which undoes the rotation.
+  bool stored{false};
 };
-
-/// Weights per group of a tensor stored as Goat, or zero.
-[[nodiscard]] std::uint32_t GoatGroupOf(const TensorRef& t) noexcept;
 
 /// Names the GGUF file, beside the model, that holds the n-gram table
 /// (per_layer_token_embd.weight) instead of the model, so model variants
@@ -199,11 +198,15 @@ struct EncodedDense {
   TensorRef sv;  ///< f16 [rows]
   const float* su_device{nullptr};
   const float* sv_device{nullptr};
-  unsigned bits{4};  ///< Per value; 5 for EXL3 (exl3_format.hpp).
+  unsigned bits{4};  ///< Per value.
 };
 
-/// Bits per value of an ht tensor kept in place for the stages (4 for HT4, 5
-/// for EXL3-5b, whose bytes `converted` names), or zero for another tensor.
+/// The registered formats the projections the stages run take as stored. The
+/// other registered formats are converted there.
+inline constexpr std::uint32_t kProjectionFormats[] = {quant::kExl3b5};
+
+/// Bits per value of a projection kept in place for the stages (4 for HT4, else
+/// those of its kProjectionFormats format), or zero for another tensor.
 [[nodiscard]] unsigned HtBitsOf(const TensorRef& t) noexcept;
 
 /// Rows [row0, row0 + n) of the two-dimensional tensor `whole`, as a view of

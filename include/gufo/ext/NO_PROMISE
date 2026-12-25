@@ -157,6 +157,7 @@ src/runtime/lora/text_adapter.hpp
 src/runtime/mem/ledger.hpp
 src/runtime/mem/remap_barrier.hpp
 src/runtime/mem/shared_rows.hpp
+src/runtime/quant/format_ids.hpp
 src/runtime/quant/ggml_dequant.hpp
 src/runtime/quant/ggml_gemm.hpp
 src/runtime/quant/tensor_format.hpp

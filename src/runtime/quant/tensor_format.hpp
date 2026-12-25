@@ -50,6 +50,11 @@ struct TensorFormat {
   /// Rows that decode together, or zero when only a whole matrix does (its
   /// parts are not in row order, or its rows are mixed).
   std::uint32_t row_group{1};
+  /// Not zero: a matrix is stored rotated on both sides in blocks of this many
+  /// weights, so each tensor needs a rotation.* record (rotation_metadata.hpp).
+  /// `decode` undoes the rotation; a kernel that runs the bytes as stored
+  /// applies it to its input and output.
+  std::uint32_t rotation_block{0};
   /// Names the other tensors of `file` that decoding `tensor` reads. Null:
   /// none.
   std::vector<std::string> (*sides)(const core::GgufReader& file,

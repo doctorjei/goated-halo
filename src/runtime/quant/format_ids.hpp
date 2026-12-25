@@ -21,6 +21,11 @@ inline constexpr std::uint32_t kExl3 = 132;        ///< EXL3, mul1 codebook.
   return code | log2_group << 8 | bits << 12;
 }
 
+/// The bits per value of type `id`.
+[[nodiscard]] constexpr std::uint32_t FormatBits(std::uint32_t id) noexcept {
+  return id >> 12;
+}
+
 inline constexpr std::uint32_t kI4r7s = 128;  ///< Until that format goes.
 inline constexpr std::uint32_t kGoat4s5 = FormatId(kGoatStream, 4, 5);
 inline constexpr std::uint32_t kGoat4s6 = FormatId(kGoatStream, 4, 6);
@@ -31,7 +36,7 @@ inline constexpr std::uint32_t kExl3b5 = FormatId(kExl3, 5);
 /// subcode or another code.
 [[nodiscard]] inline std::string FormatIdName(std::uint32_t id) {
   const std::uint32_t code = id & 0xFF;
-  const std::string bits = std::to_string(id >> 12);
+  const std::string bits = std::to_string(FormatBits(id));
   const std::string group = std::to_string(id >> 8 & 0xF);
   if (id >> 8 == 0 || id >> 16 != 0)
     return {};

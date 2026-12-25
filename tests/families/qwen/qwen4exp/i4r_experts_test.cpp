@@ -12,6 +12,7 @@
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/runtime/quant/i4r_rotation.hpp"
+#include "src/runtime/quant/tensor_format.hpp"
 #include "tests/fixtures/gguf_builder.hpp"
 
 namespace {
@@ -21,6 +22,10 @@ using gufo::core::GgmlType;
 
 constexpr std::uint64_t kHidden = 256;
 constexpr std::uint64_t kFf = 128;
+constexpr auto kI4r128 = static_cast<std::uint32_t>(GgmlType::kI4R128);
+constexpr std::uint32_t kRotatedA = 202;
+constexpr std::uint32_t kRotatedB = 203;
+constexpr std::uint32_t kPlain = 204;
 
 void Expect(bool ok, std::string_view message) {
   if (!ok) {
@@ -41,7 +46,28 @@ struct ExpertFile {
   std::uint32_t block{128};
   std::string_view up_input{"blk.0.ffn_experts_rot.su"};
   int sign_tensors{5};
+  /// Of gate, up and down: a built-in type, or one RegisterFormats registers.
+  std::uint32_t types[3]{kI4r128, kI4r128, kI4r128};
+  /// Whether registered formats get their signs bound.
+  bool stored{false};
 };
+
+/// Formats the engine has never heard of, laid out as I4R128: two stored
+/// rotated and one not.
+void RegisterFormats() {
+  for (const std::uint32_t id : {kRotatedA, kRotatedB, kPlain}) {
+    gufo::quant::RegisterTensorFormat(
+        {.id = id,
+         .name = "test-" + std::to_string(id),
+         .block_cols = 128,
+         .block_bytes = 66,
+         .row_group = 0,
+         .rotation_block = id == kPlain ? 0U : 128U,
+         .decode = [](const gufo::quant::TensorFormatMatrix&, std::uint64_t,
+                      std::uint64_t, float*) noexcept { return true; },
+         .golden = {{}}});
+  }
+}
 
 std::string BindExperts(const ExpertFile& f, bool mixed = false) {
   const std::string_view signs[] = {
@@ -71,13 +97,16 @@ std::string BindExperts(const ExpertFile& f, bool mixed = false) {
     builder.AddMetadataStringArray("rotation.output_signs",
                                    {signs[1], signs[2], signs[4]});
   }
+  for (const std::uint32_t id : {kRotatedA, kRotatedB, kPlain})
+    builder.AddMetadataString("gufo.format." + std::to_string(id),
+                              "test-" + std::to_string(id));
   constexpr std::uint64_t kExpertBytes = kHidden * kFf / 128 * 66;
   builder.AddTensor("blk.0.ffn_gate_exps.weight", {kHidden, kFf, 1},
-                    GgmlType::kI4R128, 0);
+                    static_cast<GgmlType>(f.types[0]), 0);
   builder.AddTensor("blk.0.ffn_up_exps.weight", {kHidden, kFf, 1},
-                    GgmlType::kI4R128, kExpertBytes);
+                    static_cast<GgmlType>(f.types[1]), kExpertBytes);
   builder.AddTensor("blk.0.ffn_down_exps.weight", {kFf, kHidden, 1},
-                    GgmlType::kI4R128, 2 * kExpertBytes);
+                    static_cast<GgmlType>(f.types[2]), 2 * kExpertBytes);
   for (int i = 0; i < f.sign_tensors; ++i)
     builder.AddTensor(signs[i], {sizes[i]}, GgmlType::kF16,
                       3 * kExpertBytes + i * 1024);
@@ -99,11 +128,26 @@ std::string BindExperts(const ExpertFile& f, bool mixed = false) {
   fn::LayerWeights l;
   l.ffn_gate_exps.type = l.ffn_up_exps.type = GgmlType::kI4R128;
   l.ffn_down_exps.type = mixed ? GgmlType::kQ8_0 : GgmlType::kI4R128;
+  if (f.types[0] != kI4r128) {
+    fn::TensorRef* const tensors[] = {&l.ffn_gate_exps, &l.ffn_up_exps,
+                                      &l.ffn_down_exps};
+    const char* const names[] = {"blk.0.ffn_gate_exps.weight",
+                                 "blk.0.ffn_up_exps.weight",
+                                 "blk.0.ffn_down_exps.weight"};
+    for (int i = 0; i < 3; ++i) {
+      tensors[i]->type = GgmlType::kQ8_0;
+      tensors[i]->converted = gufo::quant::BindFormattedTensor(
+          *reader, *reader->FindTensor(names[i]), error);
+      Expect(tensors[i]->converted != nullptr, "a registered tensor: " + error);
+    }
+  }
   error.clear();
   const bool ok = fn::BindExpertRotation(*reader, 0, kHidden, kFf, l, &error);
-  Expect(ok == error.empty() && l.rotation.rotated == ok,
+  const bool built_in = f.types[0] == kI4r128;
+  Expect(ok == error.empty() && l.rotation.rotated == (ok && built_in) &&
+             l.rotation.stored == f.stored,
          "rotation binding reports its result: " + error);
-  if (ok)
+  if (l.rotation.rotated || l.rotation.stored)
     Expect(l.rotation.su_experts.name == signs[0] &&
                l.rotation.sv_gate.name == signs[1] &&
                l.rotation.sv_up.name == signs[2] &&
@@ -135,6 +179,20 @@ void TestBind() {
                   "must share their input signs", "gate and up input signs");
   ExpectBindError({.sign_tensors = 4}, "not in the file",
                   "missing sign tensor");
+}
+
+// Registered formats bind by what they declare, whatever their names.
+void TestBindRegistered() {
+  const std::string bound =
+      BindExperts({.types = {kRotatedA, kRotatedA, kRotatedB}, .stored = true});
+  Expect(bound.empty(), "rotated formats bind their signs: " + bound);
+  for (const ExpertFile& f :
+       {ExpertFile{.types = {kRotatedA, kRotatedB, kRotatedA}},
+        ExpertFile{.types = {kRotatedA, kRotatedA, kPlain}},
+        ExpertFile{.records = false, .types = {kPlain, kPlain, kPlain}},
+        ExpertFile{.up_input = "blk.0.ffn_down_exps_rot.sv",
+                   .types = {kRotatedA, kRotatedA, kRotatedA}}})
+    Expect(BindExperts(f).empty(), "other mixes are left to conversion");
 }
 
 // A rotated tensor on a path that runs it unrotated is refused.
@@ -262,6 +320,8 @@ void TestReferenceMoe() {
 
 int main() {
   TestBind();
+  RegisterFormats();
+  TestBindRegistered();
   TestUnrotatedPath();
   TestReferenceMoe();
   return 0;

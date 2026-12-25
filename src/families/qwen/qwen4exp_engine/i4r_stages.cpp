@@ -362,7 +362,7 @@ bool TagI4rLayer(const Config& c, models::qwen4exp::LayerWeights& l,
   const auto stored = [](const TensorRef& t) {
     return t.converted->format->id;
   };
-  if (r.goat && supported(stored(l.ffn_gate_exps)) &&
+  if (r.stored && supported(stored(l.ffn_gate_exps)) &&
       supported(stored(l.ffn_down_exps))) {
     const auto tag = [&](TensorRef& t, const TensorRef& in,
                          const TensorRef& out) {

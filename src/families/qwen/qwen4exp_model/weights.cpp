@@ -58,6 +58,22 @@ struct Format {
   }
 }
 
+[[nodiscard]] bool Lists(std::span<const std::uint32_t> formats,
+                         std::uint32_t id) noexcept {
+  return std::ranges::find(formats, id) != formats.end();
+}
+
+/// What a tensor's place in the model takes: built-in types, and registered
+/// formats it runs as stored. Any other registered format is converted.
+struct Accepts {
+  // Implicit: most places take built-in types only.
+  Accepts(std::initializer_list<GgmlType> built_in,
+          std::span<const std::uint32_t> as_stored = {})
+      : types(built_in), stored(as_stored) {}
+  std::initializer_list<GgmlType> types;
+  std::span<const std::uint32_t> stored;
+};
+
 struct Binder {
   const core::GgufReader& reader;
   std::string* error;
@@ -105,6 +121,11 @@ struct Binder {
     return it == rotations->end() ? nullptr : &it->second;
   }
 
+  void FailUnrotated(const std::string& name, std::string_view format) {
+    Fail("tensor " + name + " has a rotation.* record, but its format " +
+         std::string(format) + " runs unrotated");
+  }
+
   /// The record of `name`, a `format` tensor, which must rotate both sides in
   /// blocks of 128 (i4r_rotation.hpp); null on failure.
   const quant::RotationRecord* Rotation128(const std::string& name,
@@ -128,10 +149,12 @@ struct Binder {
     return r;
   }
 
-  /// The rotation of HT4 tensor `name` (cols x rows), or null on failure.
-  const EncodedDense* BindHt4State(const std::string& name, std::uint64_t cols,
-                                   std::uint64_t rows, unsigned bits = 4) {
-    const auto* rotation = Rotation128(name, bits == 4 ? "HT4" : "EXL3");
+  /// The rotation of projection `name` (cols x rows), kept in place in
+  /// `format`, or null on failure.
+  const EncodedDense* BindDenseState(const std::string& name,
+                                     std::uint64_t cols, std::uint64_t rows,
+                                     std::string_view format, unsigned bits) {
+    const auto* rotation = Rotation128(name, format);
     if (rotation == nullptr)
       return nullptr;
     const auto f16 = {GgmlType::kF16};
@@ -208,23 +231,26 @@ struct Binder {
     return t;
   }
 
-  /// Binds the sign vectors of Goat experts when the kernels can run them as
-  /// stored: gate and up in one format, with shared input signs. Others are
-  /// converted.
-  void BindGoatRotation(const std::string& p, std::uint64_t hidden,
-                        std::uint64_t ff, LayerWeights& l) {
-    const std::uint32_t gate_group = GoatGroupOf(l.ffn_gate_exps);
-    if (gate_group == 0 || GoatGroupOf(l.ffn_up_exps) != gate_group ||
-        GoatGroupOf(l.ffn_down_exps) == 0)
+  /// Binds the sign vectors of experts in registered formats that are stored
+  /// rotated, when kernels could run them so: gate and up in one format, with
+  /// shared input signs. Others are converted.
+  void BindStoredRotation(const std::string& p, std::uint64_t hidden,
+                          std::uint64_t ff, LayerWeights& l) {
+    const auto rotated = [](const TensorRef& t) {
+      return t.converted && t.converted->format->rotation_block != 0;
+    };
+    if (!rotated(l.ffn_gate_exps) || !rotated(l.ffn_up_exps) ||
+        !rotated(l.ffn_down_exps) ||
+        l.ffn_gate_exps.converted->format != l.ffn_up_exps.converted->format)
       return;
-    const auto* gate = Rotation128(p + "ffn_gate_exps.weight", "Goat");
-    const auto* up = Rotation128(p + "ffn_up_exps.weight", "Goat");
-    const auto* down = Rotation128(p + "ffn_down_exps.weight", "Goat");
+    const auto* gate = Rotation(p + "ffn_gate_exps.weight");
+    const auto* up = Rotation(p + "ffn_up_exps.weight");
+    const auto* down = Rotation(p + "ffn_down_exps.weight");
     if (gate == nullptr || up == nullptr || down == nullptr ||
         gate->input.signs != up->input.signs)
       return;
     BindSigns(*gate, *up, *down, hidden, ff, l);
-    l.rotation.goat = ok;
+    l.rotation.stored = ok;
   }
 
   void BindSigns(const quant::RotationRecord& gate,
@@ -249,7 +275,7 @@ struct Binder {
                         i4r(l.ffn_down_exps.type);
     const std::string p = "blk." + std::to_string(il) + ".";
     if (rotated == 0)
-      return BindGoatRotation(p, hidden, ff, l);
+      return BindStoredRotation(p, hidden, ff, l);
     if (rotated != 3 || l.ffn_up_exps.type != l.ffn_gate_exps.type ||
         l.ffn_down_exps.type != l.ffn_gate_exps.type)
       return Fail(p + "ffn_*_exps mix I4R128 or I4R7S with other formats");
@@ -268,8 +294,9 @@ struct Binder {
 
   /// Binds `name` with the exact shape and one of the accepted formats.
   TensorRef Get(const std::string& name, std::uint64_t cols, std::uint64_t rows,
-                std::uint64_t experts, std::initializer_list<GgmlType> types,
+                std::uint64_t experts, const Accepts& accepts,
                 bool required = true) {
+    const auto types = accepts.types;
     TensorRef t;
     const auto* info = reader.FindTensor(name);
     if (info == nullptr) {
@@ -292,12 +319,18 @@ struct Binder {
     }
     std::string format_error;
     if (auto stored = quant::BindFormattedTensor(reader, *info, format_error)) {
-      const bool exl3 = stored->format->id == quant::kExl3b5;
+      const quant::TensorFormat& format = *stored->format;
+      if (format.rotation_block != 0) {
+        if (Rotation128(name, format.name) == nullptr)
+          return t;
+      } else if (Rotation(name) != nullptr) {
+        FailUnrotated(name, format.name);
+        return t;
+      }
       t = Converted(std::move(stored), name, info->name, types);
-      // Where the role runs HT4 in place it runs EXL3 too.
-      if (exl3 && ok && experts == 1 &&
-          std::ranges::find(types, GgmlType::kHT4) != types.end())
-        t.format_state = BindHt4State(name, cols, rows, 5);
+      if (ok && Lists(accepts.stored, format.id))
+        t.format_state = BindDenseState(name, cols, rows, format.name,
+                                        quant::FormatBits(format.id));
       return t;
     }
     if (!format_error.empty()) {
@@ -308,8 +341,7 @@ struct Binder {
     // as its rotated values.
     if (info->type != GgmlType::kI4R128 && info->type != GgmlType::kI4R7S &&
         info->type != GgmlType::kHT4 && Rotation(name) != nullptr) {
-      Fail("tensor " + name + " has a rotation.* record, but its format " +
-           std::string(core::ToString(info->type)) + " runs unrotated");
+      FailUnrotated(name, core::ToString(info->type));
       return t;
     }
     bool type_ok = false;
@@ -359,7 +391,7 @@ struct Binder {
       return TensorRef{};
     }
     if (t.type == GgmlType::kHT4)
-      t.format_state = BindHt4State(name, cols, rows);
+      t.format_state = BindDenseState(name, cols, rows, "HT4", 4);
     return t;
   }
 
@@ -441,10 +473,12 @@ struct Binder {
     const std::uint64_t hc_dim = c.HcDim();
     const auto dense = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
                         GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
-    // Projections the stages run also take HT4 in place.
-    const auto staged = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                         GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32,
-                         GgmlType::kHT4};
+    // Projections the stages run also take HT4 and some registered formats in
+    // place.
+    const auto staged_types = {
+        GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K, GgmlType::kBF16,
+        GgmlType::kF16,  GgmlType::kF32,  GgmlType::kHT4};
+    const Accepts staged(staged_types, kProjectionFormats);
     // BF16 routed experts (UD-Q8_K_XL ships them in its MTP block) are
     // re-encoded as Q8_0 at upload, in any layer.
     const auto experts = {GgmlType::kQ4_K,   GgmlType::kQ5_K, GgmlType::kQ6_K,
@@ -674,17 +708,13 @@ std::unique_ptr<NgramTable> OpenPleTable(
                           t.rows, w.config.ple_head_dim, t.type, error_msg);
 }
 
-std::uint32_t GoatGroupOf(const TensorRef& t) noexcept {
-  return t.converted ? quant::GoatGroup(t.converted->format->id) : 0;
-}
-
 unsigned HtBitsOf(const TensorRef& t) noexcept {
   if (t.type == GgmlType::kHT4)
     return 4;
-  return t.format_state != nullptr && t.converted &&
-                 t.converted->format->id == quant::kExl3b5
-             ? 5
-             : 0;
+  if (t.format_state == nullptr || !t.converted ||
+      !Lists(kProjectionFormats, t.converted->format->id))
+    return 0;
+  return quant::FormatBits(t.converted->format->id);
 }
 
 TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0, std::uint64_t n,
@@ -778,8 +808,9 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
                        {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ6_K,
                         GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
   w.output = b.Get("output.weight", c.hidden_size, c.vocab_size, 1,
-                   {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
-                    GgmlType::kF16, GgmlType::kF32, GgmlType::kHT4},
+                   Accepts({GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
+                            GgmlType::kF16, GgmlType::kF32, GgmlType::kHT4},
+                           kProjectionFormats),
                    false);
   if (w.output.empty()) {
     w.output = w.token_embd;
@@ -831,10 +862,10 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
 bool HasEncodedWeights(const ModelWeights& w, const MtpWeights* mtp) noexcept {
   return std::any_of(w.layers.begin(), w.layers.end(),
                      [](const auto& l) {
-                       return l.rotation.rotated || l.rotation.goat;
+                       return l.rotation.rotated || l.rotation.stored;
                      }) ||
          (mtp != nullptr &&
-          (mtp->block.rotation.rotated || mtp->block.rotation.goat)) ||
+          (mtp->block.rotation.rotated || mtp->block.rotation.stored)) ||
          (w.encoded_dense != nullptr && !w.encoded_dense->empty());
 }
 

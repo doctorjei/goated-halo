@@ -262,6 +262,7 @@ src/runtime/mem/state_declaration.hpp
 src/runtime/model/model_config.hpp
 src/runtime/model/reasoning.hpp
 src/runtime/model/session_mode.hpp
+src/runtime/quant/format_ids.hpp
 src/runtime/quant/ggml_dequant.hpp
 src/runtime/quant/ggml_gemm.hpp
 src/runtime/quant/tensor_format.hpp

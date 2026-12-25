@@ -154,6 +154,7 @@ void Register(std::uint32_t id, const char* name) {
                         .block_cols = kMasterWeights,
                         .block_bytes = 132 + kMasterWeights / kGroup * 3 / 2,
                         .row_group = 0,
+                        .rotation_block = kI4rBlock,
                         .sides = Rotation128Signs,
                         .decode = Decode<kGroup>,
                         .golden = {Golden(kGroup)}});
