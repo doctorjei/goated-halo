@@ -49,8 +49,7 @@ float TileValue(const std::uint8_t* tile, unsigned i) {
 }
 
 // Random tiles against the definition: the decoded matrix, rotated back,
-// holds each tile's values at their places: tiles by input, then output, and
-// in a tile every eight values cover two outputs and four inputs.
+// holds each tile's values at their places, tiles by input, then output.
 void TestRandomTiles(const gufo::quant::TensorFormat& format) {
   std::vector<std::uint8_t> data(kBytes);
   std::uint32_t x = 1;
@@ -80,14 +79,12 @@ void TestRandomTiles(const gufo::quant::TensorFormat& format) {
   transform(false);
   transform(true);
   constexpr std::size_t kRowTiles = kRows / 16;
-  constexpr std::size_t kInput[8] = {0, 1, 8, 9, 0, 1, 8, 9};
-  constexpr std::size_t kOutput[8] = {0, 0, 0, 0, 8, 8, 8, 8};
   float worst = 0.0F;
   for (std::size_t tile = 0; tile < kRows * kCols / 256; ++tile) {
     for (unsigned i = 0; i < 256; ++i) {
-      const std::size_t r = tile % kRowTiles * 16 + kOutput[i % 8] + i / 32;
-      const std::size_t c =
-          tile / kRowTiles * 16 + kInput[i % 8] + i / 8 % 4 * 2;
+      const auto place = gufo::quant::Exl3PlaceOf(static_cast<int>(i));
+      const std::size_t r = tile % kRowTiles * 16 + place.output;
+      const std::size_t c = tile / kRowTiles * 16 + place.input;
       worst = std::max(worst, std::abs(w[r * kCols + c] / 128.0F -
                                        TileValue(&data[tile * 160], i)));
     }

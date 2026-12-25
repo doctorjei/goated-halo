@@ -15,14 +15,6 @@
 namespace gufo::quant {
 namespace {
 
-constexpr std::size_t kMasterWeights = 256;
-
-/// Bytes of the gains and offsets of `weights` weights of a row.
-constexpr std::size_t PairBytes(std::size_t weights,
-                                std::size_t group) noexcept {
-  return (weights / group + 1) / 2 * 3;
-}
-
 template<std::size_t kGroup>
 bool Decode(const TensorFormatMatrix& m, std::uint64_t first_row,
             std::uint64_t rows, float* out) noexcept {
@@ -44,14 +36,11 @@ float Walsh(std::size_t i, std::size_t j) {
 TensorFormatGolden Golden(std::size_t group, std::size_t cols) {
   constexpr std::size_t kRows = 128;
   const std::size_t weights = kRows * cols;
-  const std::size_t row_pairs = PairBytes(cols, group);
-  const std::size_t row_masters = (cols + kMasterWeights - 1) / kMasterWeights;
+  const GoatLayout layout{.group = group, .cols = cols};
   TensorFormatGolden golden;
   golden.rows = kRows;
   golden.cols = cols;
-  const std::size_t pairs = weights / 2;
-  const std::size_t masters = pairs + kRows * row_pairs;
-  golden.data.resize(masters + kRows * row_masters * 4);
+  golden.data.resize(kRows * layout.RowBytes());
   std::vector<std::uint8_t> su(2 * cols);
   std::vector<std::uint8_t> sv(2 * kRows);
   const auto sign = [](std::size_t i) { return i % 3 == 0 ? -1.0F : 1.0F; };
@@ -71,20 +60,23 @@ TensorFormatGolden Golden(std::size_t group, std::size_t cols) {
         std::array<std::size_t, 4>{77, groups - 1, 62, 7}}) {
     const std::size_t first = row * cols + g * group;
     const unsigned pair = static_cast<unsigned>(gain | offset << 6);
-    std::uint8_t* p = golden.data.data() + pairs + row * row_pairs + g / 2 * 3;
+    std::uint8_t* p = golden.data.data() + layout.Pairs(kRows, row) +
+                      GoatLayout::Pair(static_cast<int>(g));
     const unsigned shifted = g % 2 == 0 ? pair : pair << 12;
     for (std::size_t b = 0; b < 3; ++b)
       p[b] |= static_cast<std::uint8_t>(shifted >> (8 * b));
     // Masters 2 and 0.5.
-    std::uint8_t* half = golden.data.data() + masters +
-                         (row * row_masters + g * group / kMasterWeights) * 4;
+    std::uint8_t* half =
+        golden.data.data() + layout.Masters(kRows, row) +
+        GoatLayout::Master(static_cast<int>(g * group / kI4rBlock));
     half[1] = 0x40;
     half[3] = 0x38;
     std::array<float, kI4rBlock> spectrum{};
     for (std::size_t i = 0; i < group; ++i) {
       const std::size_t code = (i * 7 + row) % 16;
       const std::size_t at = (first + i) % kI4rBlock;
-      golden.data[(first + i) / kI4rBlock * 64 + at % 64] |=
+      golden.data[layout.Codes(row) + (g * group + i) / kI4rBlock * 64 +
+                  at % 64] |=
           static_cast<std::uint8_t>(at < 64 ? code : code << 4);
       const float value = 2.0F * static_cast<float>(gain * code) -
                           0.5F * static_cast<float>(offset);

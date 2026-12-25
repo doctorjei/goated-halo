@@ -1,6 +1,7 @@
 #ifndef GUFO_RUNTIME_QUANT_GOAT_FORMAT_HPP_
 #define GUFO_RUNTIME_QUANT_GOAT_FORMAT_HPP_
 
+#include <cstddef>
 #include <cstdint>
 
 #include "src/runtime/quant/format_ids.hpp"
@@ -29,6 +30,42 @@ namespace gufo::quant {
 [[nodiscard]] constexpr std::uint32_t GoatGroup(std::uint32_t id) noexcept {
   return id == kGoat4s7 ? 128 : id == kGoat4s6 ? 64 : id == kGoat4s5 ? 32 : 0;
 }
+
+/// Where the parts of such a matrix are, in bytes. The kernels read by it, and
+/// so are the golden blocks laid out that the decoder must match.
+struct GoatLayout {
+  std::size_t group;
+  std::size_t cols;
+
+  [[nodiscard]] constexpr std::size_t RowCodes() const { return cols / 2; }
+  [[nodiscard]] constexpr std::size_t RowPairs() const {
+    return (cols / group + 1) / 2 * 3;
+  }
+  [[nodiscard]] constexpr std::size_t RowMasters() const {
+    return (cols + 255) / 256 * 4;
+  }
+  [[nodiscard]] constexpr std::size_t RowBytes() const {
+    return RowCodes() + RowPairs() + RowMasters();
+  }
+
+  /// Row `row` of each part, from the start of a matrix of `rows` rows.
+  [[nodiscard]] constexpr std::size_t Codes(std::size_t row) const {
+    return row * RowCodes();
+  }
+  [[nodiscard]] constexpr std::size_t Pairs(std::size_t rows,
+                                            std::size_t row) const {
+    return rows * RowCodes() + row * RowPairs();
+  }
+  [[nodiscard]] constexpr std::size_t Masters(std::size_t rows,
+                                              std::size_t row) const {
+    return rows * (RowCodes() + RowPairs()) + row * RowMasters();
+  }
+
+  /// In a row's part: the three bytes with group g, and the masters of the
+  /// block of 128 weights b.
+  [[nodiscard]] static constexpr int Pair(int g) { return g / 2 * 3; }
+  [[nodiscard]] static constexpr int Master(int b) { return b / 2 * 4; }
+};
 
 /// Registers the three formats (tensor_format.hpp). Repeating it is harmless.
 void RegisterGoatFormats();

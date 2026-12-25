@@ -11,8 +11,8 @@
 namespace gufo::quant {
 namespace {
 
-constexpr std::size_t kBlockCols = 64;
-constexpr std::size_t kBlockBytes = 36;
+constexpr std::size_t kBlockCols = kNvfp4BlockWeights;
+constexpr std::size_t kBlockBytes = kNvfp4BlockBytes;
 
 bool Decode(const TensorFormatMatrix& m, std::uint64_t first_row,
             std::uint64_t rows, float* out) noexcept {
@@ -35,14 +35,15 @@ TensorFormatGolden Golden() {
   for (std::size_t g = 0; g < 4; ++g) {
     golden.data[g] = kBits[g];
     for (std::size_t i = 0; i < 8; ++i) {
-      golden.data[4 + 8 * g + i] = static_cast<std::uint8_t>(i | (8 + i) << 4);
+      golden.data[kNvfp4ScaleBytes + 8 * g + i] =
+          static_cast<std::uint8_t>(i | (8 + i) << 4);
       golden.values[16 * g + i] = kScales[g] * kValues[i];
       if (i != 0)
         golden.values[16 * g + 8 + i] = -kScales[g] * kValues[i];
     }
   }
   golden.data[kBlockBytes] = 0x7F;
-  golden.data[kBlockBytes + 4] = 0x21;
+  golden.data[kBlockBytes + kNvfp4ScaleBytes] = 0x21;
   return golden;
 }
 

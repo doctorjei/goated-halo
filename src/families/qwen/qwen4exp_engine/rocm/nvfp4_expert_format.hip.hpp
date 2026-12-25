@@ -14,7 +14,7 @@ struct Nvfp4 {
   static constexpr std::uint32_t kType = quant::kNvfp4Id;
   static constexpr bool kRotated = false;
   static constexpr bool kInputSums = false;
-  static constexpr int kHalfBlock = 36;  // bytes of 64 weights
+  static constexpr int kHalfBlock = quant::kNvfp4BlockBytes;  // 64 weights
 
   // Two of the four weights in the low nibbles of `nibbles`: the bytes that
   // kSelect takes.
@@ -41,7 +41,8 @@ struct Nvfp4 {
     // Weights 16 g.. of block b: their codes and their scale.
     __device__ __forceinline__ const std::uint32_t* Codes(int b, int g) const {
       return reinterpret_cast<const std::uint32_t*>(
-          blocks + (2 * b + g / 4) * kHalfBlock + 4 + g % 4 * 8);
+          blocks + (2 * b + g / 4) * kHalfBlock + quant::kNvfp4ScaleBytes +
+          g % 4 * 8);
     }
     __device__ __forceinline__ _Float16 Scale(int b, int g) const {
       const std::uint32_t bits = blocks[(2 * b + g / 4) * kHalfBlock + g % 4];
