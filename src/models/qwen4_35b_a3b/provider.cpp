@@ -2,6 +2,7 @@
 #include <gufo/ext/registry.hpp>
 #include <gufo/ext/text.hpp>
 
+#include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/models/qwen4_35b_a3b/probe.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -42,6 +43,7 @@ int RunChat(const ext::TextPromptOptions& opt, const core::GgufReader& reader,
 #endif
 
 void qwen4_35b_a3b_provider_register(gufo::ext::Registry& registry) {
+  gufo::models::qwen4exp::RegisterWeightFormats();
   registry.AddProvider(gufo::ext::generated::extension_qwen4_35b_a3b::
                            kProvider_qwen4_35b_a3b_q4);
 #if defined(ENGINE_ENABLE_HIP)

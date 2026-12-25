@@ -286,6 +286,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "open failed: %s\n", error.c_str());
     return 1;
   }
+  q::RegisterWeightFormats();
   auto weights = q::ModelWeights::Bind(*reader, &error);
   if (!weights) {
     std::fprintf(stderr, "bind failed: %s\n", error.c_str());

@@ -8,6 +8,11 @@ gufo_add_test(ggml_gemm_parity_test
   LIBS gufo_core
   LABELS cpu core quant)
 
+gufo_add_test(k_quant_formats_test
+  SOURCES k_quant_formats_test.cpp
+  LIBS gufo_core
+  LABELS cpu core quant)
+
 gufo_add_test(tensor_format_test
   SOURCES tensor_format_test.cpp
   LIBS gufo_core
