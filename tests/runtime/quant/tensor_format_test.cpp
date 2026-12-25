@@ -125,6 +125,17 @@ void TestRegistration() {
   rejects([](auto& f) { f.id = gufo::quant::kExl3b5; },
           "an assigned id keeps its name");
   rejects([](auto& f) { f.block_bytes = 0; }, "a format needs a block size");
+  rejects([](auto& f) { f.tail_cols = 4, f.tail_bytes = 1; },
+          "a row tail is shorter than a block");
+  rejects([](auto& f) { f.tail_cols = 2; }, "a row tail needs its bytes");
+  auto tailed = Nibbles();
+  tailed.tail_cols = 2;
+  tailed.tail_bytes = 1;
+  Expect(gufo::quant::TensorFormatBytes(tailed, 20, 10) == 10 &&
+             gufo::quant::TensorFormatBytes(tailed, 16, 8) == 8 &&
+             gufo::quant::TensorFormatBytes(tailed, 18, 9) == 0 &&
+             gufo::quant::TensorFormatBytes(Nibbles(), 20, 10) == 0,
+         "a row may end in the format's tail");
   rejects([](auto& f) { f.decode = nullptr; }, "a format needs a decoder");
   rejects([](auto& f) { f.golden.clear(); }, "a format needs a golden block");
 }

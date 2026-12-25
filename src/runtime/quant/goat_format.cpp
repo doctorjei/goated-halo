@@ -17,6 +17,12 @@ namespace {
 
 constexpr std::size_t kMasterWeights = 256;
 
+/// Bytes of the gains and offsets of `weights` weights of a row.
+constexpr std::size_t PairBytes(std::size_t weights,
+                                std::size_t group) noexcept {
+  return (weights / group + 1) / 2 * 3;
+}
+
 float HalfAt(const std::uint8_t* halves, std::size_t i) noexcept {
   std::uint16_t half = 0;
   std::memcpy(&half, halves + 2 * i, sizeof(half));
@@ -28,23 +34,27 @@ bool Decode(const TensorFormatMatrix& m, std::uint64_t first_row,
             std::uint64_t rows, float* out) noexcept {
   const std::size_t cols = m.cols;
   if (first_row != 0 || rows != m.rows || rows % kI4rBlock != 0 ||
-      m.sides.size() != 2 || m.sides[0].size() != 2 * cols ||
-      m.sides[1].size() != 2 * rows)
+      cols % kI4rBlock != 0 || m.sides.size() != 2 ||
+      m.sides[0].size() != 2 * cols || m.sides[1].size() != 2 * rows)
     return false;
   const std::size_t weights = rows * cols;
+  const std::size_t row_pairs = PairBytes(cols, kGroup);
+  const std::size_t row_masters = (cols + kMasterWeights - 1) / kMasterWeights;
   const std::uint8_t* codes = m.data;
   const std::uint8_t* pairs = codes + weights / 2;
-  const std::uint8_t* masters = pairs + weights / kGroup * 3 / 2;
-  for (std::size_t g = 0; g < weights / kGroup; ++g) {
-    const std::uint8_t* p = pairs + g / 2 * 3;
+  const std::uint8_t* masters = pairs + rows * row_pairs;
+  for (std::size_t n = 0; n < weights / kGroup; ++n) {
+    const std::size_t row = n / (cols / kGroup);
+    const std::size_t g = n % (cols / kGroup);
+    const std::uint8_t* p = pairs + row * row_pairs + g / 2 * 3;
     const unsigned pair = g % 2 == 0 ? p[0] | (p[1] & 0xFU) << 8
                                      : p[1] >> 4 | unsigned{p[2]} << 4;
-    const std::size_t master = g * kGroup / kMasterWeights;
+    const std::size_t master = row * row_masters + g * kGroup / kMasterWeights;
     const float gain =
         HalfAt(masters, 2 * master) * static_cast<float>(pair & 63U);
     const float offset =
         HalfAt(masters, 2 * master + 1) * static_cast<float>(pair >> 6);
-    for (std::size_t i = g * kGroup; i < (g + 1) * kGroup; ++i) {
+    for (std::size_t i = n * kGroup; i < (n + 1) * kGroup; ++i) {
       const std::size_t at = i % kI4rBlock;
       const std::uint8_t byte = codes[i / kI4rBlock * 64 + at % 64];
       const int code = at < 64 ? byte & 0xF : byte >> 4;
@@ -82,45 +92,46 @@ float Walsh(std::size_t i, std::size_t j) {
   return std::popcount(i & j) % 2 == 0 ? 1.0F : -1.0F;
 }
 
-/// One 128 x 256 matrix with two groups set: codes in both nibbles, gains,
-/// offsets, both masters and signs. The values follow from the definition of
-/// the transform, not from Decode, and are exact.
-TensorFormatGolden Golden(std::size_t group) {
+/// One matrix of 128 rows of `cols` weights with two groups set: codes in both
+/// nibbles, gains, offsets, both masters and signs. The values follow from the
+/// definition of the transform, not from Decode, and are exact.
+TensorFormatGolden Golden(std::size_t group, std::size_t cols) {
   constexpr std::size_t kRows = 128;
-  constexpr std::size_t kCols = 256;
-  constexpr std::size_t kWeights = kRows * kCols;
+  const std::size_t weights = kRows * cols;
+  const std::size_t row_pairs = PairBytes(cols, group);
+  const std::size_t row_masters = (cols + kMasterWeights - 1) / kMasterWeights;
   TensorFormatGolden golden;
   golden.rows = kRows;
-  golden.cols = kCols;
-  const std::size_t pairs = kWeights / 2;
-  const std::size_t masters = pairs + kWeights / group * 3 / 2;
-  golden.data.resize(masters + kWeights / 64);
-  std::vector<std::uint8_t> su(2 * kCols);
+  golden.cols = cols;
+  const std::size_t pairs = weights / 2;
+  const std::size_t masters = pairs + kRows * row_pairs;
+  golden.data.resize(masters + kRows * row_masters * 4);
+  std::vector<std::uint8_t> su(2 * cols);
   std::vector<std::uint8_t> sv(2 * kRows);
   const auto sign = [](std::size_t i) { return i % 3 == 0 ? -1.0F : 1.0F; };
   const auto put_sign = [&](std::vector<std::uint8_t>& to, std::size_t i) {
     to[2 * i + 1] = sign(i) < 0.0F ? 0xBC : 0x3C;
   };
-  for (std::size_t c = 0; c < kCols; ++c)
+  for (std::size_t c = 0; c < cols; ++c)
     put_sign(su, c);
   for (std::size_t r = 0; r < kRows; ++r)
     put_sign(sv, r);
   golden.sides = {su, sv};
-  golden.values.resize(kWeights);
+  golden.values.resize(weights);
   // The first group of row 3, then the last group of row 77.
-  const std::size_t groups = kCols / group;
+  const std::size_t groups = cols / group;
   for (const auto& [row, g, gain, offset] :
        {std::array<std::size_t, 4>{3, 0, 5, 33},
         std::array<std::size_t, 4>{77, groups - 1, 62, 7}}) {
-    const std::size_t first = row * kCols + g * group;
-    const std::size_t index = first / group;
+    const std::size_t first = row * cols + g * group;
     const unsigned pair = static_cast<unsigned>(gain | offset << 6);
-    std::uint8_t* p = golden.data.data() + pairs + index / 2 * 3;
-    const unsigned shifted = index % 2 == 0 ? pair : pair << 12;
+    std::uint8_t* p = golden.data.data() + pairs + row * row_pairs + g / 2 * 3;
+    const unsigned shifted = g % 2 == 0 ? pair : pair << 12;
     for (std::size_t b = 0; b < 3; ++b)
       p[b] |= static_cast<std::uint8_t>(shifted >> (8 * b));
     // Masters 2 and 0.5.
-    std::uint8_t* half = golden.data.data() + masters + first / 256 * 4;
+    std::uint8_t* half = golden.data.data() + masters +
+                         (row * row_masters + g * group / kMasterWeights) * 4;
     half[1] = 0x40;
     half[3] = 0x38;
     std::array<float, kI4rBlock> spectrum{};
@@ -134,15 +145,15 @@ TensorFormatGolden Golden(std::size_t group) {
       for (std::size_t c = 0; c < kI4rBlock; ++c)
         spectrum[c] += value * Walsh(at, c);
     }
-    const std::size_t block = first % kCols / kI4rBlock * kI4rBlock;
+    const std::size_t block = first % cols / kI4rBlock * kI4rBlock;
     for (std::size_t r = 0; r < kRows; ++r) {
       for (std::size_t c = 0; c < kI4rBlock; ++c)
-        golden.values[r * kCols + block + c] += spectrum[c] * Walsh(row, r);
+        golden.values[r * cols + block + c] += spectrum[c] * Walsh(row, r);
     }
   }
   for (std::size_t r = 0; r < kRows; ++r) {
-    for (std::size_t c = 0; c < kCols; ++c)
-      golden.values[r * kCols + c] *= sign(r) * sign(c) / 128.0F;
+    for (std::size_t c = 0; c < cols; ++c)
+      golden.values[r * cols + c] *= sign(r) * sign(c) / 128.0F;
   }
   return golden;
 }
@@ -152,12 +163,14 @@ void Register(std::uint32_t id, const char* name) {
   RegisterTensorFormat({.id = id,
                         .name = name,
                         .block_cols = kMasterWeights,
-                        .block_bytes = 132 + kMasterWeights / kGroup * 3 / 2,
+                        .block_bytes = 132 + PairBytes(kMasterWeights, kGroup),
+                        .tail_cols = kI4rBlock,
+                        .tail_bytes = 68 + PairBytes(kI4rBlock, kGroup),
                         .row_group = 0,
                         .rotation_block = kI4rBlock,
                         .sides = Rotation128Signs,
                         .decode = Decode<kGroup>,
-                        .golden = {Golden(kGroup)}});
+                        .golden = {Golden(kGroup, 256), Golden(kGroup, 384)}});
 }
 
 }  // namespace

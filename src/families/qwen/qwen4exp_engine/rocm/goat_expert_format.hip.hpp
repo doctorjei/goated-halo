@@ -20,14 +20,14 @@ struct Goat {
 
   template<int NB>
   struct Row {
-    static_assert(NB % 2 == 0, "a master pair covers two blocks of a row");
     const std::uint8_t* codes;
     const std::uint8_t* pairs;
     const __half* masters;
     __device__ Row(const std::uint8_t* base, const std::uint8_t* const* table,
                    std::uint32_t rows, int expert, int row) {
-      constexpr std::size_t kPairBytes = NB * kGroups / 2 * 3;
-      constexpr std::size_t kRowBytes = NB * 64 + kPairBytes + NB * 2;
+      constexpr std::size_t kPairBytes = (NB * kGroups + 1) / 2 * 3;
+      constexpr std::size_t kMasters = (NB + 1) / 2 * 2;
+      constexpr std::size_t kRowBytes = NB * 64 + kPairBytes + kMasters * 2;
       const std::uint8_t* slab =
           table != nullptr
               ? table[expert]
@@ -37,7 +37,7 @@ struct Goat {
       pairs = slab + std::size_t{rows} * NB * 64 + r * kPairBytes;
       masters = reinterpret_cast<const __half*>(
                     slab + std::size_t{rows} * (NB * 64 + kPairBytes)) +
-                r * NB;
+                r * kMasters;
     }
     // Scale and bias of group g of block b.
     __device__ __forceinline__ void Load(int b, int g, float& scale,

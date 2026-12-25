@@ -203,8 +203,11 @@ Experts MakeGoat(std::uint32_t rows, std::uint32_t cols, std::uint32_t group,
                  std::uint32_t seed) {
   Experts e;
   const std::size_t n = std::size_t{rows} * cols;
-  const std::size_t pairs = n / 2, masters = pairs + n / group * 3 / 2;
-  const std::size_t slab = masters + n / 64;
+  const std::size_t groups = cols / group;
+  const std::size_t row_pairs = (groups + 1) / 2 * 3;
+  const std::size_t row_masters = (cols + 255) / 256;
+  const std::size_t pairs = n / 2, masters = pairs + rows * row_pairs;
+  const std::size_t slab = masters + rows * row_masters * 4;
   e.m.resize(kExperts * n);
   std::vector<std::uint8_t> bytes(kExperts * slab, 0);
   // Small enough for the prompt passes' f16 slot outputs.
@@ -213,18 +216,20 @@ Experts MakeGoat(std::uint32_t rows, std::uint32_t cols, std::uint32_t group,
                                 0.00018310546875F, 0.00048828125F};
   for (std::uint32_t x = 0; x < kExperts; ++x) {
     std::uint8_t* out = &bytes[x * slab];
-    for (std::size_t i = 0; i < n; i += 256) {
-      std::memcpy(out + masters + i / 64, &kHalves[Hash(i, seed + x) % 4], 2);
-      std::memcpy(out + masters + i / 64 + 2, &kHalves[Hash(i, seed + 9) % 4],
+    for (std::size_t i = 0; i < rows * row_masters; ++i) {
+      std::memcpy(out + masters + i * 4, &kHalves[Hash(i, seed + x) % 4], 2);
+      std::memcpy(out + masters + i * 4 + 2, &kHalves[Hash(i, seed + 9) % 4],
                   2);
     }
     for (std::size_t g = 0; g < n / group; ++g) {
       const std::uint32_t gain = Hash(g, seed + 20 + x) % 64;
       const std::uint32_t offset = Hash(g, seed + 30 + x) % 64;
-      const std::uint32_t pair = (gain | offset << 6) << (g % 2 * 12);
+      const std::size_t row = g / groups, in_row = g % groups;
+      const std::uint32_t pair = (gain | offset << 6) << (in_row % 2 * 12);
       for (std::size_t b = 0; b < 3; ++b)
-        out[pairs + g / 2 * 3 + b] |= static_cast<std::uint8_t>(pair >> 8 * b);
-      const std::size_t master = g * group / 256 * 256;
+        out[pairs + row * row_pairs + in_row / 2 * 3 + b] |=
+            static_cast<std::uint8_t>(pair >> 8 * b);
+      const std::size_t master = row * row_masters + in_row * group / 256;
       const float scale = kMasters[Hash(master, seed + x) % 4] * gain;
       const float bias = kMasters[Hash(master, seed + 9) % 4] * offset;
       for (std::size_t i = g * group; i < (g + 1) * group; ++i) {
@@ -239,44 +244,47 @@ Experts MakeGoat(std::uint32_t rows, std::uint32_t cols, std::uint32_t group,
   return e;
 }
 
-// Qwen4's widths; the inputs repeat every 16 tokens, for a short reference.
-void TestGoat(std::uint32_t n_tokens, bool prompt, std::uint32_t gate_group,
-              std::uint32_t down_group) {
-  constexpr std::uint32_t kH = 2048, kF = 512, kPeriod = 16;
-  const auto gate = MakeGoat(kF, kH, gate_group, 1),
-             up = MakeGoat(kF, kH, gate_group, 2),
-             down = MakeGoat(kH, kF, down_group, 3);
-  const auto su = Signs(kH, 4), sv_gate = Signs(kF, 5), sv_up = Signs(kF, 6),
-             su_down = Signs(kF, 7), sv_down = Signs(kH, 8);
+// The inputs repeat every 16 tokens, for a short reference.
+void TestGoat(std::uint32_t hidden, std::uint32_t ff, std::uint32_t n_tokens,
+              bool prompt, std::uint32_t gate_group, std::uint32_t down_group) {
+  constexpr std::uint32_t kPeriod = 16;
+  const auto gate = MakeGoat(ff, hidden, gate_group, 1),
+             up = MakeGoat(ff, hidden, gate_group, 2),
+             down = MakeGoat(hidden, ff, down_group, 3);
+  const auto su = Signs(hidden, 4), sv_gate = Signs(ff, 5),
+             sv_up = Signs(ff, 6), su_down = Signs(ff, 7),
+             sv_down = Signs(hidden, 8);
   const std::uint32_t slots = n_tokens * kUsed;
-  std::vector<float> x(std::size_t{n_tokens} * kH), weights(slots);
+  std::vector<float> x(std::size_t{n_tokens} * hidden), weights(slots);
   std::vector<std::int32_t> ids(slots);
   for (std::size_t i = 0; i < x.size(); ++i)
-    x[i] = 0.05F * Value(static_cast<std::uint32_t>(i % (kPeriod * kH)), 9);
+    x[i] = 0.05F * Value(static_cast<std::uint32_t>(i % (kPeriod * hidden)), 9);
   for (std::uint32_t s = 0; s < slots; ++s) {
     ids[s] =
         static_cast<std::int32_t>((s / kUsed + 3 * (s % kUsed)) % kExperts);
     weights[s] = 0.25F + 0.5F * std::abs(Value(s, 12));
   }
   std::vector<std::vector<float>> outputs(kPeriod * kExperts);
-  std::vector<float> want(x.size(), 0.0F), g(kF), u(kF);
+  std::vector<float> want(x.size(), 0.0F), g(ff), u(ff);
   for (std::uint32_t s = 0; s < slots; ++s) {
     const std::uint32_t t = s / kUsed, e = ids[s];
     auto& y = outputs[t % kPeriod * kExperts + e];
     if (y.empty()) {
-      y.resize(kH);
-      const std::size_t at = std::size_t{e} * kH * kF;
-      gufo::quant::RotatedGemv(&gate.m[at], kF, kH, &x[std::size_t{t} * kH],
-                               su.data(), sv_gate.data(), g.data());
-      gufo::quant::RotatedGemv(&up.m[at], kF, kH, &x[std::size_t{t} * kH],
-                               su.data(), sv_up.data(), u.data());
-      for (std::uint32_t i = 0; i < kF; ++i)
+      y.resize(hidden);
+      const std::size_t at = std::size_t{e} * hidden * ff;
+      gufo::quant::RotatedGemv(&gate.m[at], ff, hidden,
+                               &x[std::size_t{t} * hidden], su.data(),
+                               sv_gate.data(), g.data());
+      gufo::quant::RotatedGemv(&up.m[at], ff, hidden,
+                               &x[std::size_t{t} * hidden], su.data(),
+                               sv_up.data(), u.data());
+      for (std::uint32_t i = 0; i < ff; ++i)
         g[i] = g[i] / (1.0F + std::exp(-g[i])) * u[i];
-      gufo::quant::RotatedGemv(&down.m[at], kH, kF, g.data(), su_down.data(),
-                               sv_down.data(), y.data());
+      gufo::quant::RotatedGemv(&down.m[at], hidden, ff, g.data(),
+                               su_down.data(), sv_down.data(), y.data());
     }
-    for (std::uint32_t i = 0; i < kH; ++i)
-      want[std::size_t{t} * kH + i] += weights[s] * y[i];
+    for (std::uint32_t i = 0; i < hidden; ++i)
+      want[std::size_t{t} * hidden + i] += weights[s] * y[i];
   }
   const auto zeros = [](std::size_t words) {
     return Device(std::vector<std::int32_t>(words, 0));
@@ -285,7 +293,7 @@ void TestGoat(std::uint32_t n_tokens, bool prompt, std::uint32_t gate_group,
     return reinterpret_cast<float*>(zeros(n));
   };
   auto* counter = reinterpret_cast<unsigned*>(
-      zeros(slots * (kF / 128) + n_tokens * (kH / 128)));
+      zeros(slots * (ff / 128) + n_tokens * (hidden / 128)));
   float* out = floats(x.size());
   rocm::I4rExpertArgs a{.gate = gate.device,
                         .up = up.device,
@@ -302,14 +310,14 @@ void TestGoat(std::uint32_t n_tokens, bool prompt, std::uint32_t gate_group,
                         .shared_out = floats(x.size()),
                         .shared_gate = floats(n_tokens),
                         .shared_gate_stride = 1,
-                        .gate_part = floats(std::size_t{slots} * kF),
-                        .up_part = floats(std::size_t{slots} * kF),
-                        .down_part = floats(std::size_t{slots} * kH),
+                        .gate_part = floats(std::size_t{slots} * ff),
+                        .up_part = floats(std::size_t{slots} * ff),
+                        .down_part = floats(std::size_t{slots} * hidden),
                         .up_counters = counter,
-                        .down_counters = counter + slots * (kF / 128),
+                        .down_counters = counter + slots * (ff / 128),
                         .out = out,
-                        .hidden = kH,
-                        .ff = kF,
+                        .hidden = hidden,
+                        .ff = ff,
                         .used = kUsed,
                         .n_tokens = n_tokens};
   const auto type = [](std::uint32_t group) {
@@ -340,9 +348,9 @@ void TestGoat(std::uint32_t n_tokens, bool prompt, std::uint32_t gate_group,
       worst = std::max(
           worst, std::isfinite(got[i]) ? std::abs(got[i] - want[i]) : INFINITY);
     }
-    std::cout << "goat " << n_tokens << (prompt ? " prompt " : " decode ")
-              << gate_group << '/' << down_group << " error " << worst / scale
-              << '\n';
+    std::cout << "goat " << hidden << 'x' << ff << ' ' << n_tokens
+              << (prompt ? " prompt " : " decode ") << gate_group << '/'
+              << down_group << " error " << worst / scale << '\n';
     Expect(worst <= 5.0e-3F * scale, "Goat expert output");
   }
   for (const void* p :
@@ -417,11 +425,14 @@ int main() {
 
   for (const auto& [gate, down] :
        {std::pair{128U, 64U}, {64U, 32U}, {32U, 128U}}) {
-    TestGoat(1, false, gate, down);
-    TestGoat(3, false, gate, down);
-    TestGoat(40, true, gate, down);
-    TestGoat(300, true, gate, down);
-    TestGoat(4200, true, gate, down);
+    // Qwen4 and Flash-Next, whose down rows end in half a master block.
+    for (const auto& [hidden, ff] : {std::pair{2048U, 512U}, {2560U, 640U}}) {
+      TestGoat(hidden, ff, 1, false, gate, down);
+      TestGoat(hidden, ff, 3, false, gate, down);
+      TestGoat(hidden, ff, 40, true, gate, down);
+      TestGoat(hidden, ff, 300, true, gate, down);
+      TestGoat(hidden, ff, 4200, true, gate, down);
+    }
   }
 
   TestNearMisses(512, 8, 8);  // Flash-Next: router ranks 9-16

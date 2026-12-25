@@ -25,15 +25,14 @@ void Expect(bool ok, std::string_view what) {
   }
 }
 
-// Two experts with the golden matrix of `id`, with or without the metadata
+// Two experts with golden matrix `block` of `id`, with or without the metadata
 // that names their signs.
-void TestFile(std::uint32_t id, std::string_view name, std::size_t bytes_256,
-              bool rotated) {
-  constexpr std::uint64_t kCols = 256;
+void TestFile(std::uint32_t id, std::string_view name, std::size_t block,
+              std::uint64_t cols, std::size_t row_bytes, bool rotated) {
   constexpr std::uint64_t kRows = 128;
-  const std::size_t matrix = kRows * bytes_256;
+  const std::size_t matrix = kRows * row_bytes;
   const std::size_t su = (2 * matrix + 31) / 32 * 32;
-  const std::size_t sv = su + 2 * kCols;
+  const std::size_t sv = su + 2 * cols;
   gufo::test_fixture::GgufBuilder builder;
   builder.AddMetadataString("general.architecture", "custom");
   builder.AddMetadataString("gufo.format." + std::to_string(id), name);
@@ -49,8 +48,8 @@ void TestFile(std::uint32_t id, std::string_view name, std::size_t bytes_256,
     builder.AddMetadataStringArray("rotation.input_signs", {"su"});
     builder.AddMetadataStringArray("rotation.output_signs", {"sv"});
   }
-  builder.AddTensor("w", {kCols, kRows, 2}, static_cast<GgmlType>(id), 0);
-  builder.AddTensor("su", {kCols}, GgmlType::kF16, su);
+  builder.AddTensor("w", {cols, kRows, 2}, static_cast<GgmlType>(id), 0);
+  builder.AddTensor("su", {cols}, GgmlType::kF16, su);
   builder.AddTensor("sv", {kRows}, GgmlType::kF16, sv);
   const std::size_t payload = sv + 2 * kRows;
   auto file = builder.Build(payload);
@@ -67,11 +66,11 @@ void TestFile(std::uint32_t id, std::string_view name, std::size_t bytes_256,
     return;
   const std::string bad = gufo::quant::CheckTensorFormat(*format);
   Expect(bad.empty(), "the golden block decodes: " + bad);
-  const auto& golden = format->golden[0];
+  const auto& golden = format->golden[block];
   std::uint8_t* data = file.data() + file.size() - payload;
   std::memcpy(data, golden.data.data(), matrix);
   std::memcpy(data + matrix, golden.data.data(), matrix);
-  std::memcpy(data + su, golden.sides[0].data(), 2 * kCols);
+  std::memcpy(data + su, golden.sides[0].data(), 2 * cols);
   std::memcpy(data + sv, golden.sides[1].data(), 2 * kRows);
   reader = GgufReader::OpenMemory(file.data(), file.size(), &error);
   const auto tensor = gufo::quant::BindFormattedTensor(
@@ -79,7 +78,7 @@ void TestFile(std::uint32_t id, std::string_view name, std::size_t bytes_256,
   Expect(tensor != nullptr, "the tensor binds: " + error);
   if (!tensor)
     return;
-  std::vector<std::uint8_t> out(2 * kRows * kCols * sizeof(float));
+  std::vector<std::uint8_t> out(2 * kRows * cols * sizeof(float));
   const bool converted = gufo::quant::ConvertRows(
       *tensor, GgmlType::kF32, 0, 2 * kRows, out.data(), 2, error);
   Expect(converted == rotated, "only a rotated tensor decodes: " + error);
@@ -96,9 +95,13 @@ void TestFile(std::uint32_t id, std::string_view name, std::size_t bytes_256,
 int main() {
   gufo::quant::RegisterGoatFormats();
   for (const bool rotated : {true, false}) {
-    TestFile(gufo::quant::kGoat4s7, "Goat4s7", 135, rotated);
-    TestFile(gufo::quant::kGoat4s6, "Goat4s6", 138, rotated);
-    TestFile(gufo::quant::kGoat4s5, "Goat4s5", 144, rotated);
+    TestFile(gufo::quant::kGoat4s7, "Goat4s7", 0, 256, 135, rotated);
+    // The row ends in half a master block.
+    TestFile(gufo::quant::kGoat4s7, "Goat4s7", 1, 384, 206, rotated);
+    TestFile(gufo::quant::kGoat4s6, "Goat4s6", 0, 256, 138, rotated);
+    TestFile(gufo::quant::kGoat4s6, "Goat4s6", 1, 384, 209, rotated);
+    TestFile(gufo::quant::kGoat4s5, "Goat4s5", 0, 256, 144, rotated);
+    TestFile(gufo::quant::kGoat4s5, "Goat4s5", 1, 384, 218, rotated);
   }
   return failures == 0 ? 0 : 1;
 }

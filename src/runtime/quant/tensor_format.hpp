@@ -47,9 +47,12 @@ struct TensorFormat {
   /// without declaring it.
   bool ggml_id{false};
   /// Every `block_cols` weights of a row take `block_bytes` bytes of their
-  /// matrix; a row is a whole number of blocks.
+  /// matrix; a row is a whole number of blocks, after which `tail_cols` more
+  /// weights may take `tail_bytes` (zero: they may not).
   std::uint32_t block_cols{};
   std::uint32_t block_bytes{};
+  std::uint32_t tail_cols{0};
+  std::uint32_t tail_bytes{0};
   /// Rows that decode together, or zero when only a whole matrix does (its
   /// parts are not in row order, or its rows are mixed).
   std::uint32_t row_group{1};
