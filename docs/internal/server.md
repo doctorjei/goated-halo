@@ -310,7 +310,8 @@ The startup line `event=vision_prepared` reports `resident_bytes`,
 encoding scratch is still allocated per image.
 
 `SIGINT` and `SIGTERM` cancel active requests and drain accepted disk writes
-before exiting. `--cache-disk DIR` defaults to 8 GiB retained on disk.
+before exiting. An answer that was finished before is still written, for at
+most 2 s. `--cache-disk DIR` defaults to 8 GiB retained on disk.
 
 `--cache-disk-bytes` counts every file the cache manages,
 including temporary files of unfinished writes and files a crash left
@@ -1078,8 +1079,8 @@ functions are rejected. Mid-conversation `system` and `developer` message
 items are accepted as in Chat Completions. Standard Responses request fields
 with
 no native effect are accepted and ignored so conforming clients interoperate
-(for example Codex): `reasoning.summary`, `text.verbosity`,
-`client_metadata` and `prompt_cache_key`.
+(for example Codex): `reasoning.summary`, `reasoning.context`,
+`text.verbosity`, `client_metadata` and `prompt_cache_key`.
 `include: ["message.output_text.logprobs"]` enables generated-token scores;
 other string entries in `include` are accepted without native effect.
 `store` and `background` must be false when present; server-side conversations
@@ -1809,10 +1810,11 @@ reference. What it configures, and why:
 - **Link kick** (`linkKick`, one host of the pair). When both hosts reset
   their routers at nearly the same time, a cable can stay down. Five minutes
   after boot, once a cable has had no XDomain for 4 min, the timer resets that
-  router alone, up to three times per boot. It never touches a cable that is up,
-  slow or stale, or a domain with any XDomain entry or `usb4_rdma` device: an
-  unbind while the XDomain is being torn down can block with the NHI device
-  lock held.
+  router alone, up to three times per boot. It only resets the Strix Halo NHIs
+  (1022:158d/158e), never another Thunderbolt controller in the host. It never
+  touches a cable that is up, slow or stale, or a domain with any XDomain entry
+  or `usb4_rdma` device: an unbind while the XDomain is being torn down can
+  block with the NHI device lock held.
 - **Tools.** `gufo-usb4-status` is read-only: partners, lane speed and lanes,
   stale XDomains, port link state and this boot's H2H and link-kick lines.
   `gufo-usb4-tune` sets the three run-time DMA-BUF parameters (range-checked)
@@ -2040,7 +2042,8 @@ loss permanent for the process:
 - `gufo serve video` asks the model's runner as well
   (`VideoRunner::DeviceLost`). MiniMax H3 probes the device after each failed
   generation;
-- `gufo serve` logs `event=device_lost_shutdown`, runs the `SIGTERM` shutdown
+- `gufo serve` logs `event=device_lost_shutdown`, lets the requests in progress
+  answer for up to 1 s, runs the `SIGTERM` shutdown
   and exits with status 75 (`EX_TEMPFAIL`), also when an external `SIGTERM`
   stops it after the loss, whether or not a request reported it. Teardown can block on the dead device, so the
   process exits with status 75 after 10 s regardless.
@@ -2583,15 +2586,58 @@ log what they learn: `event=peer_joined`, `peer_changed` and `peer_left` with
 the other server's kind, model, state, PID and memory. A change of the memory
 alone is DEBUG-tier, the rest INFO. `held_mib` is the
 GPU memory the kernel counts for it. `expected_mib` is what it will probably
-take on top: while it loads, an estimate from the size of its weight files; then
-what is promised to sessions and the prompt cache. `state=not_responding` means
-that its connection is open but was silent for 15 seconds. This is information
-only: budgets and requests do not depend on it, and a server alone logs nothing.
+take on top: while it loads, the need its model announced or, for a model that
+announces none, the size of its weight files; then what is promised to sessions
+and the prompt cache. `state=not_responding` means
+that its connection is open but was silent for 15 seconds. The servers also
+tell each other the most their caches give back when the machine runs short of
+memory, which `gufo diagnose` lists. This is information only: budgets and requests do not depend on it, and a server alone logs nothing.
 Up to 65 servers meet. `event=peers_unavailable` says once why a server does not
 take part, for example because it has no runtime directory, as many system
 services; it keeps trying. Servers of different users do not meet. While the
 server that hosts the socket is stopped but not ended (`event=peers_silent`), the
 others learn nothing new.
+
+A server warns before it loads a model that does not fit (`Not enough memory for
+this model`), and goes on loading it. Such a load may fail, as the prompt cache
+has to leave 4 GiB free. Once the model has announced its need, the server adds
+what other servers still load, and compares that with the available memory and
+all that the caches of the other servers could give back. GPU memory that no
+listed server holds counts as if it could come back, as it may belong to a
+server of another user. The warning names what is missing, who uses the memory
+and only the steps that would make enough room. It stays silent when a number is
+missing: a need that was never measured, a server of an older version on the
+bus, no bus, a container that shows its own `/proc/meminfo`, a machine with ZFS,
+whose cache is missing in the available memory, or GPU memory reserved by the
+BIOS. Memory cgroup limits are not part of it. The 4 GiB at which servers begin
+to give back their caches are not asked for on top; they cover the measured
+error of the needs, and a larger error raises the threshold. The need is that of
+the moment at which a model is ready. The buffers of the first passes and
+conversations (`growth_mib`) take more later, so two servers that fit now can
+still run short.
+
+A model whose weights find no room below the driver's limit for the GPU puts them
+into managed memory. That counts against the memory of the machine and not
+against the limit, so it alone is no reason to warn. What such a model needs
+beside its weights still has to fit below the limit.
+
+`event=model_need` follows `event=load_completed` for a model that announces
+its need. `announced_mib` is the GPU memory the model computed before it loaded
+anything, `held_mib` what the process holds once it is loaded, and
+`difference_mib` the second minus the first. `held_mib` leaves out
+`flexible_mib`, the state pages made ahead and the prompt cache's, whose size
+follows the free memory. `host_mib` is pinned host memory, which the kernel does
+not count as GPU memory, so neither number includes it. An n-gram table kept in
+RAM is in none of them. `growth_mib` is session state that is mapped only as
+conversations grow. `error_mib` is the largest difference measured for the model
+in this setup; it is absent when the setup was never measured, for example with
+other weight files or with adapters, whose memory the need does not count. It was
+measured with the weights in the device heap and holds for managed weights as
+well, whose pages are counted exactly.
+`managed_mib` is the part of the weights that takes managed memory, because the
+device heap has no room for it. The kernel does not count it for the process:
+`announced_mib` and `held_mib` leave it out, `weights_mib` includes it. The line is
+information, however large the difference.
 
 The `debug` tier adds:
 

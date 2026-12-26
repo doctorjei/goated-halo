@@ -279,12 +279,12 @@ keywords, a few languages and rejections, and the C ABI.
 chosen image URLs, rejects chosen schemas and logs every call. Chat
 Completions, Responses and Messages bodies with every field the decoder reads,
 and one rejection per kind (parse errors, models, messages, images, tools,
-tool choices, reasoning, limits, sampling, stop and format fields, and the
-compatibility check), must give the expected request or rejection (status,
+tool choices, reasoning, limits, sampling, stop and format fields, and
+unsupported options), must give the expected request or rejection (status,
 code and message) and log, under three server settings. A rejected fragment
 leaves its request unchanged, where the 0.35.0 C++ decoders, retired after
 the port shipped in v0.37.0, filled part of it. It runs in the CPU suite; the
-crate's Rust tests cover the check order, the body view the C++ helpers get,
+crate's Rust tests cover the check order, the options each endpoint refuses,
 the C ABI and, under a failing allocator, `NO_MEMORY` instead of an abort for
 copies of large values.
 
@@ -588,9 +588,10 @@ for cancellation, thinking controls and disk restart.
 The dev shell carries the IRON toolchain (`.#iron`: mlir-aie and Peano) and
 sets `GUFO_IRON_PYTHON`. CMake then compiles the in-tree NPU designs
 (`src/platform/npu/kernels`, `src/families/qwen/npu/kernels`,
-`cmake/GufoNpuDesigns.cmake`) and adds
-`npu_device_test`, which runs `npu::Q8Gemm` against a double reference. It
-exits as skipped without an NPU. `gufo diagnose --section npu` reports the
+`src/models/qwen3_asr/npu/kernels`, `cmake/GufoNpuDesigns.cmake`) and adds
+the tests labelled `npu`, such as `npu_device_test`, which runs `npu::Q8Gemm`
+against a double reference. They exit as skipped without an NPU; the
+[NPU notes](npu.md#testing) list them. `gufo diagnose --section npu` reports the
 accel node, driver, firmware and whether XRT opens the device.
 
 ```sh

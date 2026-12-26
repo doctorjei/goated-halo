@@ -405,7 +405,6 @@ if (WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 endif()
 
 add_subdirectory(src/runtime/cache)
-add_subdirectory(src/runtime/sched)
 add_subdirectory(src/runtime/mem)
 
 if (ENGINE_ENABLE_HIP)
@@ -511,17 +510,13 @@ target_link_libraries(gufo_safetensors PRIVATE gufo_rust)
 add_library(gufo_diagnostics STATIC
   src/runtime/diagnostics/gpu_queues.cpp
   src/runtime/diagnostics/machine_inventory.cpp
-  src/runtime/diagnostics/artifact_validator.cpp
-  src/runtime/diagnostics/allocation_benchmark.cpp
   src/runtime/diagnostics/bandwidth.cpp
   src/runtime/hip/bandwidth.cpp
   src/cli/diagnose/diagnose.cpp
 )
 target_include_directories(gufo_diagnostics PUBLIC ${CMAKE_SOURCE_DIR})
-target_link_libraries(gufo_diagnostics PUBLIC gufo_platform gufo_json
+target_link_libraries(gufo_diagnostics PUBLIC gufo_platform gufo_npu gufo_json
   gufo_rust)
-# For the fingerprint's SHA-256 (src/platform/crypto/sha256.hpp).
-target_link_libraries(gufo_diagnostics PRIVATE gufo_core)
 # The compiler that built this binary, as diagnostics report it ("GCC 16.2.0").
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   set(GUFO_CXX_COMPILER "GCC ${CMAKE_CXX_COMPILER_VERSION}")
@@ -724,6 +719,11 @@ target_include_directories(gufo_tp_control PUBLIC ${PROJECT_SOURCE_DIR})
 target_compile_features(gufo_tp_control PUBLIC cxx_std_20)
 target_link_libraries(gufo_tp_control PUBLIC gufo_core gufo_platform
   gufo_logging gufo_rust Threads::Threads)
+# The C++ handle of the served text model's record, which gufo-model-record
+# keeps; the backends make it and the routes read it.
+add_library(gufo_model_record STATIC
+  src/serving/text/model_record/cpp/model_record.cpp)
+target_link_libraries(gufo_model_record PUBLIC gufo_core gufo_rust)
 # The text-serving tier the gufo executable used to compile into
 # itself. Scheduler, runner pool, component text cache and InferenceBackend
 # live here; queueing, retention/admission and API policy stay on this core
@@ -740,7 +740,8 @@ add_library(gufo_serving STATIC
   src/serving/text/inference_backend.cpp
   src/serving/text/speculative_settings.cpp)
 target_link_libraries(gufo_serving PUBLIC gufo_ext_runtime gufo_logging
-  gufo_core gufo_cache gufo_sched gufo_mem)
+  gufo_core gufo_cache gufo_mem gufo_model_record)
+target_link_libraries(gufo_serving PRIVATE gufo_diagnostics)
 # Rank 1's store of rank 0's cache entries, mirrored over the bulk connection,
 # and the executor that replays rank 0's model calls on rank 1's runner.
 if(NOT WIN32)
@@ -800,7 +801,8 @@ add_library(gufo_http STATIC
   src/serving/text/sampling_request.cpp
   src/serving/text/generation_parse/cpp/generation_parse.cpp
 )
-target_link_libraries(gufo_http PUBLIC gufo_logging gufo_ext_runtime gufo_core gufo_qwen_text)
+target_link_libraries(gufo_http PUBLIC gufo_logging gufo_ext_runtime gufo_core gufo_qwen_text
+  gufo_model_record)
 
 # `gufo serve` after parsing: validates a ServeConfig, loads the modality's
 # services and runs the HTTP server (src/serving/launch). Each modality's
@@ -999,7 +1001,6 @@ if (BUILD_TESTING)
     LABELS "cpu;test-support" WILL_FAIL TRUE)
 
   add_subdirectory(tests/runtime/cache)
-  add_subdirectory(tests/runtime/sched)
   add_subdirectory(tests/runtime/mem)
   add_subdirectory(tests/runtime/distributed)
   add_subdirectory(tests/extensions)
@@ -1137,6 +1138,22 @@ function(gufo_qwen3_asr_register_tests)
   set_tests_properties(qwen3_asr_audio_api_test PROPERTIES
     LABELS "cpu;models;qwen3-asr;server;api;audio;quality")
 
+  add_executable(qwen3_asr_audio_front_test
+    ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/tests/audio_front_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/npu/audio_front.cpp)
+  target_link_libraries(qwen3_asr_audio_front_test PRIVATE
+    gufo_qwen3_asr gufo_qwen_npu)
+  if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set_source_files_properties(
+      ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/npu/audio_front.cpp
+      PROPERTIES COMPILE_OPTIONS
+      "-mavx2;-mfma;-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512bf16;-O3")
+  endif()
+  add_test(NAME qwen3_asr_audio_front_test COMMAND qwen3_asr_audio_front_test)
+  set_tests_properties(qwen3_asr_audio_front_test PROPERTIES
+    LABELS "cpu;models;qwen3-asr;npu"
+    SKIP_RETURN_CODE 77)
+
   if (ENGINE_ENABLE_HIP AND TARGET gufo_qwen3_asr_hip)
     add_executable(qwen3_asr_audio_encoder_hip_test
       ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/tests/audio_encoder_hip_test.cpp)
@@ -1153,6 +1170,24 @@ function(gufo_qwen3_asr_register_tests)
       SKIP_RETURN_CODE 77
       RUN_SERIAL TRUE)
 
+    # The NPU's audio encoder against the GPU's (needs both; label npu).
+    add_executable(qwen3_asr_npu_audio_encoder_hip_test
+      ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/tests/npu_audio_encoder_hip_test.cpp)
+    target_link_libraries(qwen3_asr_npu_audio_encoder_hip_test PRIVATE
+      gufo_qwen3_asr gufo_qwen3_asr_hip hip::host)
+    add_test(NAME qwen3_asr_npu_audio_encoder_hip_test
+      COMMAND qwen3_asr_npu_audio_encoder_hip_test
+        ${PROJECT_SOURCE_DIR}/tests/functional/fixtures/audio/clear-english-voice.wav)
+    set_tests_properties(qwen3_asr_npu_audio_encoder_hip_test PROPERTIES
+      LABELS "npu;hip;gpu;models;qwen3-asr;audio-encoder;external-model"
+      SKIP_RETURN_CODE 77
+      RUN_SERIAL TRUE)
+    foreach(design qwen3aud qwen3dec qwen3pre)
+      if(TARGET npu_design_${design})
+        add_dependencies(qwen3_asr_npu_audio_encoder_hip_test npu_design_${design})
+      endif()
+    endforeach()
+
     add_executable(qwen3_asr_mel_upload_test
       ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/tests/mel_upload_test.cpp)
     target_link_libraries(qwen3_asr_mel_upload_test PRIVATE
@@ -1163,6 +1198,17 @@ function(gufo_qwen3_asr_register_tests)
       COMMAND qwen3_asr_mel_upload_test)
     set_tests_properties(qwen3_asr_mel_upload_test PROPERTIES
       LABELS "hip;gpu;qwen3-asr;audio-encoder")
+
+    add_executable(qwen3_asr_draft_decoder_hip_test
+      ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/tests/draft_decoder_hip_test.cpp)
+    target_link_libraries(qwen3_asr_draft_decoder_hip_test PRIVATE
+      gufo_qwen3_asr gufo_qwen3_asr_hip hip::host)
+    add_test(NAME qwen3_asr_draft_decoder_hip_test
+      COMMAND qwen3_asr_draft_decoder_hip_test)
+    set_tests_properties(qwen3_asr_draft_decoder_hip_test PROPERTIES
+      LABELS "hip;gpu;models;qwen3-asr;text-decoder;quality;qwen3-asr-gpu"
+      SKIP_RETURN_CODE 77
+      RUN_SERIAL TRUE)
 
     add_executable(qwen3_asr_text_decoder_hip_test
       ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/tests/text_decoder_hip_test.cpp)

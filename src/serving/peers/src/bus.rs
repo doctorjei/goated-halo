@@ -1,13 +1,15 @@
 //! The bus itself. `bus.lock` decides who hosts it: the process that holds
 //! the lock, which the kernel frees when it ends in any way. Only the host
-//! touches `bus.sock`, and it replaces a stale one instead of removing it, so
-//! no process can take away the socket of another. The lock file stays, as a
-//! new one could be locked beside the old.
+//! touches `bus.sock`, always with the lock held, so no process can take away
+//! the socket of another: it replaces a stale one, and removes its own when it
+//! ends as the last one on the bus. The lock file stays, as a new one could be
+//! locked beside the old.
 //!
 //! Every process runs [`meet`]: it connects to the host, or hosts itself when
 //! nobody does. The host passes everybody's status on ([`Host`]); all it knows
 //! the others know as well, so any of them can take over.
 
+use crate::fit::shortage;
 use crate::message::{
     self, ALIVE, LIST_BYTES, List, MAX_CONNECTIONS, Message, Peer, STATUS_BYTES, Status,
 };
@@ -19,6 +21,7 @@ use std::io::{self, Read as _};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -29,6 +32,7 @@ use tokio::time::{Instant, interval_at, sleep, timeout};
 
 const DEBUG: u32 = 0;
 pub(crate) const INFO: u32 = 1;
+const WARN: u32 = 2;
 /// The smallest change of a process's memory that it tells.
 const STEP_BYTES: u64 = 256 << 20;
 /// The first wait between two attempts to take part; it doubles up to a beat.
@@ -52,6 +56,10 @@ pub(crate) struct Bus {
     own: watch::Sender<Status>,
     /// The last list, without this process.
     others: Mutex<List>,
+    /// The host has told everybody the need of this process. Whoever told
+    /// theirs before is in the list by then, so of two servers that start
+    /// together at least one counts the other.
+    need_heard: AtomicBool,
     /// The memory should be read now.
     wake: Notify,
     stop: Notify,
@@ -70,6 +78,10 @@ impl Bus {
             state: String::new(),
             held_bytes: 0,
             expected_bytes: 0,
+            need_bytes: 0,
+            managed_bytes: 0,
+            need_error_bytes: None,
+            releasable_bytes: Some(0),
         };
         let bus = Self {
             config,
@@ -78,6 +90,7 @@ impl Bus {
             state: Mutex::new(State::Loading),
             own: watch::Sender::new(own),
             others: Mutex::default(),
+            need_heard: AtomicBool::new(false),
             wake: Notify::new(),
             stop: Notify::new(),
         };
@@ -91,6 +104,10 @@ impl Bus {
         self.wake.notify_one();
     }
 
+    pub(crate) fn need_announced(&self) {
+        self.wake.notify_one();
+    }
+
     pub(crate) fn stop(&self) {
         self.stop.notify_one();
     }
@@ -98,18 +115,36 @@ impl Bus {
     /// Tells the others what changed, if it is worth telling.
     fn tell(&self, state: State, memory: Memory) {
         let expected = match state {
-            State::Loading => self.weight_bytes.saturating_sub(memory.held_bytes),
+            State::Loading => {
+                let need = memory.need.map_or(self.weight_bytes, |need| need.bytes);
+                need.saturating_sub(memory.held_bytes).saturating_sub(memory.managed_bytes)
+            }
             State::Ready => memory.promised_bytes,
             State::Stopping => 0,
         };
+        // More can fall back to managed memory during a load than was planned. It
+        // is gone from the machine already, so the others must not wait for it.
+        // Once ready, the need has been corrected, and what is taken beside it
+        // comes and goes.
+        let taken = if state == State::Loading { memory.managed_bytes } else { 0 };
+        let (need, managed) = memory.need.map_or(((0, None), 0), |need| {
+            ((need.bytes, need.error_bytes), need.managed_bytes.max(taken))
+        });
         self.own.send_if_modified(|own| {
             let moved = own.held_bytes.abs_diff(memory.held_bytes) >= STEP_BYTES
-                || own.expected_bytes.abs_diff(expected) >= STEP_BYTES;
-            if own.state == state.name() && !moved {
+                || own.expected_bytes.abs_diff(expected) >= STEP_BYTES
+                || own.managed_bytes.abs_diff(managed) >= STEP_BYTES
+                || own.releasable_bytes.unwrap_or(0).abs_diff(memory.releasable_bytes)
+                    >= STEP_BYTES;
+            let known = (own.need_bytes, own.need_error_bytes) == need;
+            if own.state == state.name() && !moved && known {
                 return false;
             }
             state.name().clone_into(&mut own.state);
             (own.held_bytes, own.expected_bytes) = (memory.held_bytes, expected);
+            (own.need_bytes, own.need_error_bytes) = need;
+            own.managed_bytes = managed;
+            own.releasable_bytes = Some(memory.releasable_bytes);
             true
         });
     }
@@ -126,7 +161,7 @@ impl Bus {
     /// Takes over a list and logs what is new in it. Whether this process is
     /// in it.
     fn learn(&self, mut list: List) -> bool {
-        let taken = list.peers.remove(&self.own.borrow().id).is_some();
+        let taken = list.peers.remove(&self.own.borrow().id);
         let mut others = locked(&self.others);
         let count = list.peers.len();
         let log = |level: u32, event: &str, peer: &Peer| {
@@ -157,7 +192,24 @@ impl Bus {
             self.wake.notify_one();
         }
         *others = list;
-        taken
+        drop(others);
+        if taken.as_ref().is_some_and(|own| own.status.need_bytes != 0)
+            && !self.need_heard.swap(true, Ordering::AcqRel)
+        {
+            self.wake.notify_one();
+        }
+        taken.is_some()
+    }
+
+    /// Warns when the model that this process loads does not fit.
+    async fn check_fit(&self, own: Memory) {
+        let machine = self.config.machine.clone();
+        let reading = tokio::task::spawn_blocking(move || machine());
+        let Ok(Ok(Some(machine))) = timeout(STUCK, reading).await else { return };
+        let found = shortage(self.config.kind, &own, &machine, locked(&self.others).peers.values());
+        if let Some(found) = found {
+            (self.config.log)(WARN, found.text().as_bytes());
+        }
     }
 }
 
@@ -174,8 +226,11 @@ pub(crate) async fn run(bus: &Arc<Bus>) {
 /// can hold up a reading, so another thread does it.
 async fn measure(bus: &Bus) {
     let mut last = Memory::default();
+    let mut checked = false;
     loop {
-        if locked(&bus.others).peers.is_empty() {
+        // The wait at the end may have taken the wake that came with the need.
+        let due = !checked && bus.need_heard.load(Ordering::Acquire);
+        if !due && locked(&bus.others).peers.is_empty() {
             bus.wake.notified().await;
         }
         let state = *locked(&bus.state);
@@ -193,6 +248,10 @@ async fn measure(bus: &Bus) {
         // reading, as this one may be older.
         if *locked(&bus.state) == state {
             bus.tell(state, last);
+        }
+        if !checked && state == State::Loading && bus.need_heard.load(Ordering::Acquire) {
+            checked = true;
+            bus.check_fit(last).await;
         }
         let _ = timeout(bus.config.beat / 2, bus.wake.notified()).await;
     }
@@ -477,10 +536,27 @@ impl Host {
     }
 }
 
+/// Removes the socket when the last process on the bus ends, so that nobody
+/// waits for the next host. With others there it stays: one of them takes over.
+/// Dropped before the lock, so no other host has put its own there by then.
+struct Socket {
+    host: Arc<Host>,
+    path: PathBuf,
+    socket: (u64, u64),
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        let alone = locked(&self.host.seats).len() <= 1;
+        if alone && identity(&self.path).ok() == Some(self.socket) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Hosts the bus until somebody took the socket away, as with the directory.
 /// Starts from the list of the last host without that host; who does not come
-/// back within a beat leaves it. The socket stays at the end: by then it may be
-/// that of another host.
+/// back within a beat leaves it.
 async fn host(bus: &Arc<Bus>, directory: &Path, _lock: File) -> io::Result<()> {
     let path = directory.join("bus.sock");
     let (listener, socket) = bind(directory)?;
@@ -492,6 +568,7 @@ async fn host(bus: &Arc<Bus>, directory: &Path, _lock: File) -> io::Result<()> {
         seats: Mutex::new(seats.collect()),
         list: watch::Sender::default(),
     });
+    let _socket = Socket { host: host.clone(), path: path.clone(), socket };
     let mut own = bus.own.subscribe();
     own.mark_changed();
     let mut connections = JoinSet::new();
@@ -526,16 +603,33 @@ async fn host(bus: &Arc<Bus>, directory: &Path, _lock: File) -> io::Result<()> {
     }
 }
 
-/// Everybody on the bus, for a process that does not take part.
-pub(crate) async fn list(base: &Path) -> io::Result<Vec<Peer>> {
-    let stream = match connect(base).await {
-        Ok(stream) => stream,
-        Err(error) => match error.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => return Ok(Vec::new()),
-            _ => return Err(error),
-        },
-    };
-    let (from, _to) = stream.into_split();
+/// Everybody on the bus, for a process that does not take part. When the host
+/// ends, nobody answers until another takes over, so it asks again for as long
+/// as `handover`; a socket that refuses even then is a stale one. Without a
+/// socket nobody runs, except after a failure: a process that took over and
+/// ended at once takes the socket along, though others still come back.
+pub(crate) async fn list(base: &Path, handover: Duration) -> io::Result<Vec<Peer>> {
+    let mut failing = None;
+    loop {
+        let error = match ask(base).await {
+            Err(error) => error,
+            answer => return answer,
+        };
+        let gone = error.kind() == io::ErrorKind::NotFound;
+        if gone && failing.is_none() {
+            return Ok(Vec::new());
+        }
+        if failing.get_or_insert_with(Instant::now).elapsed() >= handover {
+            let stale = gone || error.kind() == io::ErrorKind::ConnectionRefused;
+            return if stale { Ok(Vec::new()) } else { Err(error) };
+        }
+        sleep(WAIT).await;
+    }
+}
+
+/// The list as the host sends it to a new connection.
+async fn ask(base: &Path) -> io::Result<Vec<Peer>> {
+    let (from, _to) = connect(base).await?.into_split();
     let mut reader = BufReader::new(from);
     while let Some(line) = read_line(&mut reader, LIST_BYTES).await {
         match message::read(&line, true) {

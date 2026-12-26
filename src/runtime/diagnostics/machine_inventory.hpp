@@ -3,6 +3,7 @@
 
 #include <gufo/machine_inventory.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -30,19 +31,10 @@ private:
   std::unique_ptr<State> state_;
 };
 
-/// What the benchmarks record about the machine.
+/// What a benchmark records about the machine.
 struct MachineSummary {
   std::string fingerprint_id;
-  std::string fingerprint_json;
-  std::string kernel_release;
-  std::string rocm_version;
-  std::string gpu_architecture;
   std::uint32_t compute_units{0};
-  std::string gpu_power_mode;
-  std::string gpu_clock_state;
-  std::uint64_t memory_total_bytes{0};
-  std::uint64_t memory_available_bytes{0};
-  std::string memory_type;
 };
 
 [[nodiscard]] MachineSummary CollectMachineSummary();
@@ -51,12 +43,14 @@ struct MachineSummary {
 struct GttUsage {
   std::uint64_t total_bytes{0};
   std::uint64_t used_bytes{0};
+  /// On an APU the memory the BIOS reserves for the GPU; 0 when unknown.
+  std::uint64_t vram_bytes{0};
 };
 
-/// GTT of the first card that reports it; nullopt without amdgpu sysfs
-/// (Windows, other drivers). Reads only the counters, so a log line can
-/// afford it.
-[[nodiscard]] std::optional<GttUsage> QueryGtt();
+/// GTT of the card at `index` among those that report it; nullopt past the
+/// last and without amdgpu sysfs (Windows, other drivers). Reads only the
+/// counters, so a log line can afford it.
+[[nodiscard]] std::optional<GttUsage> QueryGtt(std::size_t index = 0);
 
 }  // namespace gufo::diagnostics
 

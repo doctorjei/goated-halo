@@ -306,6 +306,15 @@ public:
   [[nodiscard]] std::size_t max_context() const { return max_context_; }
   [[nodiscard]] std::size_t weight_bytes() const { return weight_bytes_; }
   [[nodiscard]] hipStream_t stream() const { return stream_; }
+  /// Waits for everything on stream(), then throws when a wait inside a
+  /// launch gave up since the last check (hipk::WaitBound): the results are
+  /// wrong and the sessions that ran must be invalidated, not run again (their
+  /// recurrent state has moved). Every step ends with it before its tokens or
+  /// state are used. The engine itself is ready for the next step.
+  void Synchronize(const char* what);
+  /// After a step that failed otherwise: waits for the stream and drops a
+  /// wait's error, which belongs to that step.
+  void Settle() noexcept;
   [[nodiscard]] const core::GgufReader& reader() const { return *reader_; }
   [[nodiscard]] bool has_mtp() const { return mtp_loaded_; }
   /// Whether the main and the side stream ran concurrently at load.
@@ -438,12 +447,26 @@ public:
   /// Makes `row` (logits of the session's frontier, as Verify left them) the
   /// session's logits; `screened` as Verify's `screen`.
   void SetFrontierLogits(Session& s, const float* row, bool screened);
+  struct Frontier {
+    Session* s;
+    const float* row;
+    bool screened;
+  };
+  /// SetFrontierLogits of at most kMaxVerifyBatch sessions in one launch.
+  void SetFrontierLogits(std::span<const Frontier> rows);
   /// Recomputes a screened session's logits with the full head (from
   /// h_last); no-op otherwise.
   void FullLogits(Session& s);
   /// Keeps the first `keep` (1..rows) rows of the last Verify: the session
   /// stands after them, as if Decode had run just those tokens.
   void Accept(Session& s, int keep);
+  struct Kept {
+    Session* s;
+    int keep;
+  };
+  /// Accept of sessions of the last VerifyBatch, their MTP rows in one pass
+  /// (which reads the weights once): the same bytes.
+  void AcceptBatch(std::span<const Kept> kept);
   /// Commits the verified path ending at row `accept_row` (0..rows-1) of a
   /// Verify(..., tree_mode) pass, copying row 3's MQA KV/idx into the branch
   /// slot when tree_mode != 0 and accept_row == 3.
@@ -560,10 +583,10 @@ private:
                  std::span<const std::int32_t> tokens, float* logits);
   /// MtpFollow for a lane of the last batched pass that keeps `keep` rows.
   void LaneFollow(const Lane& lane, int keep);
-  /// LaneFollow(lane, 1) of every lane of a DecodeBatch, the MTP rows of
-  /// all lanes in one pass. False (doing nothing) when a lane's follow is
-  /// not exactly its one row before pos0.
-  bool LanesFollowOne(std::span<const Lane> lanes);
+  /// LaneFollow(lanes[l], keep[l]) of every lane (`tokens`: the batched
+  /// pass's rows), the MTP rows of all lanes in one pass.
+  void LanesFollow(std::span<const Lane> lanes, std::span<const int> keep,
+                   std::span<const std::int32_t> tokens);
   /// Records that the session keeps n rows of the last Verify or
   /// VerifyBatch: its log rows row0 + (path & 15), row0 + ((path >> 4) & 15),
   /// ... (Session::PendingRollback).
@@ -661,7 +684,8 @@ private:
   // The MQA indexer's head weights (idx_ev_), beside side_'s experts.
   hipStream_t idx_side_{};
   hipEvent_t idx_ev_{};
-  unsigned* gdp_sync_{nullptr};   // hipk::GdpDecodeFused counters (stream_)
+  unsigned* gdp_sync_{nullptr};  // hipk::GdpDecodeFused counters (stream_)
+  std::size_t gdp_sync_bytes_{0};
   unsigned* gdp_pairs_{nullptr};  // hipk::GdpMegaArgs::pairs_done
   unsigned gdp_launches_{0};      // that count into it
   unsigned* down_done_{nullptr};  // hipk::ColGemvQ8's blocks done, and queued
@@ -715,11 +739,6 @@ private:
   float* draft_hidden_{};
   std::array<std::array<const Session*, kMaxVerifyBatch>, kMaxVerifyRows>
       draft_rows_{};
-  std::int32_t* pick_ids_{};  // [kMaxBatchRows] device argmax results
-  float* pick_prob_{};        // [kMaxVerifyRows]
-  // [kMaxVerifyBatch][kMaxDraftTop] device MtpDraftTop results
-  std::int32_t* top_ids_{};
-  float* top_vals_{};
   /// Pinned host results the draft and argmax kernels write themselves
   /// (read after the stream's synchronization, no copy launches); host_dev_
   /// is its device address.
@@ -730,14 +749,25 @@ private:
     float argmax_value[kMaxBatchRows];
     std::int32_t top_ids[kMaxDraftTop];
     float top_vals[kMaxDraftTop];
+    // Each lane of a batched draft step: its greedy pick, or its best.
+    std::int32_t lane_pick[kMaxVerifyBatch];
+    float lane_prob[kMaxVerifyBatch];
+    std::int32_t lane_ids[kMaxVerifyBatch * kMaxDraftTop];
+    float lane_vals[kMaxVerifyBatch * kMaxDraftTop];
+    unsigned wait_gave_up;  // hipk::WaitBound, until Synchronize or Settle
   };
   hip::HostAllocations host_storage_;  // host_out_, kept out of compaction
   HostOut* host_out_{};
   HostOut* host_dev_{};
+  hipk::WaitBound waits_;  // of every launch with waits
+  /// Whether a wait gave up (stream_ idle); then logs it and zeroes the
+  /// counters and the word.
+  bool TakeWaitError();
   float* batch_logits_{};  // [kMaxBatchRows][vocab]
   float* lane_h_{};        // [kMaxVerifyRows][3072]: a lane's xh_all
   std::vector<Lane> verify_lanes_;
-  std::vector<int> gdp_ordinal_;  // per block, -1 for MQA
+  std::vector<std::int32_t> verify_tokens_;  // the last VerifyBatch's rows
+  std::vector<int> gdp_ordinal_;             // per block, -1 for MQA
   int gdp_blocks_{0};
   // In-pass checkpoints [kMaxPassCheckpoints][...].
   float* cp_state_{};   // [GDP blocks][state]
