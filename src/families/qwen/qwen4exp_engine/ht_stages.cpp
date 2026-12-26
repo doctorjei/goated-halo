@@ -69,6 +69,11 @@ constexpr TensorId kSsmInput[] = {TensorId::kSsmQkv, TensorId::kSsmGate};
 constexpr TensorId kAttnInput[] = {TensorId::kAttnQ, TensorId::kAttnK,
                                    TensorId::kAttnV};
 
+// A plain GGUF Q8_0 projection: its uploaded rows are what Q8Rows stacks.
+bool PlainQ8(const Tensor& t) {
+  return t.format_state() == nullptr && t.type() == core::GgmlType::kQ8_0;
+}
+
 }  // namespace
 
 Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
@@ -142,18 +147,21 @@ std::size_t HtProjections::ScratchBytes(const Limits& limits) {
     }
     partials = std::max(partials, p);
     counters = std::max(counters, c);
-    // A mixer input whose parts are all encoded, of one width, stacked.
+    // A mixer input with encoded parts, any others Q8_0, of one width.
     const auto stack = [&](std::span<const TensorId> ids) {
       std::size_t rows = 0;
+      bool encoded = false;
       const Tensor first = l.tensor(ids[0]);
       for (const TensorId id : ids) {
         const Tensor t = l.tensor(id);
-        if (t.empty() || t.format_state() == nullptr ||
+        if (t.empty() || (t.format_state() == nullptr && !PlainQ8(t)) ||
             t.cols() != first.cols())
           return;
+        encoded = encoded || t.format_state() != nullptr;
         rows += t.rows();
       }
-      stack_elems_ = std::max(stack_elems_, rows * first.cols());
+      if (encoded)
+        stack_elems_ = std::max(stack_elems_, rows * first.cols());
     };
     stack(kSsmInput);
     stack(kAttnInput);
@@ -206,8 +214,9 @@ bool HtProjections::HasQ8Rows(std::span<const Tensor> parts,
   const std::uint32_t cols = parts[0].cols();
   std::size_t elems = 0;
   for (const Tensor& t : parts) {
-    if (t.empty() || t.format_state() == nullptr || t.experts() != 1 ||
-        t.cols() != cols || t.rows() % 128 != 0 || cols % 128 != 0)
+    if (t.empty() || (t.format_state() == nullptr && !PlainQ8(t)) ||
+        t.experts() != 1 || t.cols() != cols || t.rows() % 128 != 0 ||
+        cols % 128 != 0)
       return false;
     elems += std::size_t{t.rows()} * cols;
   }
@@ -231,11 +240,19 @@ const void* HtProjections::Q8Rows(const StageContext& ctx,
   const std::uint32_t cols = parts[0].cols();
   std::size_t offset = 0;
   for (const Tensor& t : parts) {
-    if (!rocm::HtDecodeRotatedQ8(static_cast<const std::uint8_t*>(t.data()),
-                                 State(t).su_device, State(t).sv_device,
-                                 static_cast<int>(t.rows()),
-                                 static_cast<int>(cols), base + offset,
-                                 ctx.stream, State(t).format)) {
+    if (PlainQ8(t)) {
+      if (hipMemcpyAsync(base + offset, t.data(),
+                         rocm::HtQ8Bytes(t.rows(), cols),
+                         hipMemcpyDeviceToDevice, ctx.stream) != hipSuccess) {
+        if (ctx.error != nullptr)
+          *ctx.error = "copying Q8_0 rows into the stack failed";
+        return nullptr;
+      }
+    } else if (!rocm::HtDecodeRotatedQ8(
+                   static_cast<const std::uint8_t*>(t.data()),
+                   State(t).su_device, State(t).sv_device,
+                   static_cast<int>(t.rows()), static_cast<int>(cols),
+                   base + offset, ctx.stream, State(t).format)) {
       if (ctx.error != nullptr)
         *ctx.error = "HT4 decode to Q8_0 rows failed";
       return nullptr;

@@ -38,13 +38,13 @@ public:
   /// The jobs, which all read `in`; every tensor must be HT4.
   bool Run(const StageContext& ctx, std::span<const LinearJob> jobs,
            const LinearInput& in) const;
-  /// Whether Q8Rows serves `parts` (HT4 tensors) in `slot`: one width,
+  /// Whether Q8Rows serves `parts` (encoded or Q8_0) in `slot`: one width,
   /// whole 128-row bands, and room in the slot's region.
   [[nodiscard]] bool HasQ8Rows(std::span<const Tensor> parts,
                                DenseSlot slot) const;
-  /// Stages::DenseQ8Rows for HT4 tensors: each part decoded to Q8_0 blocks
-  /// with both rotations folded in (rocm::HtDecodeRotatedQ8), at its row
-  /// offset of one stacked matrix. kMixerInput has its own region;
+  /// Stages::DenseQ8Rows: each encoded part decoded to Q8_0 blocks with both
+  /// rotations folded in (rocm::HtDecodeRotatedQ8), each Q8_0 part copied, at
+  /// its row offset of one stacked matrix. kMixerInput has its own region;
   /// kProjection shares Wide's.
   const void* Q8Rows(const StageContext& ctx, std::span<const Tensor> parts,
                      DenseSlot slot) const;

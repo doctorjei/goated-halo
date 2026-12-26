@@ -207,13 +207,17 @@ bool Executor::EncodedQ8Route(std::initializer_list<const DeviceTensor*> parts,
     return false;
   ext::qwen::qwen4exp::Tensor tensors[kMaxEncodedQ8Parts];
   std::size_t count = 0;
+  bool encoded = false;
   for (const DeviceTensor* w : parts) {
-    if (w->empty() || w->format_state == nullptr || w->experts != 1 ||
-        w == &model_->output() || w->cols > model_->q8_input_cols())
+    encoded = encoded || w->format_state != nullptr;
+    if (w->empty() ||
+        (w->format_state == nullptr && w->type != GgmlType::kQ8_0) ||
+        w->experts != 1 || w == &model_->output() ||
+        w->cols > model_->q8_input_cols())
       return false;
     tensors[count++] = ToTensor(*w);
   }
-  return stages_->HasDenseQ8Rows({tensors, count}, slot);
+  return encoded && stages_->HasDenseQ8Rows({tensors, count}, slot);
 }
 
 DeviceTensor Executor::EncodedQ8View(
@@ -1524,9 +1528,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   // Encoded qkv and z projections of a wide prompt pass run as the stacked
   // projection, over the Q8_0 rows their stage decodes.
   DeviceTensor encoded_in;
-  if (l.ssm_in.empty() && !projections_ready &&
-      l.ssm_qkv.format_state != nullptr && l.ssm_gate.format_state != nullptr &&
-      l.ssm_qkv.rows == channels && l.ssm_gate.rows == heads.SsmValueDim() &&
+  if (l.ssm_in.empty() && !projections_ready && l.ssm_qkv.rows == channels &&
+      l.ssm_gate.rows == heads.SsmValueDim() &&
       EncodedQ8Route({&l.ssm_qkv, &l.ssm_gate}, n_tokens,
                      DenseSlot::kMixerInput)) {
     encoded_in = EncodedQ8View({&l.ssm_qkv, &l.ssm_gate}, n_tokens,
@@ -1541,7 +1544,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
     if (!projections_ready && !speculative && WideProjections(n_tokens) &&
         n_tokens <= options_.max_batch && DenseF16Route(ssm_in, n_tokens) &&
         !HasMixerInputLora(l)) {
-      PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
+      PrepareHalfInput(x, n_tokens, ssm_in.cols);
       // Long passes run in two parts below (RecurrenceInParts), after the
       // alpha/beta GEMM; those parts read the layer's own ssm_in rows, so a
       // projection decoded from an encoded one runs as one pass.
@@ -1961,8 +1964,6 @@ bool Executor::DefaultAttention(
   // projection, over the Q8_0 rows their stage decodes.
   DeviceTensor encoded_qkv;
   if (l.attn_qkv.empty() && !projections_ready &&
-      l.attn_q.format_state != nullptr && l.attn_k.format_state != nullptr &&
-      l.attn_v.format_state != nullptr &&
       EncodedQ8Route({&l.attn_q, &l.attn_k, &l.attn_v}, n_tokens,
                      DenseSlot::kMixerInput)) {
     encoded_qkv = EncodedQ8View({&l.attn_q, &l.attn_k, &l.attn_v}, n_tokens,

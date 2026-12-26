@@ -111,10 +111,6 @@ public:
   // executor's Q8_0 routes.
   bool HasDenseQ8Rows(std::span<const Tensor> parts,
                       DenseSlot slot) const override {
-    for (const Tensor& t : parts) {
-      if (t.format_state() == nullptr)
-        return false;
-    }
     return ht_.HasQ8Rows(parts, slot);
   }
 

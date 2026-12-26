@@ -299,9 +299,10 @@ public:
     }
     return true;
   }
-  /// Whether DenseQ8Rows serves `parts` (dense tensors with a
-  /// format_state, of one width) in `slot`: a host check of their formats
-  /// and shapes against the scratch, the same answer at every call.
+  /// Whether DenseQ8Rows serves `parts` (dense tensors of one width, at
+  /// least one with a format_state, the others Q8_0) in `slot`: a host check of
+  /// their formats and shapes against the scratch, the same answer at every
+  /// call.
   [[nodiscard]] virtual bool HasDenseQ8Rows(std::span<const Tensor> parts,
                                             DenseSlot slot) const {
     (void)parts;
