@@ -1,8 +1,11 @@
-//! Goat (Gain-Offset-Angle Tensor): 4-bit codes with a 6-bit gain and a 6-bit
-//! offset per group of weights. A matrix takes, in this order:
+//! Goat (Gain-Offset-Angle Tensor): 4-bit or 3-bit codes with a 6-bit gain and
+//! a 6-bit offset per group of weights. A matrix takes, in this order:
 //!
-//! - codes, rows * cols / 2 bytes: per 128 weights, byte b holds weight b in
-//!   its low nibble and weight 64 + b in its high nibble;
+//! - 4-bit codes, rows * cols / 2 bytes: per 128 weights, byte b holds weight b
+//!   in its low nibble and weight 64 + b in its high nibble;
+//! - or 3-bit codes, rows * cols * 3 / 8 bytes: the bytes above, but of every
+//!   16 only the first 12, whose nibbles have room for one more bit. Bit j of
+//!   the nibbles in the last four is the top bit of those in the j-th four;
 //! - gains and offsets, 12 bits per group, gain | offset << 6: two groups in
 //!   three bytes, the first in the low bits; a row with an odd number of
 //!   groups leaves its last 12 bits unused;
@@ -24,11 +27,12 @@ use crate::hadamard::BLOCK;
 /// Weights that share a pair of masters.
 const MASTER: usize = 256;
 
-/// The layout with `group` weights per gain and offset: codes, gains and
-/// offsets, and masters of a row's part. `None` when there is no such format.
-pub fn layout(group: usize) -> Option<Layout> {
-    let bytes = |weights: usize| weights / 2 + pair_bytes(weights, group) + 4;
-    matches!(group, 32 | 64 | 128).then(|| Layout {
+/// The layout with codes of `bits` bits and `group` weights per gain and
+/// offset: codes, gains and offsets, and masters of a row's part. `None` when
+/// there is no such format.
+pub fn layout(bits: usize, group: usize) -> Option<Layout> {
+    let bytes = |weights: usize| weights / 8 * bits + pair_bytes(weights, group) + 4;
+    matches!((bits, group), (4, 32 | 64 | 128) | (3, 32)).then(|| Layout {
         block_weights: MASTER,
         block_bytes: bytes(MASTER),
         tail_weights: BLOCK,
@@ -42,23 +46,40 @@ fn pair_bytes(weights: usize, group: usize) -> usize {
     (weights / group).div_ceil(2) * 3
 }
 
+/// Where weight `place` of a block of 128 has its code, among 4-bit codes: the
+/// byte, and the shift to its nibble.
+fn nibble(place: usize) -> (usize, usize) {
+    (place % 64, place / 64 * 4)
+}
+
+/// The same among 3-bit codes: for each bit of the code its byte and place.
+fn three_bits(place: usize) -> [(usize, usize); 3] {
+    let (byte, shift) = nibble(place);
+    let (quarter, byte) = (byte / 16 * 12, byte % 16);
+    std::array::from_fn(|bit| match byte.checked_sub(12) {
+        None => (quarter + byte, shift + bit),
+        Some(byte) => (quarter + 4 * bit + byte, shift + 3),
+    })
+}
+
 /// A matrix some Goat format holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
+    bits: usize,
     group: usize,
     rows: usize,
     cols: usize,
 }
 
 impl Shape {
-    /// `group` weights share a gain and an offset. `None` when no format holds
-    /// the matrix.
-    pub fn new(group: usize, rows: usize, cols: usize) -> Option<Self> {
+    /// Codes have `bits` bits, and `group` weights share a gain and an offset.
+    /// `None` when no format holds the matrix.
+    pub fn new(bits: usize, group: usize, rows: usize, cols: usize) -> Option<Self> {
         let whole = |n: usize| n != 0 && n.is_multiple_of(BLOCK);
-        let known = layout(group).is_some() && whole(rows) && whole(cols);
+        let known = layout(bits, group).is_some() && whole(rows) && whole(cols);
         // The decoded matrix is the largest buffer, so no size overflows.
         let floats = rows.checked_mul(cols)?.checked_mul(size_of::<f32>())?;
-        (known && isize::try_from(floats).is_ok()).then_some(Self { group, rows, cols })
+        (known && isize::try_from(floats).is_ok()).then_some(Self { bits, group, rows, cols })
     }
 
     pub fn rows(self) -> usize {
@@ -75,7 +96,12 @@ impl Shape {
 
     /// Bytes of the encoded matrix.
     pub fn bytes(self) -> usize {
-        layout(self.group).map_or(0, |layout| self.rows * layout.row_bytes(self.cols))
+        layout(self.bits, self.group).map_or(0, |layout| self.rows * layout.row_bytes(self.cols))
+    }
+
+    /// Bytes of the codes of `weights` weights.
+    fn code_bytes(self, weights: usize) -> usize {
+        weights / 8 * self.bits
     }
 
     /// Bytes of a row's gains and offsets.
@@ -96,19 +122,40 @@ mod tests {
 
     #[test]
     fn sizes_follow_from_the_layout() {
-        let bytes = |group, cols| Shape::new(group, 128, cols).unwrap().bytes() / 128;
+        let bytes = |group, cols| Shape::new(4, group, 128, cols).unwrap().bytes() / 128;
         assert_eq!([bytes(128, 256), bytes(64, 256), bytes(32, 256)], [135, 138, 144]);
         assert_eq!([bytes(128, 384), bytes(64, 384), bytes(32, 384)], [206, 209, 218]);
         for (group, cols) in [(128, 640), (64, 640), (32, 640), (32, 128), (32, 2048)] {
-            let shape = Shape::new(group, 128, cols).unwrap();
+            let shape = Shape::new(4, group, 128, cols).unwrap();
             assert_eq!(shape.bytes() / 128, cols / 2 + shape.row_pairs() + shape.row_masters());
         }
-        for (group, rows, cols) in
-            [(16, 128, 128), (0, 128, 128), (128, 0, 128), (128, 64, 128), (128, 128, 192)]
-        {
-            assert_eq!(Shape::new(group, rows, cols), None);
+        let three = |cols| Shape::new(3, 32, 128, cols).unwrap().bytes() / 128;
+        assert_eq!([three(256), three(384), three(640)], [112, 170, 282]);
+        for (bits, group, rows, cols) in [
+            (4, 16, 128, 128),
+            (4, 0, 128, 128),
+            (4, 128, 0, 128),
+            (4, 128, 64, 128),
+            (4, 128, 128, 192),
+            (3, 64, 128, 128),
+            (2, 32, 128, 128),
+        ] {
+            assert_eq!(Shape::new(bits, group, rows, cols), None);
         }
-        assert_eq!(Shape::new(32, 1 << 40, 1 << 40), None);
+        assert_eq!(Shape::new(4, 32, 1 << 40, 1 << 40), None);
+    }
+
+    #[test]
+    fn three_bit_codes_fill_their_bytes_once() {
+        let mut seen = [0u8; 48];
+        for (byte, shift) in (0..BLOCK).flat_map(three_bits) {
+            assert_eq!(seen[byte] >> shift & 1, 0);
+            seen[byte] |= 1 << shift;
+        }
+        assert_eq!(seen, [0xFF; 48]);
+        // Weight 64 + 29 is the 14th byte's high nibble of the second quarter.
+        assert_eq!(three_bits(93), [(13, 7), (17, 7), (21, 7)]);
+        assert_eq!(three_bits(17), [(13, 0), (13, 1), (13, 2)]);
     }
 
     /// Repeatable values in [-1, 1).
@@ -145,23 +192,29 @@ mod tests {
         for cols in [128, 384] {
             let weights = noise(128 * cols, 7);
             let error = |group| {
-                round_trip(Shape::new(group, 128, cols).unwrap(), &weights, &identity(cols))
+                round_trip(Shape::new(4, group, 128, cols).unwrap(), &weights, &identity(cols))
             };
             let errors = [error(128), error(64), error(32)];
             // Uniform values on 16 levels leave 1/256 of their variance.
             assert!(errors[0] < 0.0045, "{errors:?}");
             assert!(errors[1] < errors[0] && errors[2] < errors[1], "{errors:?}");
+            // And 1/64 on 8.
+            let three = Shape::new(3, 32, 128, cols).unwrap();
+            let error = round_trip(three, &weights, &identity(cols));
+            assert!(errors[0] < error && error < 0.018, "{error}");
         }
     }
 
     #[test]
     fn weights_on_the_grid_are_exact() {
         // Gain 63/63 and offset 63/63 of masters that halves hold.
-        let shape = Shape::new(32, 128, 256).unwrap();
-        let weights: Vec<f32> =
-            (0..shape.weights()).map(|i| 0.984_375 * ((i * 7 % 16) as f32 - 8.0)).collect();
-        assert!(round_trip(shape, &weights, &identity(256)) < 1e-10);
-        assert_eq!(encode_zeros(shape), vec![0; shape.bytes()]);
+        for (bits, levels) in [(4, 16), (3, 8)] {
+            let shape = Shape::new(bits, 32, 128, 256).unwrap();
+            let code = |i: usize| (i * 7 % levels) as f32 - (levels / 2) as f32;
+            let weights: Vec<f32> = (0..shape.weights()).map(|i| 0.984_375 * code(i)).collect();
+            assert!(round_trip(shape, &weights, &identity(256)) < 1e-10);
+            assert_eq!(encode_zeros(shape), vec![0; shape.bytes()]);
+        }
     }
 
     fn encode_zeros(shape: Shape) -> Vec<u8> {
@@ -177,7 +230,7 @@ mod tests {
         // Inputs i and i + 1 almost equal: H = I + 0.9 on the first
         // off-diagonals of pairs, whose inverse has this factor.
         let (cols, rho) = (256, 0.9f32);
-        let shape = Shape::new(128, 128, cols).unwrap();
+        let shape = Shape::new(4, 128, 128, cols).unwrap();
         let scale = 1.0 / (1.0 - rho * rho).sqrt();
         let mut upper = identity(cols);
         for i in (0..cols).step_by(2) {
@@ -202,7 +255,7 @@ mod tests {
 
     #[test]
     fn wrong_buffers_and_values_are_refused() {
-        let shape = Shape::new(64, 128, 128).unwrap();
+        let shape = Shape::new(4, 64, 128, 128).unwrap();
         let (upper, ones) = (identity(128), vec![1.0; 128]);
         let mut data = vec![0; shape.bytes()];
         let mut code = |weight: f32, upper: &[f32], ones: &[f32]| {

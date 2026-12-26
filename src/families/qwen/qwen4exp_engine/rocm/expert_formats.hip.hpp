@@ -56,6 +56,7 @@ using ExpertFormats = FormatList<
     ExpertFormat<Goat<quant::kGoat4s7>, Widths<16, 20>, Widths<4, 5>>,
     ExpertFormat<Goat<quant::kGoat4s6>, Widths<16, 20>, Widths<4, 5>>,
     ExpertFormat<Goat<quant::kGoat4s5>, Widths<16, 20>, Widths<4, 5>>,
+    ExpertFormat<Goat<quant::kGoat3s5>, Widths<16, 20>, Widths<4, 5>>,
     ExpertFormat<Nvfp4, Widths<16, 20>, Widths<4, 5>>>;
 
 /// Whether the listed format of type `type` is stored rotated.

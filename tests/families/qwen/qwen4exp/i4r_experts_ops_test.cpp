@@ -201,14 +201,16 @@ void TestBatch(std::uint32_t n_tokens, bool prompt = false) {
 
 // Goat slabs (goat_format.hpp) of `experts` [rows x cols] matrices with random
 // codes, gains, offsets and masters, and the values they stand for.
-Experts MakeGoat(std::uint32_t rows, std::uint32_t cols, std::uint32_t group,
+Experts MakeGoat(std::uint32_t rows, std::uint32_t cols, std::uint32_t type,
                  std::uint32_t seed) {
+  const std::uint32_t group = gufo::quant::GoatGroup(type);
+  const std::uint32_t bits = gufo::quant::FormatBits(type);
   Experts e;
   const std::size_t n = std::size_t{rows} * cols;
   const std::size_t groups = cols / group;
   const std::size_t row_pairs = (groups + 1) / 2 * 3;
   const std::size_t row_masters = (cols + 255) / 256;
-  const std::size_t pairs = n / 2, masters = pairs + rows * row_pairs;
+  const std::size_t pairs = n / 8 * bits, masters = pairs + rows * row_pairs;
   const std::size_t slab = masters + rows * row_masters * 4;
   e.m.resize(kExperts * n);
   std::vector<std::uint8_t> bytes(kExperts * slab, 0);
@@ -235,9 +237,16 @@ Experts MakeGoat(std::uint32_t rows, std::uint32_t cols, std::uint32_t group,
       const float scale = kMasters[Hash(master, seed + x) % 4] * gain;
       const float bias = kMasters[Hash(master, seed + 9) % 4] * offset;
       for (std::size_t i = g * group; i < (g + 1) * group; ++i) {
-        const std::uint32_t code = Hash(i, seed + 40 + x) % 16;
-        out[i / 128 * 64 + i % 64] |=
-            static_cast<std::uint8_t>(i % 128 < 64 ? code : code << 4);
+        const std::uint32_t code = Hash(i, seed + 40 + x) % (1U << bits);
+        const std::size_t byte = i % 16, nibble = i % 128 < 64 ? 0 : 4;
+        std::uint8_t* quarter =
+            out + (i / 128 * 4 + i % 64 / 16) * std::size_t{4 * bits};
+        // The last four bytes of 3-bit codes are the top bits of the others.
+        const bool spread = byte >= 4 * bits;
+        for (std::size_t j = 0; j < bits; ++j)
+          quarter[spread ? 4 * j + byte % 4 : byte] |=
+              static_cast<std::uint8_t>((code >> j & 1)
+                                        << (nibble + (spread ? 3 : j)));
         e.m[x * n + i] = scale * static_cast<float>(code) - bias;
       }
     }
@@ -278,9 +287,8 @@ Experts MakeNvfp4(std::uint32_t rows, std::uint32_t cols, std::uint32_t seed) {
 
 Experts MakeStored(std::uint32_t type, std::uint32_t rows, std::uint32_t cols,
                    std::uint32_t seed) {
-  return type == gufo::quant::kNvfp4Id
-             ? MakeNvfp4(rows, cols, seed)
-             : MakeGoat(rows, cols, gufo::quant::GoatGroup(type), seed);
+  return type == gufo::quant::kNvfp4Id ? MakeNvfp4(rows, cols, seed)
+                                       : MakeGoat(rows, cols, type, seed);
 }
 
 // Experts in registered formats, run as stored. The inputs repeat every 16
@@ -468,11 +476,13 @@ int main() {
   TestBatch(300, true);   // several 64-token tiles per expert
   TestBatch(4200, true);  // 128-token tiles, full and partial
 
+  using gufo::quant::kGoat3s5, gufo::quant::kNvfp4Id;
   using gufo::quant::kGoat4s5, gufo::quant::kGoat4s6, gufo::quant::kGoat4s7;
-  using gufo::quant::kNvfp4Id;
   for (const auto& [gate, down] : {std::pair{kGoat4s7, kGoat4s6},
                                    {kGoat4s6, kGoat4s5},
                                    {kGoat4s5, kGoat4s7},
+                                   {kGoat3s5, kGoat4s6},
+                                   {kGoat4s6, kGoat3s5},
                                    {kNvfp4Id, kNvfp4Id}}) {
     // Qwen4 and Flash-Next, whose down rows end in half a Goat master block.
     for (const auto& [hidden, ff] : {std::pair{2048U, 512U}, {2560U, 640U}}) {

@@ -8,12 +8,16 @@
 
 namespace gufo::quant {
 
-// Goat (Gain-Offset-Angle Tensor): 4-bit codes with a 6-bit gain and a 6-bit
-// offset per group of 2^n weights, in slabs of one matrix each. For a matrix
-// of R rows of K weights (K and R multiples of 128), row by row:
+// Goat (Gain-Offset-Angle Tensor): 4-bit or 3-bit codes with a 6-bit gain and
+// a 6-bit offset per group of 2^n weights, in slabs of one matrix each. For a
+// matrix of R rows of K weights (K and R multiples of 128), row by row:
 //
-//   codes             R * K / 2 bytes; per 128 weights, byte b holds weight b
+//   4-bit codes       R * K / 2 bytes; per 128 weights, byte b holds weight b
 //                     in its low nibble and weight 64 + b in its high nibble
+//   or 3-bit codes    R * K * 3 / 8 bytes: the bytes above, but of every 16
+//                     only the first 12, whose nibbles have room for one more
+//                     bit. Bit j of the nibbles in the last four is the top
+//                     bit of those in the j-th four
 //   gains, offsets    12 bits per group, gain | offset << 6; two groups in
 //                     3 bytes, the first in the low bits; a row with an odd
 //                     number of groups leaves the last 12 bits unused
@@ -24,20 +28,27 @@ namespace gufo::quant {
 // entry of the matrix M rotated as rotation_metadata.hpp describes, both
 // sides in blocks of 128.
 //
-// Goat4s7, Goat4s6 and Goat4s5 (groups of 128, 64 and 32) have decoders.
+// Goat4s7, Goat4s6, Goat4s5 (4 bits, groups of 128, 64 and 32) and Goat3s5
+// (3 bits, groups of 32) have decoders.
 
 /// Weights per group of a Goat format, or zero for another id.
 [[nodiscard]] constexpr std::uint32_t GoatGroup(std::uint32_t id) noexcept {
-  return id == kGoat4s7 ? 128 : id == kGoat4s6 ? 64 : id == kGoat4s5 ? 32 : 0;
+  return id == kGoat4s7                     ? 128
+         : id == kGoat4s6                   ? 64
+         : id == kGoat4s5 || id == kGoat3s5 ? 32
+                                            : 0;
 }
 
 /// Where the parts of such a matrix are, in bytes. The kernels read by it, and
 /// so are the golden blocks laid out that the decoder must match.
 struct GoatLayout {
+  std::size_t bits;
   std::size_t group;
   std::size_t cols;
 
-  [[nodiscard]] constexpr std::size_t RowCodes() const { return cols / 2; }
+  [[nodiscard]] constexpr std::size_t RowCodes() const {
+    return cols / 8 * bits;
+  }
   [[nodiscard]] constexpr std::size_t RowPairs() const {
     return (cols / group + 1) / 2 * 3;
   }
@@ -67,7 +78,7 @@ struct GoatLayout {
   [[nodiscard]] static constexpr int Master(int b) { return b / 2 * 4; }
 };
 
-/// Registers the three formats (tensor_format.hpp). Repeating it is harmless.
+/// Registers the four formats (tensor_format.hpp). Repeating it is harmless.
 void RegisterGoatFormats();
 
 }  // namespace gufo::quant

@@ -15,28 +15,48 @@
 namespace gufo::quant {
 namespace {
 
-template<std::size_t kGroup>
+template<std::size_t kBits, std::size_t kGroup>
 bool Decode(const TensorFormatMatrix& m, std::uint64_t first_row,
             std::uint64_t rows, float* out) noexcept {
   if (first_row != 0 || rows != m.rows || m.sides.size() != 2 ||
       m.sides[0].size() != 2 * m.cols || m.sides[1].size() != 2 * rows)
     return false;
-  return gufo_goat_decode({.group = kGroup, .rows = rows, .cols = m.cols},
-                          m.data, m.sides[0].data(), m.sides[1].data(),
-                          out) == GUFO_TENSOR_CODEC_OK;
+  return gufo_goat_decode(
+             {.bits = kBits, .group = kGroup, .rows = rows, .cols = m.cols},
+             m.data, m.sides[0].data(), m.sides[1].data(),
+             out) == GUFO_TENSOR_CODEC_OK;
 }
 
 float Walsh(std::size_t i, std::size_t j) {
   return std::popcount(i & j) % 2 == 0 ? 1.0F : -1.0F;
 }
 
+/// Adds the code of weight `at` of a block to the block's zeroed codes.
+void PutCode(std::uint8_t* block, std::size_t bits, std::size_t at,
+             std::size_t code) {
+  const std::size_t byte = at % 64, nibble = at / 64 * 4;
+  if (bits == 4) {
+    block[byte] |= static_cast<std::uint8_t>(code << nibble);
+    return;
+  }
+  std::uint8_t* quarter = block + byte / 16 * 12;
+  if (byte % 16 < 12) {
+    quarter[byte % 16] |= static_cast<std::uint8_t>(code << nibble);
+    return;
+  }
+  for (std::size_t j = 0; j < 3; ++j)
+    quarter[4 * j + byte % 4] |=
+        static_cast<std::uint8_t>((code >> j & 1) << (nibble + 3));
+}
+
 /// One matrix of 128 rows of `cols` weights with two groups set: codes in both
 /// nibbles, gains, offsets, both masters and signs. The values follow from the
 /// definition of the transform, not from Decode, and are exact.
-TensorFormatGolden Golden(std::size_t group, std::size_t cols) {
+TensorFormatGolden Golden(std::size_t bits, std::size_t group,
+                          std::size_t cols) {
   constexpr std::size_t kRows = 128;
   const std::size_t weights = kRows * cols;
-  const GoatLayout layout{.group = group, .cols = cols};
+  const GoatLayout layout{.bits = bits, .group = group, .cols = cols};
   TensorFormatGolden golden;
   golden.rows = kRows;
   golden.cols = cols;
@@ -73,11 +93,11 @@ TensorFormatGolden Golden(std::size_t group, std::size_t cols) {
     half[3] = 0x38;
     std::array<float, kI4rBlock> spectrum{};
     for (std::size_t i = 0; i < group; ++i) {
-      const std::size_t code = (i * 7 + row) % 16;
+      const std::size_t code = (i * 7 + row) % (std::size_t{1} << bits);
       const std::size_t at = (first + i) % kI4rBlock;
-      golden.data[layout.Codes(row) + (g * group + i) / kI4rBlock * 64 +
-                  at % 64] |=
-          static_cast<std::uint8_t>(at < 64 ? code : code << 4);
+      PutCode(golden.data.data() + layout.Codes(row) +
+                  (g * group + i) / kI4rBlock * (kI4rBlock / 8 * bits),
+              bits, at, code);
       const float value = 2.0F * static_cast<float>(gain * code) -
                           0.5F * static_cast<float>(offset);
       for (std::size_t c = 0; c < kI4rBlock; ++c)
@@ -96,28 +116,30 @@ TensorFormatGolden Golden(std::size_t group, std::size_t cols) {
   return golden;
 }
 
-template<std::size_t kGroup>
+template<std::size_t kBits, std::size_t kGroup>
 void Register(std::uint32_t id, const char* name) {
-  const GufoTensorLayout layout = gufo_goat_layout(kGroup);
-  RegisterTensorFormat({.id = id,
-                        .name = name,
-                        .block_cols = layout.block_weights,
-                        .block_bytes = layout.block_bytes,
-                        .tail_cols = layout.tail_weights,
-                        .tail_bytes = layout.tail_bytes,
-                        .row_group = 0,
-                        .rotation_block = layout.rotation_block,
-                        .sides = Rotation128Signs,
-                        .decode = Decode<kGroup>,
-                        .golden = {Golden(kGroup, 256), Golden(kGroup, 384)}});
+  const GufoTensorLayout layout = gufo_goat_layout(kBits, kGroup);
+  RegisterTensorFormat(
+      {.id = id,
+       .name = name,
+       .block_cols = layout.block_weights,
+       .block_bytes = layout.block_bytes,
+       .tail_cols = layout.tail_weights,
+       .tail_bytes = layout.tail_bytes,
+       .row_group = 0,
+       .rotation_block = layout.rotation_block,
+       .sides = Rotation128Signs,
+       .decode = Decode<kBits, kGroup>,
+       .golden = {Golden(kBits, kGroup, 256), Golden(kBits, kGroup, 384)}});
 }
 
 }  // namespace
 
 void RegisterGoatFormats() {
-  Register<128>(kGoat4s7, "Goat4s7");
-  Register<64>(kGoat4s6, "Goat4s6");
-  Register<32>(kGoat4s5, "Goat4s5");
+  Register<4, 128>(kGoat4s7, "Goat4s7");
+  Register<4, 64>(kGoat4s6, "Goat4s6");
+  Register<4, 32>(kGoat4s5, "Goat4s5");
+  Register<3, 32>(kGoat3s5, "Goat3s5");
 }
 
 }  // namespace gufo::quant

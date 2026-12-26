@@ -68,6 +68,7 @@ impl From<Result<(), Error>> for GufoTensorCodecStatus {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct GufoGoatShape {
+    pub bits: usize,
     pub group: usize,
     pub rows: usize,
     pub cols: usize,
@@ -75,7 +76,7 @@ pub struct GufoGoatShape {
 
 impl GufoGoatShape {
     fn checked(self) -> Option<goat::Shape> {
-        goat::Shape::new(self.group, self.rows, self.cols)
+        goat::Shape::new(self.bits, self.group, self.rows, self.cols)
     }
 }
 
@@ -105,12 +106,12 @@ impl GufoTensorLayout {
     }
 }
 
-/// The layout of the Goat format with `group` weights per gain and offset; all
-/// zeros when there is none.
+/// The layout of the Goat format with codes of `bits` bits and `group` weights
+/// per gain and offset; all zeros when there is none.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub extern "C" fn gufo_goat_layout(group: usize) -> GufoTensorLayout {
-    guard(GufoTensorLayout::new(None), || GufoTensorLayout::new(goat::layout(group)))
+pub extern "C" fn gufo_goat_layout(bits: usize, group: usize) -> GufoTensorLayout {
+    guard(GufoTensorLayout::new(None), || GufoTensorLayout::new(goat::layout(bits, group)))
 }
 
 /// The layout of EXL3 with `bits` bits per weight; all zeros when these codecs
@@ -389,13 +390,16 @@ mod tests {
 
     #[test]
     fn the_c_interface_reports_shapes_and_null_pointers() {
-        let shape = GufoGoatShape { group: 128, rows: 128, cols: 256 };
+        let shape = GufoGoatShape { bits: 4, group: 128, rows: 128, cols: 256 };
         assert_eq!(gufo_goat_bytes(shape), 128 * 135);
-        let layout = gufo_goat_layout(32);
+        let layout = gufo_goat_layout(4, 32);
         assert_eq!((layout.block_weights, layout.block_bytes), (256, 144));
         assert_eq!((layout.tail_weights, layout.tail_bytes, layout.rotation_block), (128, 74, 128));
         assert_eq!(gufo_exl3_layout(5).block_bytes, 80);
-        assert_eq!((gufo_goat_layout(16).block_weights, gufo_exl3_layout(8).block_weights), (0, 0));
+        assert_eq!(
+            (gufo_goat_layout(4, 16).block_weights, gufo_exl3_layout(8).block_weights),
+            (0, 0)
+        );
         assert_eq!(gufo_goat_bytes(GufoGoatShape { group: 16, ..shape }), 0);
         let none = std::ptr::null();
         // SAFETY: null pointers and a refused shape are reported, not read.

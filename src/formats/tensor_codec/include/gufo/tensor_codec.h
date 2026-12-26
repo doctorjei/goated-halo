@@ -36,14 +36,17 @@ typedef struct GufoTensorLayout {
   uint32_t rotation_block;
 } GufoTensorLayout;
 
-/* The layout of Goat with `group` weights per gain and offset, and of EXL3 with
-   `bits` bits per weight; all zeros for one these codecs do not have. */
-GufoTensorLayout gufo_goat_layout(size_t group);
+/* The layout of Goat with codes of `bits` bits and `group` weights per gain and
+   offset, and of EXL3 with `bits` bits per weight; all zeros for one these
+   codecs do not have. */
+GufoTensorLayout gufo_goat_layout(size_t bits, size_t group);
 GufoTensorLayout gufo_exl3_layout(size_t bits);
 
 /* A matrix of `rows` rows of `cols` weights, both multiples of 128, in a Goat
-   format with `group` weights per gain and offset: 128, 64 or 32. */
+   format with codes of `bits` bits and `group` weights per gain and offset: 4
+   with 128, 64 or 32, or 3 with 32. */
 typedef struct GufoGoatShape {
+  size_t bits;
   size_t group;
   size_t rows;
   size_t cols;

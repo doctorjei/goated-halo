@@ -102,6 +102,8 @@ int main() {
     TestFile(gufo::quant::kGoat4s6, "Goat4s6", 1, 384, 209, rotated);
     TestFile(gufo::quant::kGoat4s5, "Goat4s5", 0, 256, 144, rotated);
     TestFile(gufo::quant::kGoat4s5, "Goat4s5", 1, 384, 218, rotated);
+    TestFile(gufo::quant::kGoat3s5, "Goat3s5", 0, 256, 112, rotated);
+    TestFile(gufo::quant::kGoat3s5, "Goat3s5", 1, 384, 170, rotated);
   }
   return failures == 0 ? 0 : 1;
 }

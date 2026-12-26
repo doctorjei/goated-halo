@@ -1,4 +1,4 @@
-use super::{MASTER, Shape};
+use super::{MASTER, Shape, three_bits};
 use crate::Error;
 use crate::hadamard::{BLOCK, along_columns, along_rows};
 use crate::half::half_at;
@@ -20,15 +20,15 @@ pub fn decode(
     {
         return Err(Error::Shape);
     }
-    let (codes, rest) = data.split_at(shape.weights() / 2);
+    let (codes, rest) = data.split_at(shape.code_bytes(shape.weights()));
     let (pairs, masters) = rest.split_at(shape.rows * shape.row_pairs());
     let rows = out
         .chunks_exact_mut(shape.cols)
-        .zip(codes.chunks_exact(shape.cols / 2))
+        .zip(codes.chunks_exact(shape.code_bytes(shape.cols)))
         .zip(pairs.chunks_exact(shape.row_pairs()))
         .zip(masters.chunks_exact(shape.row_masters()));
     for (((out, codes), pairs), masters) in rows {
-        expand(codes, out);
+        expand(shape, codes, out);
         for (g, out) in out.chunks_exact_mut(shape.group).enumerate() {
             let pair = &pairs[g / 2 * 3..][..3];
             let pair = u32::from_le_bytes([pair[0], pair[1], pair[2], 0]) >> (g % 2 * 12);
@@ -53,8 +53,16 @@ pub fn decode(
 }
 
 /// The codes of a row, as floats.
-fn expand(codes: &[u8], out: &mut [f32]) {
-    for (codes, out) in codes.as_chunks::<64>().0.iter().zip(out.as_chunks_mut::<BLOCK>().0) {
+fn expand(shape: Shape, codes: &[u8], out: &mut [f32]) {
+    let blocks = codes.chunks_exact(shape.code_bytes(BLOCK)).zip(out.as_chunks_mut::<BLOCK>().0);
+    for (codes, out) in blocks {
+        if shape.bits == 3 {
+            for (place, out) in out.iter_mut().enumerate() {
+                let [a, b, c] = three_bits(place).map(|(byte, shift)| codes[byte] >> shift & 1);
+                *out = f32::from(a | b << 1 | c << 2);
+            }
+            continue;
+        }
         let (low, high) = out.split_at_mut(64);
         for ((code, low), high) in codes.iter().zip(low).zip(high) {
             *low = f32::from(code & 15);

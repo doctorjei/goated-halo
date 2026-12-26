@@ -45,11 +45,13 @@ __device__ __forceinline__ float DotQuarter(u32x4 codes, const _Float16* xs,
   return acc;
 }
 
-// DotQuarter with a scale for each half of the block.
+// DotQuarter with a scale for each half of the block. A code c counts as
+// c - kCenter.
+template<int kCenter = 8>
 __device__ __forceinline__ float DotQuarter2(u32x4 codes, const _Float16* xs,
                                              int q, float lo_scale,
                                              float hi_scale) {
-  const half2_t bias = AsHalf2(0x64086408u);
+  const half2_t bias = AsHalf2(0x64006400u + kCenter * 0x10001u);
   const half2_t* lo = reinterpret_cast<const half2_t*>(xs + 16 * q);
   const half2_t* hi = reinterpret_cast<const half2_t*>(xs + 64 + 16 * q);
   float l = 0.0f, h = 0.0f;
@@ -86,10 +88,11 @@ __device__ __forceinline__ v16h DecodeK16(u32x4 c, bool high, half2_t scale) {
   return f;
 }
 
-// DecodeK16 with a bias on each weight.
+// DecodeK16 with a bias on each weight, for codes that count as c - kCenter.
+template<int kCenter = 8>
 __device__ __forceinline__ v16h DecodeK16(u32x4 c, bool high, half2_t scale,
                                           half2_t offset) {
-  const half2_t bias = AsHalf2(0x64086408u);
+  const half2_t bias = AsHalf2(0x64006400u + kCenter * 0x10001u);
   v16h f;
   half2_t* h = reinterpret_cast<half2_t*>(&f);
 #pragma unroll
