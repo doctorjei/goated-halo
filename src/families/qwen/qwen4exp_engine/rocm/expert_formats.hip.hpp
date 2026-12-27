@@ -1,7 +1,9 @@
 #ifndef GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_EXPERT_FORMATS_HIP_HPP_
 #define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_EXPERT_FORMATS_HIP_HPP_
 
+#include <cstddef>
 #include <type_traits>
+#include <utility>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/goat_expert_format.hip.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/i4r7s_expert_format.hip.hpp"
@@ -50,14 +52,19 @@ template<class... Entries>
 struct FormatList {};
 
 using AnyWidth = Widths<1, 2, 4, 5, 8, 16, 20>;
-using ExpertFormats = FormatList<
-    ExpertFormat<I4r7s, AnyWidth, AnyWidth>,
-    // Hidden 2,048 and ff 512 (Qwen4), 2,560 and 640 (Flash-Next).
-    ExpertFormat<Goat<quant::kGoat4s7>, Widths<16, 20>, Widths<4, 5>>,
-    ExpertFormat<Goat<quant::kGoat4s6>, Widths<16, 20>, Widths<4, 5>>,
-    ExpertFormat<Goat<quant::kGoat4s5>, Widths<16, 20>, Widths<4, 5>>,
-    ExpertFormat<Goat<quant::kGoat3s5>, Widths<16, 20>, Widths<4, 5>>,
-    ExpertFormat<Nvfp4, Widths<16, 20>, Widths<4, 5>>>;
+
+/// `F` for hidden 2,048 and ff 512 (Qwen4), 2,560 and 640 (Flash-Next).
+template<class F>
+using ModelExperts = ExpertFormat<F, Widths<16, 20>, Widths<4, 5>>;
+
+/// The list, with every Goat format.
+template<std::size_t... I>
+auto ListExpertFormats(std::index_sequence<I...>)
+    -> FormatList<ExpertFormat<I4r7s, AnyWidth, AnyWidth>,
+                  ModelExperts<Goat<quant::kGoatFormats[I]>>...,
+                  ModelExperts<Nvfp4>>;
+using ExpertFormats = decltype(ListExpertFormats(
+    std::make_index_sequence<quant::kGoatFormats.size()>{}));
 
 /// Whether the listed format of type `type` is stored rotated.
 template<class... Entries>

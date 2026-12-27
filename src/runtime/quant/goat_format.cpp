@@ -5,7 +5,7 @@
 #include <array>
 #include <bit>
 #include <cstddef>
-#include <string>
+#include <utility>
 #include <vector>
 
 #include "src/runtime/quant/i4r_rotation.hpp"
@@ -116,12 +116,14 @@ TensorFormatGolden Golden(std::size_t bits, std::size_t group,
   return golden;
 }
 
-template<std::size_t kBits, std::size_t kGroup>
-void Register(std::uint32_t id, const char* name) {
+template<std::uint32_t kId>
+void Register() {
+  constexpr std::size_t kBits = FormatBits(kId);
+  constexpr std::size_t kGroup = GoatGroup(kId);
   const GufoTensorLayout layout = gufo_goat_layout(kBits, kGroup);
   RegisterTensorFormat(
-      {.id = id,
-       .name = name,
+      {.id = kId,
+       .name = FormatIdName(kId),
        .block_cols = layout.block_weights,
        .block_bytes = layout.block_bytes,
        .tail_cols = layout.tail_weights,
@@ -136,10 +138,9 @@ void Register(std::uint32_t id, const char* name) {
 }  // namespace
 
 void RegisterGoatFormats() {
-  Register<4, 128>(kGoat4s7, "Goat4s7");
-  Register<4, 64>(kGoat4s6, "Goat4s6");
-  Register<4, 32>(kGoat4s5, "Goat4s5");
-  Register<3, 32>(kGoat3s5, "Goat3s5");
+  [&]<std::size_t... I>(std::index_sequence<I...>) {
+    (Register<kGoatFormats[I]>(), ...);
+  }(std::make_index_sequence<kGoatFormats.size()>{});
 }
 
 }  // namespace gufo::quant

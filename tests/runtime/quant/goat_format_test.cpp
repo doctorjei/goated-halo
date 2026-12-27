@@ -90,20 +90,26 @@ void TestFile(std::uint32_t id, std::string_view name, std::size_t block,
          "both experts have the golden values");
 }
 
+void TestGoat(std::uint32_t bits, std::uint32_t log2_group, const char* name,
+              std::size_t row_bytes, std::size_t long_row_bytes, bool rotated) {
+  const std::uint32_t id =
+      gufo::quant::FormatId(gufo::quant::kGoatStream, bits, log2_group);
+  TestFile(id, name, 0, 256, row_bytes, rotated);
+  TestFile(id, name, 1, 384, long_row_bytes, rotated);
+}
+
 }  // namespace
 
 int main() {
   gufo::quant::RegisterGoatFormats();
   for (const bool rotated : {true, false}) {
-    TestFile(gufo::quant::kGoat4s7, "Goat4s7", 0, 256, 135, rotated);
-    // The row ends in half a master block.
-    TestFile(gufo::quant::kGoat4s7, "Goat4s7", 1, 384, 206, rotated);
-    TestFile(gufo::quant::kGoat4s6, "Goat4s6", 0, 256, 138, rotated);
-    TestFile(gufo::quant::kGoat4s6, "Goat4s6", 1, 384, 209, rotated);
-    TestFile(gufo::quant::kGoat4s5, "Goat4s5", 0, 256, 144, rotated);
-    TestFile(gufo::quant::kGoat4s5, "Goat4s5", 1, 384, 218, rotated);
-    TestFile(gufo::quant::kGoat3s5, "Goat3s5", 0, 256, 112, rotated);
-    TestFile(gufo::quant::kGoat3s5, "Goat3s5", 1, 384, 170, rotated);
+    // The second row of each ends in half a master block.
+    TestGoat(4, 7, "Goat4s7", 135, 206, rotated);
+    TestGoat(4, 6, "Goat4s6", 138, 209, rotated);
+    TestGoat(4, 5, "Goat4s5", 144, 218, rotated);
+    TestGoat(3, 7, "Goat3s7", 103, 158, rotated);
+    TestGoat(3, 6, "Goat3s6", 106, 161, rotated);
+    TestGoat(3, 5, "Goat3s5", 112, 170, rotated);
   }
   return failures == 0 ? 0 : 1;
 }

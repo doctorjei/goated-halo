@@ -32,7 +32,7 @@ const MASTER: usize = 256;
 /// there is no such format.
 pub fn layout(bits: usize, group: usize) -> Option<Layout> {
     let bytes = |weights: usize| weights / 8 * bits + pair_bytes(weights, group) + 4;
-    matches!((bits, group), (4, 32 | 64 | 128) | (3, 32)).then(|| Layout {
+    matches!((bits, group), (3 | 4, 32 | 64 | 128)).then(|| Layout {
         block_weights: MASTER,
         block_bytes: bytes(MASTER),
         tail_weights: BLOCK,
@@ -129,15 +129,16 @@ mod tests {
             let shape = Shape::new(4, group, 128, cols).unwrap();
             assert_eq!(shape.bytes() / 128, cols / 2 + shape.row_pairs() + shape.row_masters());
         }
-        let three = |cols| Shape::new(3, 32, 128, cols).unwrap().bytes() / 128;
-        assert_eq!([three(256), three(384), three(640)], [112, 170, 282]);
+        let three = |group, cols| Shape::new(3, group, 128, cols).unwrap().bytes() / 128;
+        assert_eq!([three(128, 256), three(64, 256), three(32, 256)], [103, 106, 112]);
+        assert_eq!([three(128, 384), three(64, 384), three(32, 384)], [158, 161, 170]);
         for (bits, group, rows, cols) in [
             (4, 16, 128, 128),
             (4, 0, 128, 128),
             (4, 128, 0, 128),
             (4, 128, 64, 128),
             (4, 128, 128, 192),
-            (3, 64, 128, 128),
+            (3, 16, 128, 128),
             (2, 32, 128, 128),
         ] {
             assert_eq!(Shape::new(bits, group, rows, cols), None);
@@ -199,9 +200,11 @@ mod tests {
             assert!(errors[0] < 0.0045, "{errors:?}");
             assert!(errors[1] < errors[0] && errors[2] < errors[1], "{errors:?}");
             // And 1/64 on 8.
-            let three = Shape::new(3, 32, 128, cols).unwrap();
-            let error = round_trip(three, &weights, &identity(cols));
-            assert!(errors[0] < error && error < 0.018, "{error}");
+            let three = [128, 64, 32].map(|group| {
+                round_trip(Shape::new(3, group, 128, cols).unwrap(), &weights, &identity(cols))
+            });
+            assert!(three[0] < 0.018 && errors[0] < three[2], "{three:?}");
+            assert!(three[1] < three[0] && three[2] < three[1], "{three:?}");
         }
     }
 

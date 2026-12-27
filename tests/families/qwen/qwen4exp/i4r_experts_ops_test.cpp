@@ -476,14 +476,14 @@ int main() {
   TestBatch(300, true);   // several 64-token tiles per expert
   TestBatch(4200, true);  // 128-token tiles, full and partial
 
-  using gufo::quant::kGoat3s5, gufo::quant::kNvfp4Id;
-  using gufo::quant::kGoat4s5, gufo::quant::kGoat4s6, gufo::quant::kGoat4s7;
-  for (const auto& [gate, down] : {std::pair{kGoat4s7, kGoat4s6},
-                                   {kGoat4s6, kGoat4s5},
-                                   {kGoat4s5, kGoat4s7},
-                                   {kGoat3s5, kGoat4s6},
-                                   {kGoat4s6, kGoat3s5},
-                                   {kNvfp4Id, kNvfp4Id}}) {
+  // Every Goat format, with the next one for the down experts.
+  using gufo::quant::kGoatFormats, gufo::quant::kNvfp4Id;
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> formats = {
+      {kNvfp4Id, kNvfp4Id}};
+  for (std::size_t i = 0; i < kGoatFormats.size(); ++i)
+    formats.emplace_back(kGoatFormats[i],
+                         kGoatFormats[(i + 1) % kGoatFormats.size()]);
+  for (const auto& [gate, down] : formats) {
     // Qwen4 and Flash-Next, whose down rows end in half a Goat master block.
     for (const auto& [hidden, ff] : {std::pair{2048U, 512U}, {2560U, 640U}}) {
       TestStored(hidden, ff, 1, false, gate, down);

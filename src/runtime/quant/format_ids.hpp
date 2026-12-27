@@ -27,10 +27,6 @@ inline constexpr std::uint32_t kExl3 = 132;        ///< EXL3, mul1 codebook.
 }
 
 inline constexpr std::uint32_t kI4r7s = 128;  ///< Until that format goes.
-inline constexpr std::uint32_t kGoat3s5 = FormatId(kGoatStream, 3, 5);
-inline constexpr std::uint32_t kGoat4s5 = FormatId(kGoatStream, 4, 5);
-inline constexpr std::uint32_t kGoat4s6 = FormatId(kGoatStream, 4, 6);
-inline constexpr std::uint32_t kGoat4s7 = FormatId(kGoatStream, 4, 7);
 inline constexpr std::uint32_t kExl3b5 = FormatId(kExl3, 5);
 
 /// The name of type `id` (Goat4s7, Goat4g7, EXL3-5b), or empty when it has no

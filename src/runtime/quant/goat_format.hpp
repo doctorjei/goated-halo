@@ -1,6 +1,7 @@
 #ifndef GUFO_RUNTIME_QUANT_GOAT_FORMAT_HPP_
 #define GUFO_RUNTIME_QUANT_GOAT_FORMAT_HPP_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -28,15 +29,27 @@ namespace gufo::quant {
 // entry of the matrix M rotated as rotation_metadata.hpp describes, both
 // sides in blocks of 128.
 //
-// Goat4s7, Goat4s6, Goat4s5 (4 bits, groups of 128, 64 and 32) and Goat3s5
-// (3 bits, groups of 32) have decoders.
+// Goat<bits>s<n> is any of these; the decoder and the kernels take the bits
+// and the group from its id.
+
+/// Every Goat format: 3 or 4 bits, groups of 2^5 to 2^7 weights.
+inline constexpr auto kGoatFormats = [] {
+  std::array<std::uint32_t, 6> ids{};
+  std::size_t at = 0;
+  for (std::uint32_t bits = 3; bits <= 4; ++bits) {
+    for (std::uint32_t log2_group = 5; log2_group <= 7; ++log2_group)
+      ids[at++] = FormatId(kGoatStream, bits, log2_group);
+  }
+  return ids;
+}();
 
 /// Weights per group of a Goat format, or zero for another id.
 [[nodiscard]] constexpr std::uint32_t GoatGroup(std::uint32_t id) noexcept {
-  return id == kGoat4s7                     ? 128
-         : id == kGoat4s6                   ? 64
-         : id == kGoat4s5 || id == kGoat3s5 ? 32
-                                            : 0;
+  for (const std::uint32_t goat : kGoatFormats) {
+    if (id == goat)
+      return 1U << (id >> 8 & 0xF);
+  }
+  return 0;
 }
 
 /// Where the parts of such a matrix are, in bytes. The kernels read by it, and
@@ -78,7 +91,7 @@ struct GoatLayout {
   [[nodiscard]] static constexpr int Master(int b) { return b / 2 * 4; }
 };
 
-/// Registers the four formats (tensor_format.hpp). Repeating it is harmless.
+/// Registers these formats (tensor_format.hpp). Repeating it is harmless.
 void RegisterGoatFormats();
 
 }  // namespace gufo::quant

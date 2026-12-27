@@ -43,8 +43,8 @@ GufoTensorLayout gufo_goat_layout(size_t bits, size_t group);
 GufoTensorLayout gufo_exl3_layout(size_t bits);
 
 /* A matrix of `rows` rows of `cols` weights, both multiples of 128, in a Goat
-   format with codes of `bits` bits and `group` weights per gain and offset: 4
-   with 128, 64 or 32, or 3 with 32. */
+   format with codes of `bits` bits, 3 or 4, and `group` weights per gain and
+   offset: 128, 64 or 32. */
 typedef struct GufoGoatShape {
   size_t bits;
   size_t group;
