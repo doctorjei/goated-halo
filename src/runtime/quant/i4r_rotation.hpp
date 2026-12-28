@@ -5,10 +5,10 @@
 
 namespace gufo::quant {
 
-// I4R128 stores M, a weight matrix in a Hadamard-rotated basis. The weight it
-// stands for is W = diag(sv) * Hn * M * Hn * diag(su), where Hn is the
-// orthonormal 128-point Sylvester-Hadamard matrix applied blockwise and su/sv
-// are per-layer sign vectors. Hn is its own inverse.
+// Rotated formats (Goat, EXL3) store M, a weight matrix in a Hadamard-rotated
+// basis. The weight it stands for is W = diag(sv) * Hn * M * Hn * diag(su),
+// where Hn is the orthonormal 128-point Sylvester-Hadamard matrix applied
+// blockwise and su/sv are per-layer sign vectors. Hn is its own inverse.
 
 inline constexpr std::size_t kI4rBlock = 128;
 inline constexpr float kI4rInvSqrtBlock = 0.08838834764831845F;  // 1/sqrt(128)

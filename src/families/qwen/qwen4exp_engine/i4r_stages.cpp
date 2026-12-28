@@ -30,15 +30,16 @@ public:
     return kDefaultRecurrentState | (streamed_ ? kNoDecodeGraphs : 0U);
   }
 
-  // The I4R128 region, then the HT4 projections' (16-byte aligned).
+  // The expert region, then the encoded projections' (16-byte aligned).
   std::size_t ScratchBytes(const Limits& limits) const override {
     const std::size_t i4r = (I4rScratchBytes(limits) + 15) / 16 * 16;
     ht_offset_ = i4r;
     return i4r + ht_.ScratchBytes(limits);
   }
 
-  // Every I4R128 layer, the MTP draft block's too (its config matches the
-  // trunk's), has the same expert geometry: the first one sizes the region.
+  // Every layer with stored experts, the MTP draft block's too (its config
+  // matches the trunk's), has the same expert geometry: the first one sizes the
+  // region.
   std::size_t I4rScratchBytes(const Limits& limits) const {
     std::vector<Layer> layers(limits.layers.begin(), limits.layers.end());
     if (limits.mtp.valid())
@@ -80,7 +81,7 @@ public:
                         attachment.stream) == hipSuccess &&
          hipStreamSynchronize(attachment.stream) == hipSuccess))
       return true;
-    *error = "I4R128 arrival counters could not be cleared";
+    *error = "expert arrival counters could not be cleared";
     return false;
   }
 
@@ -122,8 +123,8 @@ public:
     return Stages::DenseQ8Rows(ctx, parts, slot);
   }
 
-  // I4R128 layers leave the epilogue to the combine when their prompt down
-  // writes rotated f16 slot rows (rocm::I4rRotatedSlots).
+  // Stored expert layers leave the epilogue to the combine when their prompt
+  // down writes rotated f16 slot rows (rocm::I4rRotatedSlots).
   bool MoeDefersEpilogue(const StageContext& ctx) override {
     const Tensor gate = ctx.layer.tensor(TensorId::kFfnGateExps);
     if (State(gate) == nullptr)
@@ -214,7 +215,7 @@ public:
       return true;
     }
     if (ctx.error != nullptr && ctx.error->empty())
-      *ctx.error = "I4R128 expert launch failed";
+      *ctx.error = "expert launch failed";
     return false;
   }
 
@@ -233,7 +234,7 @@ private:
   unsigned* counters_{nullptr};
 };
 
-/// Tags and uploads I4R128 experts in front of another source.
+/// Tags and uploads stored experts in front of another source.
 class I4rWeightSource final : public WeightSource {
 public:
   explicit I4rWeightSource(std::unique_ptr<WeightSource> inner)
@@ -361,22 +362,7 @@ bool TagI4rLayer(const Config& c, models::qwen4exp::LayerWeights& l,
     tag(l.ffn_gate_exps, r.su_experts, r.sv_gate);
     tag(l.ffn_up_exps, r.su_experts, r.sv_up);
     tag(l.ffn_down_exps, r.su_down, r.sv_down);
-    return true;
   }
-  if (!r.rotated)
-    return true;
-  if (!supported(::gufo::quant::kI4r7s)) {
-    *error = "no I4R128 expert kernels for hidden " +
-             std::to_string(c.hidden_size) + ", expert width " +
-             std::to_string(c.expert_ff);
-    return false;
-  }
-  l.ffn_gate_exps.format_state =
-      &states.emplace_back(r.su_experts, r.sv_gate, used);
-  l.ffn_up_exps.format_state =
-      &states.emplace_back(r.su_experts, r.sv_up, used);
-  l.ffn_down_exps.format_state =
-      &states.emplace_back(r.su_down, r.sv_down, used);
   return true;
 }
 
@@ -386,8 +372,6 @@ std::unique_ptr<WeightSource> WithI4rExperts(
 }
 
 ExpertSlabs ExpertSlabsOf(const TensorRef& t) {
-  if (t.type == ::gufo::core::GgmlType::kI4R7S)
-    return {t.shard, t.file_offset, t.SizeBytes()};
   if (t.converted && t.format_state != nullptr)
     return {t.converted->region, t.converted->offset, t.converted->data.size()};
   return {};
@@ -479,22 +463,21 @@ bool TagI4rExperts(ModelWeights& weights, std::deque<I4rExperts>& states,
 
 Tensor UploadI4rExperts(const TensorRef& t, UploadContext& upload) {
   auto& s = *static_cast<I4rExperts*>(const_cast<void*>(t.format_state));
-  const std::size_t blocks = t.experts * t.rows * (t.cols / 128);
   const ExpertSlabs slabs = ExpertSlabsOf(t);
-  const std::size_t bytes = slabs.bytes != 0 ? slabs.bytes : blocks * 66;
+  const std::size_t bytes = slabs.bytes;
   const bool rotated = !s.in_signs.empty();
   void* data = nullptr;
   void* in = nullptr;
   void* out = nullptr;
-  if (s.streamed && slabs.bytes == 0) {
-    upload.Fail("streamed experts must be I4R7S (tools/i4r128/to_i4r7s.py)");
+  if (bytes == 0) {
+    upload.Fail("experts are not in slabs");
     return {};
   }
   // Streamed experts stay in their files: only the sign vectors upload.
   if (!(s.streamed || upload.Allocate(&data, bytes)) ||
       (rotated && (!upload.Allocate(&in, s.in_signs.cols * 2) ||
                    !upload.Allocate(&out, s.out_signs.cols * 2)))) {
-    upload.Fail("I4R128 expert allocation failed");
+    upload.Fail("expert allocation failed");
     return {};
   }
   if (upload.Measuring())
@@ -505,27 +488,12 @@ Tensor UploadI4rExperts(const TensorRef& t, UploadContext& upload) {
                              s.in_signs.cols * 2, in) &&
        upload.CopyFromRegion(s.out_signs.shard, s.out_signs.file_offset,
                              s.out_signs.cols * 2, out));
-  bool ok = false;
-  if (s.streamed) {
-    ok = signs;
-  } else if (slabs.bytes != 0) {
-    // Already per-expert slabs: copied as they are.
-    ok = signs &&
-         upload.CopyFromRegion(slabs.shard, slabs.file_offset, bytes, data);
-  } else {
-    // I4R128: blocks become per-expert slabs on the device, from a staged
-    // copy.
-    void* staged = nullptr;
-    ok = signs && hipMalloc(&staged, blocks * 66) == hipSuccess &&
-         upload.CopyFromRegion(t.shard, t.file_offset, blocks * 66, staged) &&
-         upload.Finish() &&
-         rocm::I4rRepack(staged, data, blocks, t.rows * (t.cols / 128),
-                         nullptr) &&
-         hipDeviceSynchronize() == hipSuccess;
-    (void)hipFree(staged);
-  }
+  // Per-expert slabs, copied as they are; streamed ones stay in their files.
+  bool ok = signs;
+  if (ok && !s.streamed)
+    ok = upload.CopyFromRegion(slabs.shard, slabs.file_offset, bytes, data);
   if (!ok) {
-    upload.Fail("I4R128 expert upload failed");
+    upload.Fail("expert upload failed");
     return {};
   }
   s.in = in;

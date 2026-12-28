@@ -350,22 +350,6 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
   }
 }
 
-// I4R128 blocks to I4R7S slabs: expert e's blocks (per_expert of them, row
-// by row) become its codes then its scales at e * per_expert * 66.
-__global__ void RepackKernel(const std::uint8_t* __restrict__ src,
-                             std::uint8_t* __restrict__ dst,
-                             std::size_t n_blocks, std::size_t per_expert) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n_blocks)
-    return;
-  const std::size_t e = i / per_expert, j = i % per_expert;
-  std::uint8_t* slab = dst + e * per_expert * 66;
-  for (int k = 0; k < 64; ++k)
-    slab[j * 64 + k] = src[i * 66 + k];
-  slab[per_expert * 64 + j * 2] = src[i * 66 + 64];
-  slab[per_expert * 64 + j * 2 + 1] = src[i * 66 + 65];
-}
-
 // Prompt passes: the slots are grouped by expert on the device, and each
 // tile of an expert's slots (64 tokens, 128 from 4,096-token passes) is a
 // work item. A workgroup takes one item and 256 rows of the expert's matrix
@@ -896,18 +880,6 @@ bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
   return GUFO_EXPERT_LAUNCH(DownKernel, false, a.down_type, a.ff,
                             a.n_tokens * (a.hidden / 128) * a.used * 2, a,
                             stream);
-}
-
-bool I4rRepack(const void* src, void* dst, std::size_t n_blocks,
-               std::size_t blocks_per_expert, hipStream_t stream) {
-  if (n_blocks == 0)
-    return true;
-  if (blocks_per_expert == 0 || n_blocks % blocks_per_expert != 0)
-    return false;
-  RepackKernel<<<(n_blocks + 255) / 256, 256, 0, stream>>>(
-      static_cast<const std::uint8_t*>(src), static_cast<std::uint8_t*>(dst),
-      n_blocks, blocks_per_expert);
-  return hipGetLastError() == hipSuccess;
 }
 
 namespace {

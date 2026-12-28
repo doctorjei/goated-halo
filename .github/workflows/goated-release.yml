@@ -170,24 +170,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # goated-0.3.20261228: upstream's package build checks kernel scratch
-      # since #2543. The I4R7S down prompt kernel keeps 8 B of its older
-      # 40 B spill; no 0.3 model uses it. Fix the spill, then drop this step.
-      - name: Allow the I4R7S down prompt kernel scratch
-        run: |
-          python3 - release-source/tools/ci/kernel-resources.json <<'EOF'
-          import json, sys
-          path = sys.argv[1]
-          data = json.load(open(path))
-          data["allow"].setdefault(
-              "_ZN4gufo6models8qwen4exp4rocm12_GLOBAL__N_116DownPromptKernelILi1ENS2_5I4r7sELi128ELb1ELb0EEEvNS2_13I4rExpertArgsE",
-              {"max_scratch": 8, "reason": "I4R7S down prompt kernel: one spill left of the 40 B in 0.2; to be fixed."})
-          json.dump(data, open(path, "w"), indent=1)
-          open(path, "a").write("\n")
-          EOF
-          git -C release-source -c user.name=goated-release -c user.email=noreply@github.com \
-            commit -q -m "ci: allow the I4R7S down prompt kernel scratch" tools/ci/kernel-resources.json
-
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
         with:

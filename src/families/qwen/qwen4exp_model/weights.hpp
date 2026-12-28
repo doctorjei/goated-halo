@@ -98,12 +98,11 @@ struct HcMixer {
   TensorRef inject;  ///< [hc_dim -> hc_count], empty on the head mixer.
 };
 
-/// Sign vectors of a layer whose experts are I4R128 (i4r_rotation.hpp); gate
-/// and up share su_experts. I4R128 experts and HT4 tensors take their signs
-/// from the file's rotation.* records (rotation_metadata.hpp): both sides,
-/// block 128, signs in f16 tensors.
+/// Sign vectors of a layer whose experts are stored rotated
+/// (i4r_rotation.hpp); gate and up share su_experts. Rotated tensors take
+/// their signs from the file's rotation.* records (rotation_metadata.hpp):
+/// both sides, block 128, signs in f16 tensors.
 struct LayerRotation {
-  bool rotated{false};
   TensorRef su_experts;  ///< [hidden]
   TensorRef sv_gate;     ///< [expert_ff]
   TensorRef sv_up;       ///< [expert_ff]
@@ -164,7 +163,7 @@ struct LayerWeights {
   TensorRef ffn_gate_exps;   ///< [hidden -> expert_ff] x experts
   TensorRef ffn_up_exps;     ///< [hidden -> expert_ff] x experts
   TensorRef ffn_down_exps;   ///< [expert_ff -> hidden] x experts
-  LayerRotation rotation;    ///< When the three above are I4R128.
+  LayerRotation rotation;    ///< When the three above run as stored.
   TensorRef shexp_gate_inp;  ///< [hidden] -> scalar sigmoid gate
   TensorRef shexp_gate;      ///< [hidden -> shared_ff]
   TensorRef shexp_up;        ///< [hidden -> shared_ff]
@@ -277,7 +276,7 @@ struct ModelWeights {
     const ModelWeights& w, std::span<const core::GgufMappedRegion> trunk,
     std::string* error_msg = nullptr);
 
-/// Binds the sign vectors of layer `il` when its expert tensors are I4R128.
+/// Binds the sign vectors of layer `il` when its expert tensors run as stored.
 [[nodiscard]] bool BindExpertRotation(const core::GgufReader& reader,
                                       std::uint32_t il, std::uint64_t hidden,
                                       std::uint64_t expert_ff, LayerWeights& l,
@@ -295,9 +294,9 @@ struct MtpWeights {
       std::string* error_msg = nullptr);
 };
 
-/// True when the trunk (or the MTP block, if given) has I4R128 experts or
-/// encoded dense projections kept in place: those load through a weight source
-/// and run through the I4R stages.
+/// True when the trunk (or the MTP block, if given) has experts run as stored
+/// or encoded dense projections kept in place: those load through a weight
+/// source and run through the I4R stages.
 [[nodiscard]] bool HasEncodedWeights(const ModelWeights& w,
                                      const MtpWeights* mtp = nullptr) noexcept;
 

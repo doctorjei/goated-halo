@@ -149,7 +149,7 @@ void TestOtherFormats() {
         "F32 slice views rows 3..7");
 }
 
-/// HasEncodedWeights: I4R128 experts (trunk or MTP block) or encoded dense
+/// HasEncodedWeights: stored experts (trunk or MTP block) or encoded dense
 /// projections each need the weight source; stock weights need none.
 void TestHasEncodedWeights() {
   q::ModelWeights w;
@@ -161,11 +161,11 @@ void TestHasEncodedWeights() {
   w.encoded_dense->emplace_back();
   Check(q::HasEncodedWeights(w), "encoded dense projections need a source");
   w.encoded_dense->clear();
-  w.layers[1].rotation.rotated = true;
-  Check(q::HasEncodedWeights(w), "I4R128 experts need a source");
-  w.layers[1].rotation.rotated = false;
-  mtp.block.rotation.rotated = true;
-  Check(q::HasEncodedWeights(w, &mtp), "I4R128 MTP experts need a source");
+  w.layers[1].rotation.stored = true;
+  Check(q::HasEncodedWeights(w), "stored experts need a source");
+  w.layers[1].rotation.stored = false;
+  mtp.block.rotation.stored = true;
+  Check(q::HasEncodedWeights(w, &mtp), "stored MTP experts need a source");
   w.encoded_dense.reset();
   Check(!q::HasEncodedWeights(w), "no encoded_dense deque is not encoded");
 }

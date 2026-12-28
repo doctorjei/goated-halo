@@ -24,29 +24,8 @@ __device__ __forceinline__ void Stage(_Float16* xs, int v, float x) {
 }
 
 // Dot of quarter q of a code block (values 16q.. and 64 + 16q..) with the
-// block's staged input. A nibble or'ed into 0x6400 is the f16 1024 + code.
-__device__ __forceinline__ float DotQuarter(u32x4 codes, const _Float16* xs,
-                                            int q) {
-  const half2_t bias = AsHalf2(0x64086408u);  // 1032 = 1024 + 8
-  const half2_t* lo = reinterpret_cast<const half2_t*>(xs + 16 * q);
-  const half2_t* hi = reinterpret_cast<const half2_t*>(xs + 64 + 16 * q);
-  float acc = 0.0f;
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const std::uint32_t w = codes[k];
-    const auto code = [&](int shift) {
-      return AsHalf2(((w >> shift) & 0x000F000Fu) | 0x64006400u) - bias;
-    };
-    acc = __builtin_amdgcn_fdot2(code(0), lo[2 * k], acc, false);
-    acc = __builtin_amdgcn_fdot2(code(8), lo[2 * k + 1], acc, false);
-    acc = __builtin_amdgcn_fdot2(code(4), hi[2 * k], acc, false);
-    acc = __builtin_amdgcn_fdot2(code(12), hi[2 * k + 1], acc, false);
-  }
-  return acc;
-}
-
-// DotQuarter with a scale for each half of the block. A code c counts as
-// c - kCenter.
+// block's staged input, with a scale for each half of the block. A nibble
+// or'ed into 0x6400 is the f16 1024 + code; a code c counts as c - kCenter.
 template<int kCenter = 8>
 __device__ __forceinline__ float DotQuarter2(u32x4 codes, const _Float16* xs,
                                              int q, float lo_scale,
@@ -70,25 +49,8 @@ __device__ __forceinline__ float DotQuarter2(u32x4 codes, const _Float16* xs,
 }
 
 // Sixteen f16 weights of one row: the low nibbles of a 16-byte quarter
-// (values 16q..) or the high ones (64 + 16q..), times the block scale.
-__device__ __forceinline__ v16h DecodeK16(u32x4 c, bool high, half2_t scale) {
-  const half2_t bias = AsHalf2(0x64086408u);
-  v16h f;
-  half2_t* h = reinterpret_cast<half2_t*>(&f);
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const std::uint32_t t = (high ? (c[k] >> 4) : c[k]) & 0x0F0F0F0Fu;
-    h[2 * k] =
-        (AsHalf2(__builtin_amdgcn_perm(0x64646464u, t, 0x04010400u)) - bias) *
-        scale;
-    h[2 * k + 1] =
-        (AsHalf2(__builtin_amdgcn_perm(0x64646464u, t, 0x04030402u)) - bias) *
-        scale;
-  }
-  return f;
-}
-
-// DecodeK16 with a bias on each weight, for codes that count as c - kCenter.
+// (values 16q..) or the high ones (64 + 16q..), times the block scale plus
+// a bias on each weight, for codes that count as c - kCenter.
 template<int kCenter = 8>
 __device__ __forceinline__ v16h DecodeK16(u32x4 c, bool high, half2_t scale,
                                           half2_t offset) {

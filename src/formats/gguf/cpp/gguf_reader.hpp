@@ -48,15 +48,10 @@ enum class GgmlType : std::uint16_t {
   kBF16 = 30,
   /// OCP MXFP4: 32 E2M1 values sharing one E8M0 scale (17 bytes).
   kMXFP4 = 39,
-  kI4R128 = 64,  ///< Gufo: 4-bit codes in a rotated basis (i4r_rotation.hpp)
   /// 4-bit trellis-coded matrix in the 128-point rotated basis, as the public
   /// hgn-spec v1.1.0 lays it out (src/runtime/quant/ht4_store.hpp). Sized by
   /// RowSizedEncodedBytes.
   kHT4 = 65,
-  /// Gufo: I4R128's codes, scales and rotation in per-expert slabs, codes
-  /// then scales (docs/internal/models/qwen3.8-flash-next/I4R7S.md). Sized
-  /// as 128 values per 66 bytes.
-  kI4R7S = 128,
 };
 
 [[nodiscard]] constexpr std::string_view ToString(GgmlType type) noexcept {
@@ -113,12 +108,8 @@ enum class GgmlType : std::uint16_t {
       return "BF16";
     case GgmlType::kMXFP4:
       return "MXFP4";
-    case GgmlType::kI4R128:
-      return "I4R128";
     case GgmlType::kHT4:
       return "HT4";
-    case GgmlType::kI4R7S:
-      return "I4R7S";
   }
   return "UNKNOWN";
 }
@@ -152,9 +143,6 @@ enum class GgmlType : std::uint16_t {
     case GgmlType::kQ6_K:
     case GgmlType::kQ8_K:
       return 256;
-    case GgmlType::kI4R128:
-    case GgmlType::kI4R7S:
-      return 128;
     default:
       return 0;
   }
