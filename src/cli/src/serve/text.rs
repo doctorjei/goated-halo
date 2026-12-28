@@ -133,6 +133,13 @@ pub(crate) struct Config {
     /// written only while missing; off: neither)
     #[arg(long, value_name = "FILE|off", value_parser = text(), help_heading = "Cache")]
     pub warm_system_prompt: Option<Bytes>,
+    /// RAM checkpoints kept per conversation (default: 4; 1 with --low-memory): the system
+    /// prompt's, one per turn (turns that add 4096 tokens or fewer share one) thinned so the gap
+    /// between kept turns doubles every N, and the newest reply's. 0 keeps every turn, -1 only the
+    /// system prompt's; gufo keeps Gufo's own grid, retry and frontier checkpoints
+    #[arg(long, value_name = "gufo|N", value_parser = checkpoint_doubling)]
+    #[arg(allow_negative_numbers = true, help_heading = "Cache")]
+    pub checkpoint_doubling: Option<Bytes>,
     /// Log live prefill and decode progress (needs --log-level=info or debug)
     #[arg(long, help_heading = "Logging")]
     pub log_progress: bool,
@@ -205,6 +212,15 @@ fn cache_ram(text: &str) -> Result<CacheRam, &'static str> {
     }
 }
 
+/// `--checkpoint-doubling`: `gufo`, or a whole number of at least -1, as given.
+fn checkpoint_doubling(text: &str) -> Result<Bytes, &'static str> {
+    match text.parse::<i32>() {
+        _ if text == "gufo" => Ok(text.into()),
+        Ok(d) if d >= -1 => Ok(text.into()),
+        _ => Err("must be gufo or a whole number of at least -1"),
+    }
+}
+
 /// The arrays a `GufoCliServeLlm` points into.
 pub(crate) struct Ffi {
     _names: Vec<GufoCliBytes>,
@@ -260,6 +276,7 @@ impl Config {
             cache_disk_max_age_seconds: unsigned(self.cache_disk_max_age_seconds),
             cache_events: self.cache_events,
             warm_system_prompt: bytes(&self.warm_system_prompt),
+            checkpoint_doubling: bytes(&self.checkpoint_doubling),
             log_progress: self.log_progress,
             trace_path: bytes(&self.trace_path),
             tp_world_size: unsigned(self.tp.tp_world_size.map(u64::from)),

@@ -66,6 +66,20 @@ fn warm_system_prompt_takes_off_or_a_file() {
 }
 
 #[test]
+fn checkpoint_doubling_takes_gufo_or_a_whole_number() {
+    assert_eq!(llm(&["-m", "a.gguf"]).1.checkpoint_doubling, None);
+    for value in ["gufo", "4", "0", "-1", "12"] {
+        let (_, config) = llm(&["-m", "a.gguf", "--checkpoint-doubling", value]);
+        assert_eq!(config.checkpoint_doubling.as_deref(), Some(value.as_bytes()));
+    }
+    for invalid in ["-2", "x", "1.5", "auto"] {
+        let line = format!("--checkpoint-doubling={invalid}");
+        let error = error("llm", &[&line]);
+        assert!(error.ends_with("must be gufo or a whole number of at least -1"), "{error}");
+    }
+}
+
+#[test]
 fn the_ram_cache_is_off_or_a_byte_count() {
     let cache = |line: &[&str]| {
         let line = [&["-m", "a.gguf"], line].concat();

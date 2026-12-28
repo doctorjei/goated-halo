@@ -398,6 +398,8 @@ typedef struct GufoCliServeLlm {
   bool cache_events;
   /* --warm-system-prompt: empty (auto), `off` or a file. */
   GufoCliBytes warm_system_prompt;
+  /* --checkpoint-doubling: empty (default), "gufo" or a whole number. */
+  GufoCliBytes checkpoint_doubling;
   bool log_progress;
   GufoCliBytes trace_path;
   GufoCliUnsigned tp_world_size;

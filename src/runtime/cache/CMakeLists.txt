@@ -1,4 +1,4 @@
-add_library(gufo_cache STATIC completion.cpp identity.cpp ledger.cpp checkpoint.cpp prefix_index.cpp slot.cpp retention.cpp disk.cpp disk_catalog.cpp streaming.cpp)
+add_library(gufo_cache STATIC completion.cpp identity.cpp ledger.cpp checkpoint.cpp prefix_index.cpp slot.cpp retention.cpp checkpoint_schedule.cpp disk.cpp disk_catalog.cpp streaming.cpp)
 target_include_directories(gufo_cache PUBLIC ${PROJECT_SOURCE_DIR})
 # disk.cpp consumes the platform leaves and the Rust manifest codec.
 target_link_libraries(gufo_cache PUBLIC Threads::Threads gufo_platform)

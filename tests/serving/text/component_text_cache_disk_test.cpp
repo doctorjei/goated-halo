@@ -210,9 +210,9 @@ TEST_CASE("CacheEventsLinkAcrossImages") {
 TEST_CASE("CacheEventsNameEveryRemovalReason") {
   using component_cache_detail::RemovalReason;
   std::set<std::string_view> names;
-  for (int i = 0; i <= static_cast<int>(cache::RetentionReason::kShutdown); ++i)
+  for (int i = 0; i <= static_cast<int>(cache::RetentionReason::kSchedule); ++i)
     names.insert(RemovalReason(static_cast<cache::RetentionReason>(i)));
-  assert(names.size() == 10 && !names.contains("unknown"));
+  assert(names.size() == 11 && !names.contains("unknown"));
   assert(names.contains("explicit") && names.contains("byte_capacity"));
 }
 TEST_CASE("FailedCaptureKeepsPublishedBoundary") {

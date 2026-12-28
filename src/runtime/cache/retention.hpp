@@ -9,6 +9,7 @@
 #include <stop_token>
 
 #include "src/runtime/cache/adapter.hpp"
+#include "src/runtime/cache/checkpoint_schedule.hpp"
 #include "src/runtime/cache/prefix_index.hpp"
 
 namespace gufo::cache {
@@ -69,7 +70,11 @@ enum class RetentionReason : std::uint8_t {
   kCancelled,
   kInvalid,
   kExplicit,
-  kShutdown
+  kShutdown,
+  // --checkpoint-doubling: a kind it does not keep, a turn coalesced into
+  // the previous turn's checkpoint, a frontier that is no longer the newest,
+  // or a turn checkpoint the doubling schedule thins. Never demoted to disk.
+  kSchedule
 };
 struct RetentionEvent {
   std::uint64_t sequence{};
@@ -210,7 +215,13 @@ private:
     // Admitted by a turn that reused a cached prefix. Unlike `reused`, a
     // restore of this record by another request (Touch) does not set it.
     std::uint64_t turn_reused : 1 {false};
-    std::uint64_t turn : 59 {};
+    std::uint64_t turn : 37 {};
+    // --checkpoint-doubling only (see checkpoint_schedule.hpp): the number
+    // of turn checkpoints of its conversation up to this one, a branch point
+    // pinned until shutdown, and a turn checkpoint the schedule thins.
+    std::uint64_t depth : 20 {};
+    std::uint64_t pinned : 1 {false};
+    std::uint64_t scheduled : 1 {false};
     [[nodiscard]] std::optional<std::uint64_t> ReusedAt() const {
       return reused ? std::optional(reused_bytes) : std::nullopt;
     }
@@ -234,6 +245,8 @@ private:
   bool Persisting(std::size_t) const;
   std::size_t Victim(const RetentionRequest&, bool records) const;
   void Erase(std::size_t, RetentionReason, std::uint32_t rank);
+  std::size_t TurnParent(const RetentionRequest&) const;
+  void Schedule(std::size_t, const RetentionRequest&, int d);
   void Emit(RetentionAction, RetentionReason, CheckpointId, Rows,
             RetentionPurpose, std::uint32_t, std::uint64_t,
             std::size_t freed = 0,

@@ -157,6 +157,8 @@ pub struct GufoCliServeLlm {
     pub cache_events: bool,
     /// `--warm-system-prompt`: empty (auto), `off` or a file.
     pub warm_system_prompt: GufoCliBytes,
+    /// `--checkpoint-doubling`: empty (default), `gufo` or a whole number.
+    pub checkpoint_doubling: GufoCliBytes,
     pub log_progress: bool,
     pub trace_path: GufoCliBytes,
     /// `--tp-*`: one rank of a TP=2 pair.
