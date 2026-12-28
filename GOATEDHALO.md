@@ -25,12 +25,15 @@ Q8_0 MTP head unless noted; times are first token unless noted.
 | --- | --- | --- |
 | Wide pass scratch kept mapped between prompts | warm 8K turns at 22K–53K depth: −3.7 % prompt time, about −170 ms per turn (giraffe, no drafter, against Gufo's per-width mapping, 2026-12-20) | yes |
 | Wide pass scratch mapped at load | first prompt after start −5 % | yes |
-| I4R128 experts: 128-token prompt tiles | −2.2 % at 27K | yes |
-| I4R128 experts: f16 hand-off between gate/up and down | −1.1 % more on long passes | yes |
-| I4R128 experts: deferred recurrent rollback | decode −2.8 to −3.9 % with MTP, −1.5 % without | yes |
-| I4R128 experts: verify-batch members staged together | decode −0.7 % with MTP | yes |
-| I4R128 experts: prompt down outputs written as coalesced f16 rows | −3.0 to −3.4 % ms per token on deep cached turns, 65K–128K (Qwen4 35B-A3B I4R128) | no |
-| I4R128 experts: MoE epilogue left to the next combine (rotated f16 slot rows) | −0.6 to −1.6 % ms per token on prompt passes (Qwen4 35B-A3B I4R128, 58–74K) | no |
+| Expert kernels: 128-token prompt tiles | −2.2 % at 27K | yes |
+| Expert kernels: f16 hand-off between gate/up and down | −1.1 % more on long passes | yes |
+| Expert kernels: deferred recurrent rollback | decode −2.8 to −3.9 % with MTP, −1.5 % without | yes |
+| Expert kernels: verify-batch members staged together | decode −0.7 % with MTP | yes |
+| Expert kernels: prompt down outputs written as coalesced f16 rows | −3.0 to −3.4 % ms per token on deep cached turns, 65K–128K (Qwen4 35B-A3B I4R128) | no |
+| Expert kernels: MoE epilogue left to the next combine (rotated f16 slot rows) | −0.6 to −1.6 % ms per token on prompt passes (Qwen4 35B-A3B I4R128, 58–74K) | no |
+
+The expert kernel rows were measured on I4R128 experts, the format these
+kernels ran before Goat.
 
 ### Additions
 
@@ -40,7 +43,7 @@ Q8_0 MTP head unless noted; times are first token unless noted.
   them.
 - **EXL3 dense projections**: EXL3's 5-bit trellis codes (EXL3-5b) for
   attention, attention output and shared experts, read as stored. HT4, the
-  trunk of the 0.2 weights, is EXL3-4b's codes in our earlier tile order;
+  trunk of the 0.2 weights, was EXL3-4b's codes in our earlier tile order;
   HT5 is now EXL3-5b.
 - **Encoded tensor formats**: tensors can be stored in formats Gufo's core
   doesn't define, registered by code and subcode and run as stored, with
@@ -54,12 +57,12 @@ Q8_0 MTP head unless noted; times are first token unless noted.
   and router ranks 9 to 16 of each decode and verify row refreshing their
   experts' ages. Replies are the same as with every expert resident (measured
   with I4R7S experts).
-- **Earlier expert formats**: the 0.1 and 0.2 weights used I4R128 (rotated
-  4-bit experts, W = diag(sv)·H·M·H·diag(su), 4.125 bits per weight; upstream
-  PR [#1608](https://github.com/gufo-org/gufo/pull/1608)) and I4R7S (the same
-  values in per-expert slabs, [layout](docs/internal/models/qwen3.8-flash-next/I4R7S.md)).
-  Both still load; I4R128 files with `rotation.*` metadata are repacked into
-  slabs at upload.
+- **Earlier formats**: the 0.1 and 0.2 weights used I4R128 (rotated 4-bit
+  experts, W = diag(sv)·H·M·H·diag(su), 4.125 bits per weight; upstream PR
+  [#1608](https://github.com/gufo-org/gufo/pull/1608)), I4R7S (the same values
+  in per-expert slabs) and HT4 (dense projections). This runtime no longer
+  loads them: 0.2 files need `goated-0.2.20261220`, 0.1 files
+  `goated-0.1.20261211`.
 - **Draft recency** (`--expert-draft-recency W`, 0 to 1, off by default): the
   store learns which experts each token routes, and at the start of each
   generated pass the experts its tokens usually route look younger to the
@@ -80,10 +83,6 @@ Q8_0 MTP head unless noted; times are first token unless noted.
   about half the memory of f16 (13.1 instead of 24.6 GB at a million
   Flash-Next tokens). The quantize rule is shared with Strycast's 8-bit cache.
   `--kv-cache f16` keeps full-precision rows.
-- **I4R128 quantizer and I4R7S converter** (earlier formats):
-  `tools/i4r128/` writes I4R128 models from BF16 weights, including the
-  rotation metadata and sign tensors, and `to_i4r7s.py` rewrites them as I4R7S
-  ([README](tools/i4r128/README.md)).
 - **Checkpoint doubling** (`--checkpoint-doubling N`, default 4): each
   conversation keeps its system prompt's RAM checkpoint (pinned), one per turn
   and the newest reply's, instead of Gufo's grid and retry checkpoints. Turns
@@ -176,7 +175,7 @@ That drafts with DFlash2; no drafting: `--speculative off`.
 | `--checkpoint-doubling` | `4` (`1` with `--low-memory`) | RAM checkpoints per conversation: the system prompt's, one per turn on the doubling schedule, and the newest reply's. `0` keeps every turn, `-1` only the system prompt's, `gufo` Gufo's own selection. |
 | `--low-memory` | off | Spend no extra memory for speed: the wide prompt-pass scratch is mapped per pass and returned after it, as in Gufo. Without it the set stays mapped while 8 GiB of device and host memory stay free. |
 | `--kv-cache` | `q8_0` | `f16`: full-precision attention keys and values, as in Gufo, at about twice the memory. |
-| `--stream-experts` | when the model does not fit | Stream routed experts stored as slabs (Goat, I4R7S) from their files through a device cache instead of uploading them all. |
+| `--stream-experts` | when the model does not fit | Stream routed experts stored as slabs (Goat) from their files through a device cache instead of uploading them all. |
 | `--expert-cache-bytes` | what the sessions leave | Bounds the streamed expert cache, in bytes; implies `--stream-experts`. |
 | `--expert-draft-recency` | `0` | Streamed experts: how much a generated pass's own tokens keep the experts they usually route from eviction, 0 (off) to 1. |
 
