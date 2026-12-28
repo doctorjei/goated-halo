@@ -640,6 +640,20 @@ jobs:
           $identity = @("-DGUFO_EXTENSIONS_FROM_LOCK=OFF")
           if ($env:GUFO_RELEASE_VERSION) {
             $identity = @("-DGUFO_RELEASE_VERSION=$env:GUFO_RELEASE_VERSION", "-DGUFO_REVISION=$env:GUFO_REVISION", "-DGUFO_EXTENSIONS_FROM_LOCK=ON")
+            # The lock also names Linux-only extensions (clef_2), which lock
+            # mode refuses on Windows: build the locked ones that run here.
+            $windows = @{}
+            Get-ChildItem src/models/*/extension.json | ForEach-Object {
+              $manifest = Get-Content $_.FullName -Raw | ConvertFrom-Json
+              if ($manifest.platforms -contains 'windows') { $windows[$manifest.name] = $true }
+            }
+            $lock = Get-Content extensions.lock -Raw | ConvertFrom-Json
+            $dropped = @($lock.extensions | Where-Object { -not $windows.ContainsKey($_) })
+            if ($dropped.Count) {
+              Write-Output "Lock extensions that do not run on Windows, left out: $($dropped -join ', ')"
+              $lock.extensions = @($lock.extensions | Where-Object { $windows.ContainsKey($_) })
+              $lock | ConvertTo-Json -Depth 5 | Set-Content extensions.lock -Encoding utf8NoBOM
+            }
           }
           if ($env:EXTERNAL_EXTENSION_REPO) {
             $identity += "-DGUFO_EXTENSION_DIRS=$PWD/external-extension"
