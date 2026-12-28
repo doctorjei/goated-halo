@@ -14,7 +14,7 @@ namespace gufo::ext::qwen::qwen4exp {
 /// codes in the order its kernels read, the rotation vectors widened to f32.
 Tensor UploadHtDense(const TensorRef& tensor, UploadContext& upload);
 
-/// The encoded projections of the stages, HT4 or in one of kProjectionFormats.
+/// The encoded projections of the stages, in one of kProjectionFormats.
 /// The format_state of every dense projection that has one is an EncodedDense
 /// (expert states sit only on routed experts, which the stages' MoeFfn runs
 /// itself). Up to
@@ -30,12 +30,12 @@ public:
   /// 125 tok/s on the kernels).
   static constexpr std::uint32_t kWideRows = kHalfInputRows;
 
-  /// Device scratch for the layers' and output head's HT4 projections;
+  /// Device scratch for the layers' and output head's encoded projections;
   /// zero when there are none.
   [[nodiscard]] std::size_t ScratchBytes(const Limits& limits);
   /// `scratch` holds ScratchBytes() zeroed bytes.
   void Attach(void* scratch) noexcept;
-  /// The jobs, which all read `in`; every tensor must be HT4.
+  /// The jobs, which all read `in`; every tensor must be encoded.
   bool Run(const StageContext& ctx, std::span<const LinearJob> jobs,
            const LinearInput& in) const;
   /// Whether Q8Rows serves `parts` (encoded or Q8_0) in `slot`: one width,

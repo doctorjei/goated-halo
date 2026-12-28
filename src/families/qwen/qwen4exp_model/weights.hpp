@@ -189,11 +189,11 @@ void RegisterWeightFormats();
 [[nodiscard]] bool HadamardFoldedOrUnreadable(const std::string& path,
                                               bool& unreadable);
 /// The format_state of a dense projection kept encoded for the stages: its
-/// GGUF tensor type (HT4, or one of kProjectionFormats) and its rotation
+/// format (one of kProjectionFormats) and its rotation
 /// (W = diag(sv) Hn M Hn diag(su)), whose device copies (f32) are set when the
 /// tensor is uploaded.
 struct EncodedDense {
-  std::uint32_t format{static_cast<std::uint32_t>(core::GgmlType::kHT4)};
+  std::uint32_t format{0};
   TensorRef su;  ///< f16 [cols]
   TensorRef sv;  ///< f16 [rows]
   const float* su_device{nullptr};
@@ -204,16 +204,16 @@ struct EncodedDense {
 /// other registered formats are converted there.
 inline constexpr std::uint32_t kProjectionFormats[] = {quant::kExl3b5};
 
-/// Whether `t` is a projection kept in place for the stages: HT4, or in one of
+/// Whether `t` is a projection kept in place for the stages, in one of
 /// kProjectionFormats.
 [[nodiscard]] bool IsEncodedDense(const TensorRef& t) noexcept;
 
 /// Rows [row0, row0 + n) of the two-dimensional tensor `whole`, as a view of
-/// its payload. Rows are independent blocks in every format but HT4, which
-/// codes and rotates them in 128-row bands (as EXL3 kept in place); such a view
-/// with a state gets its own, kept in `states`: su as is, and rows [row0, row0
-/// + n) of sv. Empty when the rows run past `whole`, split an HT4 band, or need
-/// a state and `states` is null.
+/// its payload. Rows are independent blocks in every format but the encoded
+/// projections (IsEncodedDense), which code and rotate them in 128-row bands;
+/// such a view with a state gets its own, kept in `states`: su as is, and rows
+/// [row0, row0 + n) of sv. Empty when the rows run past `whole`, split a band,
+/// or need a state and `states` is null.
 [[nodiscard]] TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0,
                                   std::uint64_t n,
                                   std::deque<EncodedDense>* states);
@@ -231,16 +231,12 @@ struct ModelWeights {
   /// shard indexes; null when the table is in the trunk.
   std::shared_ptr<const core::GgufReader> ple_file;
   std::vector<LayerWeights> layers;
-  /// f16 rows of the HT4 tensors decoded on the host while binding
-  /// (their TensorRef::shard is kHostShard) so the f16 kernels run them.
-  std::shared_ptr<std::deque<std::vector<std::uint16_t>>> host_payloads;
   /// The format_state of encoded tensors kept in place (stage-run
   /// projections).
   std::shared_ptr<std::deque<EncodedDense>> encoded_dense;
 
   /// Binds and validates the trunk artifact. Tensor payloads stay mapped and
-  /// untouched, except HT4 ones outside the stage-run projections, decoded to
-  /// f16 or f32 (host_payloads).
+  /// untouched.
   [[nodiscard]] static std::optional<ModelWeights> Bind(
       const core::GgufReader& reader, std::string* error_msg = nullptr,
       std::string_view architecture = kGgufArchitecture);

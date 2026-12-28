@@ -170,7 +170,7 @@ inline constexpr std::uint32_t kDenseF16MaxCols = 2560;
 
 /// Prompt passes from this many rows run encoded projections on the Q8_0
 /// routes over their stage's decoded rows (Executor::EncodedQ8Route): the
-/// boundary at which the HT4 stage already switches from its matrix-vector
+/// boundary at which the HT stage already switches from its matrix-vector
 /// kernels to decoding the matrix (HtProjections::kWideRows).
 inline constexpr std::uint32_t kEncodedQ8Rows =
     ext::qwen::qwen4exp::kHalfInputRows;

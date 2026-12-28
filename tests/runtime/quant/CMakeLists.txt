@@ -18,11 +18,6 @@ gufo_add_test(i4r_rotation_test
   LIBS gufo_core
   LABELS cpu core quant)
 
-gufo_add_test(ht4_store_test
-  SOURCES ht4_store_test.cpp
-  LIBS gufo_core
-  LABELS cpu core quant)
-
 gufo_add_test(exl3_format_test
   SOURCES exl3_format_test.cpp
   LIBS gufo_core

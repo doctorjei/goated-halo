@@ -1,7 +1,8 @@
 // Matrix-vector products for trellis-coded weights, read in place (see
 // ht_dense.hpp). The kernels are templates over a format, which says how a
 // tile's bits and values are laid out (projection_formats.hip.hpp). The notes
-// below give HT4's numbers.
+// below give the numbers of HT4, the 4-bit format they were written for
+// (since removed); EXL3's places are in exl3_projection_format.hip.hpp.
 //
 // Format (public hgn-spec v1.1.0, STORAGE.md "ht"): 16 x 16 tiles of 128
 // bytes, 32 little-endian words read from the most significant bit as one
@@ -467,7 +468,7 @@ __global__ __launch_bounds__(256) void HtDecodeRotatedKernel(
     const half2_t a1 =
         *reinterpret_cast<const half2_t*>(&tile[Sw<F>(r, 4 * lane + 2)]);
     if constexpr (kQ8) {
-      // Rounded as gufo::quant::QuantizeHalfToQ8_0 rounds: d = amax / 127
+      // Rounded as ht_dense_ops_test's host reference rounds: d = amax / 127
       // (stored as f16), q = round(x / d), halves away from zero. The f16
       // values widen through WidenExact, so subnormals count as on the host.
       const float v[4] = {WidenExact(a0[0]), WidenExact(a0[1]),

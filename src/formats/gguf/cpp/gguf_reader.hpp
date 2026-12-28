@@ -48,10 +48,6 @@ enum class GgmlType : std::uint16_t {
   kBF16 = 30,
   /// OCP MXFP4: 32 E2M1 values sharing one E8M0 scale (17 bytes).
   kMXFP4 = 39,
-  /// 4-bit trellis-coded matrix in the 128-point rotated basis, as the public
-  /// hgn-spec v1.1.0 lays it out (src/runtime/quant/ht4_store.hpp). Sized by
-  /// RowSizedEncodedBytes.
-  kHT4 = 65,
 };
 
 [[nodiscard]] constexpr std::string_view ToString(GgmlType type) noexcept {
@@ -108,8 +104,6 @@ enum class GgmlType : std::uint16_t {
       return "BF16";
     case GgmlType::kMXFP4:
       return "MXFP4";
-    case GgmlType::kHT4:
-      return "HT4";
   }
   return "UNKNOWN";
 }
@@ -157,19 +151,6 @@ enum class GgmlType : std::uint16_t {
 /// elements, or zero when the format is unsupported/misaligned.
 [[nodiscard]] std::size_t EncodedSizeBytes(GgmlType type,
                                            std::size_t elements) noexcept;
-
-/// Whether a type's encoded size depends on the row length, not only on the
-/// element count (RowSizedEncodedBytes).
-[[nodiscard]] constexpr bool IsRowSized(GgmlType type) noexcept {
-  return type == GgmlType::kHT4;
-}
-
-/// Encoded bytes of a tensor whose size depends on its row length (`cols`,
-/// GGUF ne0), or zero for other types and for shapes the type's rules refuse
-/// (kHT4: whole 128 x 128 tiles).
-[[nodiscard]] std::size_t RowSizedEncodedBytes(GgmlType type,
-                                               std::size_t elements,
-                                               std::uint64_t cols) noexcept;
 
 /// GGUF metadata value types as specified by the GGUF binary format.
 enum class GgufValueType : std::uint8_t {

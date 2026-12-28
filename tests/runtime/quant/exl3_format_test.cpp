@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
-#include "src/runtime/quant/ht4_store.hpp"
 #include "src/runtime/quant/i4r_rotation.hpp"
 #include "src/runtime/quant/tensor_format.hpp"
 #include "tests/fixtures/gguf_builder.hpp"
@@ -35,6 +34,18 @@ void Expect(bool ok, std::string_view what) {
   }
 }
 
+/// The mul1 codebook value of a 16-bit trellis state (the public hgn-spec
+/// v1.1.0, STORAGE.md "Codebook"): x = s * 0x83DCD12D mod 2^32, a = byte sum
+/// of x, (1774 a - 905216) / 2^18 rounded to f16. The numerator is below
+/// 2^24, so the float division is exact before the f16 rounding.
+float Codebook(std::uint32_t s) {
+  const std::uint32_t x = s * 0x83DCD12Du;
+  const std::uint32_t a =
+      (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + (x >> 24);
+  const float v = (1774.0F * static_cast<float>(a) - 905216.0F) / 262144.0F;
+  return static_cast<float>(static_cast<_Float16>(v));
+}
+
 /// Value i of a tile is the codebook's for stream bits 5(i + 1) - 16 to
 /// 5(i + 1) - 1, of words read from the top bit and closed in a circle.
 float TileValue(const std::uint8_t* tile, unsigned i) {
@@ -45,7 +56,7 @@ float TileValue(const std::uint8_t* tile, unsigned i) {
     std::memcpy(&word, tile + bit / 32 * 4, sizeof(word));
     state = state << 1 | (word >> (31 - bit % 32) & 1U);
   }
-  return gufo::quant::HtCodebook(static_cast<std::uint16_t>(state));
+  return Codebook(state);
 }
 
 // Random tiles against the definition: the decoded matrix, rotated back,
