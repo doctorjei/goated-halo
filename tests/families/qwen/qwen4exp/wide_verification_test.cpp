@@ -424,7 +424,7 @@ struct ExecutorTestAccess {
     const auto run = [&](std::uint32_t part) {
       upload(s.state, state);
       upload(s.conv_state, history);
-      if (!exec.RecurrenceInParts(l, s, output.get(), kTokens, part,
+      if (!exec.RecurrenceInParts(l, l.ssm_in, s, output.get(), kTokens, part,
                                   reinterpret_cast<__half*>(exec.s_.gdn_out),
                                   half_stride, checkpoint, &error))
         throw std::runtime_error("recurrence parts: " + error);

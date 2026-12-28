@@ -1395,20 +1395,20 @@ void Executor::AddMixerInputs(const DeviceLayer& l, const float* x,
   }
 }
 
-bool Executor::RecurrenceInParts(const DeviceLayer& l, Session::LinearState& s,
-                                 float* out, std::uint32_t n_tokens,
-                                 std::uint32_t part, __half* gated_half,
-                                 std::uint32_t half_stride,
+bool Executor::RecurrenceInParts(const DeviceLayer& l,
+                                 const DeviceTensor& ssm_in,
+                                 Session::LinearState& s, float* out,
+                                 std::uint32_t n_tokens, std::uint32_t part,
+                                 __half* gated_half, std::uint32_t half_stride,
                                  const GdnCheckpoint& checkpoint,
                                  std::string* error_msg) const {
   const Config& c = config();
   const MixerHeads& heads = l.heads;
   const std::size_t channels = heads.SsmConvChannels();
-  const std::size_t rows = l.ssm_in.rows;
+  const std::size_t rows = ssm_in.rows;
   const std::size_t value_dim = heads.SsmValueDim();
-  const std::size_t x_stride = HalfStride(l.ssm_in.cols) != 0
-                                   ? HalfStride(l.ssm_in.cols)
-                                   : l.ssm_in.cols;
+  const std::size_t x_stride =
+      HalfStride(ssm_in.cols) != 0 ? HalfStride(ssm_in.cols) : ssm_in.cols;
   const std::size_t gated_stride = half_stride != 0 ? half_stride : value_dim;
   // On every exit the main stream follows the side stream, which writes this
   // pass's buffers and the state.
@@ -1461,11 +1461,11 @@ bool Executor::RecurrenceInParts(const DeviceLayer& l, Session::LinearState& s,
     // A later part's convolution continues from the raw rows before it.
     const float* const history = i == 0 ? s.conv_state : qkvz - 3 * rows;
     if (!DenseF16SsmGemm(
-            WeightsOf(l.ssm_in), DenseRowsOf(l.ssm_in),
+            WeightsOf(ssm_in), DenseRowsOf(ssm_in),
             static_cast<const __half*>(s_.x_half) + first * x_stride,
-            l.ssm_conv1d.f32(), history, qkvz, convolved, tokens, l.ssm_in.rows,
-            l.ssm_in.cols, channels, c.ssm_conv_kernel, stream_, raw_rows,
-            nullptr, nullptr, x_stride, i == 0 ? 0 : l.ssm_in.rows)) {
+            l.ssm_conv1d.f32(), history, qkvz, convolved, tokens, ssm_in.rows,
+            ssm_in.cols, channels, c.ssm_conv_kernel, stream_, raw_rows,
+            nullptr, nullptr, x_stride, i == 0 ? 0 : ssm_in.rows)) {
       AssignError(error_msg, "SSM input F16 GEMM failed");
       return false;
     }
@@ -1473,7 +1473,7 @@ bool Executor::RecurrenceInParts(const DeviceLayer& l, Session::LinearState& s,
       return false;
     join.pending = true;
     if (!GatedDeltaNet(
-            qkvz, l.ssm_in.rows, qkvz + channels, l.ssm_in.rows,
+            qkvz, ssm_in.rows, qkvz + channels, ssm_in.rows,
             s_.alpha_beta + std::size_t{first} * 2 * heads.ssm_v,
             l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(),
             s.conv_state, convolved, nullptr, nullptr, nullptr, s.state,
@@ -1546,9 +1546,9 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
         !HasMixerInputLora(l)) {
       PrepareHalfInput(x, n_tokens, ssm_in.cols);
       // Long passes run in two parts below (RecurrenceInParts), after the
-      // alpha/beta GEMM; those parts read the layer's own ssm_in rows, so a
-      // projection decoded from an encoded one runs as one pass.
-      in_parts = encoded_in.empty() && n_tokens >= kRecurrencePartsMinTokens &&
+      // alpha/beta GEMM, over the same rows (an encoded projection's Q8_0
+      // rows stay in their region until the next layer decodes its own).
+      in_parts = n_tokens >= kRecurrencePartsMinTokens &&
                  c.MatchGeometry().has_value();
       // The Z rows feed only the output norm: in shorter passes the side
       // stream computes them beside the convolution boundary and the
@@ -1699,8 +1699,10 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                         l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim);
   if (in_parts) {
     // Two parts of whole 128-token tiles, the second with the rest.
-    const bool output_too = project_output && half_output && !lora;
-    if (!RecurrenceInParts(l, s, output_too ? out : nullptr, n_tokens,
+    // An encoded output projection runs after the parts, as below.
+    const bool output_too =
+        project_output && half_output && !lora && !half_staged;
+    if (!RecurrenceInParts(l, ssm_in, s, output_too ? out : nullptr, n_tokens,
                            n_tokens / 256 * 128, out_half, half_stride,
                            checkpoint, error_msg))
       return false;

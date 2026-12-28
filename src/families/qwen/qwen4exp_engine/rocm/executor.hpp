@@ -1356,8 +1356,9 @@ private:
   /// `gated_half`, or to s_.gdn_out when it is null. A non-null `out` receives
   /// their output projection too (needs `gated_half`).
   static constexpr std::uint32_t kRecurrencePartsMinTokens = 2048;
-  bool RecurrenceInParts(const DeviceLayer& l, Session::LinearState& s,
-                         float* out, std::uint32_t n_tokens, std::uint32_t part,
+  bool RecurrenceInParts(const DeviceLayer& l, const DeviceTensor& ssm_in,
+                         Session::LinearState& s, float* out,
+                         std::uint32_t n_tokens, std::uint32_t part,
                          __half* gated_half, std::uint32_t half_stride,
                          const GdnCheckpoint& checkpoint,
                          std::string* error_msg) const;
