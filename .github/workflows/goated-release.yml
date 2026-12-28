@@ -147,6 +147,7 @@ jobs:
     # A rerun of only the failed release job keeps this attempt's name.
     outputs:
       artifact-name: ${{ steps.upload-name.outputs.artifact-name }}
+      kernel-check: ${{ steps.kernel-check.outcome }}
     env:
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
@@ -242,6 +243,33 @@ jobs:
             --argstr upstream "$RELEASE_UPSTREAM" --argstr rev "$RELEASE_REV" \
             --out-link result --print-build-logs --cores 4 --max-jobs 1
 
+      # Upstream's kernel scratch check, taken out of the package build by
+      # goated-release.nix. A failure keeps the build: the release job leaves
+      # the release a draft with every asset attached.
+      - name: Check kernel scratch
+        id: kernel-check
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          nix eval --raw --impure --file tools/ci/goated-release.nix \
+            --argstr source "$RELEASE_SOURCE" --argstr tag "$RELEASE_TAG" \
+            --argstr upstream "$RELEASE_UPSTREAM" --argstr rev "$RELEASE_REV" \
+            --apply 'p: p.kernelResourceCheck or ""' > "$RUNNER_TEMP/kernel-check.sh"
+          if [[ ! -s "$RUNNER_TEMP/kernel-check.sh" ]]; then
+            echo "This tag's package has no kernel scratch check."
+            exit 0
+          fi
+          out=$(readlink -f result) bash -euo pipefail "$RUNNER_TEMP/kernel-check.sh" 2>&1 |
+            tee "$RUNNER_TEMP/kernel-check.txt"
+
+      - name: Report kernel scratch
+        if: steps.kernel-check.outcome == 'failure'
+        run: |
+          echo "::warning::Kernel scratch check failed; the release stays a draft."
+          { echo '### Kernel scratch check failed: the release stays a draft'; echo '```'
+            grep -E '^FAIL|kernels checked' "$RUNNER_TEMP/kernel-check.txt" || true; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Pack and verify the portable bundle
         run: |
           set -euo pipefail
@@ -300,7 +328,7 @@ jobs:
       UPSTREAM_BASE: ${{ needs.prepare.outputs.upstream-base }}
       UPSTREAM: ${{ needs.prepare.outputs.upstream }}
       FORK_COMMITS: ${{ needs.prepare.outputs.fork-commits }}
-      PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+      PUBLISH: ${{ (github.event_name == 'push' || inputs.publish) && needs.linux.outputs.kernel-check != 'failure' }}
     steps:
       - name: Download Windows release
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -360,6 +388,10 @@ jobs:
 
       - name: Attach assets
         run: gh release upload "$RELEASE_TAG" --clobber assets/*
+
+      - name: Note a draft kept by the kernel scratch check
+        if: needs.linux.outputs.kernel-check == 'failure'
+        run: echo "::warning::Draft kept, because the Linux kernel scratch check failed. See its summary."
 
       - name: Publish release
         if: env.PUBLISH == 'true'
