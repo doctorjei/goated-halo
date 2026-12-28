@@ -20,13 +20,30 @@ let
 in
 release.overrideAttrs (old:
   let
-    installCheckPhase = builtins.replaceStrings [ "(${rev})" ] [ "(${label})" ] old.installCheckPhase;
+    labelled = builtins.replaceStrings [ "(${rev})" ] [ "(${label})" ] old.installCheckPhase;
+    # The kernel scratch check (upstream #2543) is a report on finished GPU
+    # code. It moves out of the package build so that a failure keeps the
+    # build: the workflow runs the same command on the result and, if it
+    # fails, leaves the release a draft. Its command is the line naming
+    # check-kernel-resources.py and the lines it continues onto.
+    lines = builtins.filter builtins.isString (builtins.split "\n" labelled);
+    split = builtins.foldl' (acc: line:
+      if acc.more || builtins.match ".*check-kernel-resources[.]py.*" line != null then
+        acc // { check = acc.check ++ [ line ]; more = builtins.match ".*\\\\[[:space:]]*" line != null; }
+      else
+        acc // { kept = acc.kept ++ [ line ]; })
+      { kept = [ ]; check = [ ]; more = false; } lines;
+    installCheckPhase = builtins.concatStringsSep "\n" split.kept;
   in
   # Fail rather than ship an unchecked version line if upstream rewords it.
-  assert installCheckPhase != old.installCheckPhase;
+  assert labelled != old.installCheckPhase;
   {
     preConfigure = (old.preConfigure or "") + ''
       cmakeFlagsArray+=('-DGUFO_REVISION=${label}')
     '';
     inherit installCheckPhase;
+    # Empty for tags from before the check.
+    passthru = (old.passthru or { }) // {
+      kernelResourceCheck = builtins.concatStringsSep "\n" split.check;
+    };
   })
