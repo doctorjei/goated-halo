@@ -614,6 +614,118 @@ void DenseRouteCase(const std::vector<int>& part_rows, int cols,
     Free(mat);
 }
 
+// A stack of encoded and plain Q8_0 parts, as HtProjections::Q8Rows builds
+// it when only some parts are encoded (attn_q encoded, attn_k and attn_v
+// Q8_0): an encoded part decoded to Q8_0 blocks, a Q8_0 part copied. The
+// stack holds each part's own bytes at its row offset, and its Q8_0 route
+// matches each part's f16 GEMM (the encoded part's f16 decode, the Q8_0
+// part's values).
+void MixedQ8StackCase(int encoded_rows, const std::vector<int>& plain_rows,
+                      int cols, std::mt19937& rng, const char* role) {
+  Mat enc = MakeMat(encoded_rows, cols, rng, false, false);
+  std::normal_distribution<float> nd(0.0F, 0.02F);
+  std::vector<std::vector<std::uint8_t>> plain;
+  std::vector<std::vector<std::uint16_t>> values;
+  std::size_t m = enc.rows;
+  for (const int r : plain_rows) {
+    std::vector<std::uint16_t> h(static_cast<std::size_t>(r) * cols);
+    for (auto& v : h)
+      v = HalfBits(nd(rng));
+    std::vector<std::uint8_t> q(rocm::HtQ8Bytes(r, cols));
+    gufo::quant::QuantizeHalfToQ8_0(h.data(), h.size(), q.data());
+    // The Q8_0 part's own values, d * q, which its f16 GEMM reads.
+    for (std::size_t b = 0; b < h.size() / 32; ++b) {
+      std::uint16_t d = 0;
+      std::memcpy(&d, q.data() + b * 34, 2);
+      for (int j = 0; j < 32; ++j)
+        h[b * 32 + j] = HalfBits(
+            FromHalf(d) *
+            static_cast<float>(static_cast<std::int8_t>(q[b * 34 + 2 + j])));
+    }
+    plain.push_back(std::move(q));
+    values.push_back(std::move(h));
+    m += r;
+  }
+  const std::size_t bytes = rocm::HtQ8Bytes(m, cols);
+  void* stack = nullptr;
+  HipOk(hipMalloc(&stack, bytes + kTail));
+  HipOk(hipMemset(stack, 0, bytes + kTail));
+  auto* base = static_cast<std::uint8_t*>(stack);
+  if (!rocm::HtDecodeRotatedQ8(enc.d_codes, enc.d_su, enc.d_sv, enc.rows, cols,
+                               base, nullptr, enc.Format())) {
+    std::printf("stacked Q8_0 decode refused\n");
+    std::exit(2);
+  }
+  std::size_t offset = rocm::HtQ8Bytes(enc.rows, cols);
+  std::vector<std::uint8_t*> plain_dev;
+  for (const auto& q : plain) {
+    plain_dev.push_back(Up(q));
+    HipOk(hipMemcpy(base + offset, plain_dev.back(), q.size(),
+                    hipMemcpyDeviceToDevice));
+    offset += q.size();
+  }
+  HipOk(hipDeviceSynchronize());
+  // Bytes: the encoded part's decode alone, then each Q8_0 part as stored.
+  const auto got = Down(static_cast<const std::uint8_t*>(stack), bytes);
+  void* alone = DecodeStackedQ8({&enc});
+  HipOk(hipDeviceSynchronize());
+  const std::size_t enc_bytes = rocm::HtQ8Bytes(enc.rows, cols);
+  const auto a = Down(static_cast<const std::uint8_t*>(alone), enc_bytes);
+  bool same = std::equal(a.begin(), a.end(), got.begin());
+  offset = enc_bytes;
+  for (const auto& q : plain) {
+    same = same && std::equal(q.begin(), q.end(), got.begin() + offset);
+    offset += q.size();
+  }
+  char what[200];
+  std::snprintf(what, sizeof(what),
+                "%s %zux%d: mixed stack holds each part's own Q8_0 bytes", role,
+                m, cols);
+  Check(same, what);
+  // Route: the stack's Q8_0 GEMM against each part's own f16 GEMM.
+  std::vector<std::pair<void*, int>> weights;
+  weights.emplace_back(DecodeStacked({&enc}), enc.rows);
+  for (std::size_t i = 0; i < values.size(); ++i)
+    weights.emplace_back(Up(values[i]), plain_rows[i]);
+  const auto x = HalfRows(kWidths[1], cols, rng);
+  const Input in(x);
+  for (const int n : {kWidths[0], kWidths[1]}) {
+    std::vector<float> ref(static_cast<std::size_t>(n) * m);
+    std::size_t row0 = 0;
+    for (const auto& [w, rows] : weights) {
+      float* out = nullptr;
+      HipOk(hipMalloc(&out, static_cast<std::size_t>(n) * rows * 4));
+      if (!rocm::UnquantizedF16Gemm(w, AsHalf(in.half), out, n, rows, cols,
+                                    nullptr)) {
+        std::printf("UnquantizedF16Gemm refused\n");
+        std::exit(2);
+      }
+      HipOk(hipDeviceSynchronize());
+      const auto part = Down(out, static_cast<std::size_t>(n) * rows);
+      for (int t = 0; t < n; ++t)
+        std::memcpy(ref.data() + t * m + row0,
+                    part.data() + static_cast<std::size_t>(t) * rows,
+                    rows * sizeof(float));
+      (void)hipFree(out);
+      row0 += rows;
+    }
+    const auto q8 = Q8Route(stack, m, cols, in.half, in.f32, n);
+    const double e = Gap(ref, q8, m, n);
+    std::snprintf(what, sizeof(what),
+                  "%s %zux%d n=%d: mixed stack's Q8_0 route (%s) matches each "
+                  "part's f16 GEMM",
+                  role, m, cols, n, HalfShape(m, cols) ? "F16 GEMM" : "W8A8");
+    Check(e < kQ8RouteGate, what, e);
+  }
+  for (auto& [w, rows] : weights)
+    (void)hipFree(w);
+  for (std::uint8_t* d : plain_dev)
+    (void)hipFree(d);
+  (void)hipFree(alone);
+  (void)hipFree(stack);
+  Free(enc);
+}
+
 // The SSM output projection's padded rows (from 1,024 rows) against its
 // unpadded rows below that: the same bytes per row.
 void PaddedOutputCase(int rows, int cols, std::mt19937& rng) {
@@ -984,6 +1096,8 @@ int main() {
   DenseRouteCase({2048}, 512, rng, "shexp down");
   DenseRouteCase({8192, 4096}, 2048, rng, "ssm_in unfused");
   DenseRouteCase({8192, 512, 512}, 2048, rng, "attn_qkv unfused");
+  MixedQ8StackCase(8192, {512, 512}, 2048, rng, "attn q encoded, k/v Q8_0");
+  MixedQ8StackCase(512, {512}, 2048, rng, "encoded + Q8_0, W8A8 shape");
   PaddedOutputCase(2048, 4096, rng);
   SsmInputCase(rng);
 
