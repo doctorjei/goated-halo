@@ -17,7 +17,6 @@
 
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/distributed/tp_partition.hpp"
-#include "src/families/qwen/qwen4exp_engine/i4r_stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
@@ -168,10 +167,7 @@ std::shared_ptr<Model> Model::Load(
   m->options_ = options;
   const bool custom_weights = weights != nullptr;
   m->builtin_traversal_ = !custom_weights && !stages;
-  m->source_ = weights ? std::move(weights)
-                       : ext::qwen::qwen4exp::WithI4rExperts(
-                             ext::qwen::qwen4exp::CreateGgufWeightSource(
-                                 std::string(options.traits->display_name())));
+  m->source_ = weights ? std::move(weights) : m->DefaultWeightSource();
   m->stages_ = std::move(stages);
   m->prefill_chunk_ = m->source_->PreferredPrefillChunk();
   if (m->prefill_chunk_ == 0) {
@@ -238,22 +234,8 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     }
   }
-  const bool streamed =
-      (options.stream_experts || options.expert_cache_bytes != 0) ||
-      ext::qwen::qwen4exp::I4rExpertsNeedStreaming(
-          *m->source_, *m->weights_, !options.mtp_model_path.empty(),
-          options.dflash_model_path, kExpertCacheHeadroomBytes);
-  if (streamed &&
-      !ext::qwen::qwen4exp::StreamI4rExperts(*m->source_, error_msg))
+  if (!m->SetUpExperts(error_msg))
     return nullptr;
-  // The default stages unless a layer (the MTP draft block too) has I4R128
-  // experts or encoded dense projections are kept in place: the executor keeps
-  // its deferred rollback only for those.
-  if (!m->stages_) {
-    const bool encoded = HasEncodedWeights(*m->weights_, m->mtp_weights_.get());
-    m->stages_ = encoded ? ext::qwen::qwen4exp::CreateI4rStages(streamed)
-                         : std::make_unique<ext::qwen::qwen4exp::Stages>();
-  }
   const bool dflash = !options.dflash_model_path.empty();
   std::optional<distributed::TpPartition> partition;
   if (options.tp_communicator != nullptr) {
@@ -278,14 +260,8 @@ std::shared_ptr<Model> Model::Load(
       [&](rocm::DeviceModel& planned) { m->Announce(planned, vocab); },
       m->builtin_traversal_ ? rocm::DeviceModel::RowUse::kBuiltinStages
                             : rocm::DeviceModel::RowUse::kExtension);
-  if (!m->device_) {
+  if (!m->device_ || !m->StartExperts(error_msg))
     return nullptr;
-  }
-  if (streamed && !ext::qwen::qwen4exp::StartI4rStreaming(
-                      *m->source_, *m->weights_, options.expert_cache_bytes,
-                      options.expert_draft_recency, error_msg)) {
-    return nullptr;
-  }
   if (m->mtp_weights_ && m->device_->output().format_state != nullptr) {
     // Draft tables copy head rows, which only a GGUF matrix addresses.
     ext::qwen::qwen4exp::Tensor head;
@@ -317,13 +293,6 @@ std::shared_ptr<Model> Model::Load(
   if (planar_head && !m->device_->MakeHeadPlanar(error_msg))
     return nullptr;
   auto exec = m->SetUpExecutor().options;
-  m->d2_model_costs_ = Dflash2ModelCostsOf(*m->weights_);
-  if (m->dflash_ && !m->d2_model_costs_.Valid()) {
-    AssignError(error_msg,
-                "DFlash2 costs: the model's weights or "
-                "configuration give no valid quantities");
-    return nullptr;
-  }
   if (options.tp_communicator != nullptr) {
     auto reduce = gufo::distributed::MakeTpAllReduce(options.tp_communicator);
     exec.all_reduce = std::move(reduce.reduce);

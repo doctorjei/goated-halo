@@ -263,6 +263,14 @@ public:
   /// streamed experts' cache from the memory available, less headroom.
   /// True without streamed experts; false when the cache could not fill.
   bool FitExpertCache();
+  /// At load (engine_experts.cpp): streams I4R experts that do not fit and
+  /// picks the stages encoded weights need; then, after the upload, starts
+  /// the streamed experts and sets DFlash2's model costs.
+  /// The GGUF weight source, with I4R128 experts (engine_experts.cpp).
+  [[nodiscard]] std::unique_ptr<ext::qwen::qwen4exp::WeightSource>
+  DefaultWeightSource() const;
+  bool SetUpExperts(std::string* error_msg);
+  bool StartExperts(std::string* error_msg);
   /// Whether text LoRA can target this model. Custom stages or weight
   /// sources require stages that opt in through kTextAdapters.
   [[nodiscard]] bool SupportsTextLora() const noexcept;
@@ -327,6 +335,8 @@ private:
   std::unique_ptr<Dflash2> dflash_;
   /// The model's quantities for DFlash2 costs (Dflash2ModelCostsOf).
   Dflash2ModelCosts d2_model_costs_;
+  /// Whether the routed experts stream (SetUpExperts).
+  bool streamed_experts_{false};
   /// Opens the DFlash2 drafter at `path` over the trunk's embedding and head
   /// rows (dflash2_attach.cpp). Needs the device model and weight source;
   /// `planar_head`: output() becomes planar (MakeHeadPlanar) after it.
