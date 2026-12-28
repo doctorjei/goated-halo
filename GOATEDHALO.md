@@ -143,6 +143,31 @@ On a machine with less memory, the experts stream from their files on their
 own; `--expert-cache-bytes N` bounds their cache. The stock Q4 GGUF on the
 [Flash-Next page](docs/models/qwen3.8-flash-next.md) also runs here.
 
+For Qwen4 35B-A3B, the recommended weights are
+[doctorjei/Goated-Qw4-35B](https://huggingface.co/doctorjei/Goated-Qw4-35B):
+4-bit Goat routed experts and EXL3 5-bit dense projections, 4.48 bits per weight
+on average (the n-gram file is separate). They need this runtime's 0.3 release
+or later.
+
+| File | Needed for |
+| --- | --- |
+| `Goated-Qw4-35B-4.48bpw.gguf` | Text |
+| `Goated-Qw4-35B-4.48bpw-ngram-IQ4_NL.gguf` | Text (n-gram table) |
+| `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` | DFlash2 drafting (default) |
+
+The DFlash2 drafter is unchanged from
+[gufo-org/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF).
+Keep all files in one folder; the model file names the n-gram table and the
+drafter.
+
+```sh
+hf download doctorjei/Goated-Qw4-35B --local-dir Goated-Qw4-35B
+cd Goated-Qw4-35B
+gufo serve llm --model Goated-Qw4-35B-4.48bpw.gguf
+```
+
+That drafts with DFlash2; no drafting: `--speculative off`.
+
 ## Settings
 
 | Setting | Default | Meaning |
