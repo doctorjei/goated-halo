@@ -1271,6 +1271,33 @@ private:
                              std::uint32_t n_tokens,
                              ext::qwen::qwen4exp::DenseSlot slot,
                              std::string* error_msg) const;
+  /// `w` for a route check, or the shape of its Q8_0 view when it takes the
+  /// Q8_0 routes (before the view exists).
+  DeviceTensor EncodedQ8Shape(const DeviceTensor& w,
+                              std::uint32_t n_tokens) const;
+  /// `parts`' stacked Q8_0 view in `*view` when they take the Q8_0 routes
+  /// (kMixerInput); false when the stage failed.
+  bool EncodedQ8Stack(std::initializer_list<const DeviceTensor*> parts,
+                      std::uint32_t n_tokens, DeviceTensor* view,
+                      std::string* error_msg) const;
+  /// An encoded projection's Q8_0 view (after EncodedQ8Route), else `w`.
+  DeviceTensor EncodedQ8Rows(const DeviceTensor& w, std::uint32_t n_tokens,
+                             std::string* error_msg) const;
+  /// Dense over an encoded projection on the Q8_0 routes (wide prompt
+  /// passes); nullopt when it takes the stage call.
+  std::optional<bool> EncodedDense(const DeviceTensor& w, const float* x,
+                                   float* out, std::uint32_t n_tokens,
+                                   std::string* error_msg) const;
+  /// GatedDense's stage call for encoded gate/up projections with SwiGLU;
+  /// nullopt when they take another route.
+  std::optional<bool> StagedGatedPair(const DeviceTensor& gate,
+                                      const DeviceTensor& up, const float* x,
+                                      float* out, std::uint32_t n_tokens,
+                                      std::string* error_msg) const;
+  /// An encoded output projection over an epilogue's F16 rows.
+  bool StagedHalfOutput(const DeviceTensor& w, __half* x_half,
+                        std::uint32_t half_stride, float* out,
+                        std::uint32_t n_tokens, std::string* error_msg) const;
   void RoutedHints(const DeviceTensor& w, std::uint32_t n_tokens) const;
   /// Reads the routing of the current batch back and derives the tile
   /// hints for its expert GEMMs (tiled batches only).

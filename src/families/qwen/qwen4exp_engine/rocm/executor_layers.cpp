@@ -8,22 +8,6 @@ namespace gufo::models::qwen4exp::rocm {
 // Executor's per-layer operators: projections, expert routing, the
 // hyper-connection mixers, PLE, linear and full attention, and MoE.
 
-namespace {
-
-using ext::qwen::qwen4exp::DenseSlot;
-
-/// The shape of `w`'s Q8_0 view (Executor::EncodedQ8View), for the route
-/// checks that run before the view exists.
-DeviceTensor Q8Shape(const DeviceTensor& w) {
-  DeviceTensor shape;
-  shape.type = GgmlType::kQ8_0;
-  shape.rows = w.rows;
-  shape.cols = w.cols;
-  return shape;
-}
-
-}  // namespace
-
 hip::LowRankRegime Executor::LoraRegime(std::uint32_t rows) {
   return MatrixRows(rows) ? hip::LowRankRegime::Matrix
                           : hip::LowRankRegime::SmallRows;
@@ -81,19 +65,9 @@ bool Executor::GatedDense(const DeviceLayer& l, const float* x, float* out,
     }
     return true;
   }
-  // Encoded projections (a stage's format) share one stage call, unless
-  // both take the Q8_0 routes over their stage's rows (Dense).
-  if ((gate.format_state != nullptr || up.format_state != nullptr) &&
-      !(EncodedQ8Route({&gate}, n_tokens, DenseSlot::kProjection) &&
-        EncodedQ8Route({&up}, n_tokens, DenseSlot::kProjection))) [[unlikely]] {
-    const ext::qwen::qwen4exp::LinearJob jobs[] = {
-        {ToTensor(gate), out}, {ToTensor(up), s_.shexp_gate}};
-    if (!StageGroup(jobs, {x, n_tokens, 1, nullptr}, n_tokens, error_msg))
-      return false;
-    Swiglu(out, s_.shexp_gate, static_cast<std::size_t>(n_tokens) * up.rows,
-           stream_);
-    return true;
-  }
+  if (const auto staged =
+          StagedGatedPair(gate, up, x, out, n_tokens, error_msg)) [[unlikely]]
+    return *staged;
   // Swiglu is in place over its first operand. A decode row of F16
   // projections takes both in one launch.
   const bool small_pair = !MatrixRows(n_tokens) && gate.f16_projection &&
@@ -126,10 +100,7 @@ bool Executor::GatedDense(const DeviceLayer& l, const float* x, float* out,
   if (down != nullptr && down->cols == up.rows && MatrixRows(n_tokens) &&
       n_tokens <= options_.max_batch) {
     // An encoded down projection on the Q8_0 routes stages as its view.
-    const DeviceTensor staged =
-        EncodedQ8Route({down}, n_tokens, DenseSlot::kProjection)
-            ? Q8Shape(*down)
-            : *down;
+    const DeviceTensor staged = EncodedQ8Shape(*down, n_tokens);
     if (DenseF16Route(staged, n_tokens)) {
       // A private F16 buffer: s_.x_half keeps the narrowed token rows the
       // router left there, which the routed experts read next.
@@ -198,55 +169,6 @@ bool Executor::DenseF16Route(const DeviceTensor& w,
            w.cols <= kDenseF16MaxCols));
 }
 
-bool Executor::EncodedQ8Route(std::initializer_list<const DeviceTensor*> parts,
-                              std::uint32_t n_tokens, DenseSlot slot) const {
-  // Wide prompt passes are never captured; the output head (few logit rows,
-  // the largest matrix) keeps its stage's route.
-  if (capturing_ || !WideProjections(n_tokens) || n_tokens < kEncodedQ8Rows ||
-      parts.size() == 0 || parts.size() > kMaxEncodedQ8Parts)
-    return false;
-  ext::qwen::qwen4exp::Tensor tensors[kMaxEncodedQ8Parts];
-  std::size_t count = 0;
-  bool encoded = false;
-  for (const DeviceTensor* w : parts) {
-    encoded = encoded || w->format_state != nullptr;
-    if (w->empty() ||
-        (w->format_state == nullptr && w->type != GgmlType::kQ8_0) ||
-        w->experts != 1 || w == &model_->output() ||
-        w->cols > model_->q8_input_cols())
-      return false;
-    tensors[count++] = ToTensor(*w);
-  }
-  return encoded && stages_->HasDenseQ8Rows({tensors, count}, slot);
-}
-
-DeviceTensor Executor::EncodedQ8View(
-    std::initializer_list<const DeviceTensor*> parts, std::uint32_t n_tokens,
-    DenseSlot slot, std::string* error_msg) const {
-  ext::qwen::qwen4exp::Tensor tensors[kMaxEncodedQ8Parts];
-  std::size_t count = 0;
-  DeviceTensor view;
-  for (const DeviceTensor* w : parts) {
-    if (count == kMaxEncodedQ8Parts) {
-      AssignError(error_msg, "too many projections for one Q8_0 view");
-      return {};
-    }
-    tensors[count++] = ToTensor(*w);
-    view.rows += w->rows;
-  }
-  const void* rows = stages_->DenseQ8Rows(
-      StageCtx(nullptr, n_tokens, error_msg), {tensors, count}, slot);
-  if (rows == nullptr) {
-    if (error_msg != nullptr && error_msg->empty())
-      *error_msg = "stage Q8_0 rows failed";
-    return {};
-  }
-  view.data = const_cast<void*>(rows);
-  view.type = GgmlType::kQ8_0;
-  view.cols = tensors[0].cols();
-  return view;
-}
-
 bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
                        std::string* error_msg) const {
   const DeviceTensor& w = model_->output_q6k();
@@ -286,12 +208,8 @@ bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
 bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
                      std::uint32_t n_tokens, std::string* error_msg) const {
   if (w.format_state != nullptr) [[unlikely]] {
-    // Wide prompt passes: the Q8_0 routes over the stage's Q8_0 rows.
-    if (EncodedQ8Route({&w}, n_tokens, DenseSlot::kProjection)) {
-      const DeviceTensor view =
-          EncodedQ8View({&w}, n_tokens, DenseSlot::kProjection, error_msg);
-      return !view.empty() && Dense(view, x, out, n_tokens, error_msg);
-    }
+    if (const auto done = EncodedDense(w, x, out, n_tokens, error_msg))
+      return *done;
     return StageLinear(w, {x, n_tokens, 1, nullptr}, out, n_tokens, error_msg);
   }
   if (&w == &model_->output() && !model_->output_q6k().empty())
@@ -1525,18 +1443,13 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
         (void)hipStreamWaitEvent(stream, event, 0);
     }
   } z_join{stream_};
-  // Encoded qkv and z projections of a wide prompt pass run as the stacked
-  // projection, over the Q8_0 rows their stage decodes.
+  // Encoded qkv and z projections: one stacked view (EncodedQ8Stack).
   DeviceTensor encoded_in;
   if (l.ssm_in.empty() && !projections_ready && l.ssm_qkv.rows == channels &&
       l.ssm_gate.rows == heads.SsmValueDim() &&
-      EncodedQ8Route({&l.ssm_qkv, &l.ssm_gate}, n_tokens,
-                     DenseSlot::kMixerInput)) {
-    encoded_in = EncodedQ8View({&l.ssm_qkv, &l.ssm_gate}, n_tokens,
-                               DenseSlot::kMixerInput, error_msg);
-    if (encoded_in.empty())
-      return false;
-  }
+      !EncodedQ8Stack({&l.ssm_qkv, &l.ssm_gate}, n_tokens, &encoded_in,
+                      error_msg))
+    return false;
   const DeviceTensor& ssm_in = encoded_in.empty() ? l.ssm_in : encoded_in;
   if (!ssm_in.empty()) {
     // Wide prefill convolves QKV in the projection's LDS tile. The raw
@@ -1546,8 +1459,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
         !HasMixerInputLora(l)) {
       PrepareHalfInput(x, n_tokens, ssm_in.cols);
       // Long passes run in two parts below (RecurrenceInParts), after the
-      // alpha/beta GEMM, over the same rows (an encoded projection's Q8_0
-      // rows stay in their region until the next layer decodes its own).
+      // alpha/beta GEMM (an encoded view stays until the next layer's).
       in_parts = n_tokens >= kRecurrencePartsMinTokens &&
                  c.MatchGeometry().has_value();
       // The Z rows feed only the output norm: in shorter passes the side
@@ -1673,8 +1585,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   const bool tiled = MatrixRows(n_tokens) &&
                      (l.ssm_out.type == GgmlType::kQ8_0 || half_ssm_out) &&
                      n_tokens <= options_.max_batch;
-  // An encoded output projection (a stage's format) on a wide pass takes the
-  // epilogue's F16 rows too (LinearInput::x_half).
+  // An encoded output projection on a wide pass takes the F16 rows too.
   const bool half_staged = project_output &&
                            l.ssm_out.format_state != nullptr &&
                            n_tokens >= ext::qwen::qwen4exp::kHalfInputRows &&
@@ -1699,7 +1610,6 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                         l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim);
   if (in_parts) {
     // Two parts of whole 128-token tiles, the second with the rest.
-    // An encoded output projection runs after the parts, as below.
     const bool output_too =
         project_output && half_output && !lora && !half_staged;
     if (!RecurrenceInParts(l, ssm_in, s, output_too ? out : nullptr, n_tokens,
@@ -1729,27 +1639,9 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   if (!project_output) {
     return true;
   }
-  if (half_output && half_staged &&
-      EncodedQ8Route({&l.ssm_out}, n_tokens, DenseSlot::kProjection))
-      [[unlikely]] {
-    // The Q8_0 output projection's call over the stage's Q8_0 rows.
-    const DeviceTensor w = EncodedQ8View({&l.ssm_out}, n_tokens,
-                                         DenseSlot::kProjection, error_msg);
-    if (w.empty())
-      return false;
-    if (!DenseF16Gemm(WeightsOf(w), w.data, out_half, out, n_tokens, w.rows,
-                      w.cols, stream_, half_stride)) {
-      AssignError(error_msg, "SSM output F16 GEMM failed");
-      return false;
-    }
-    return true;
-  }
-  if (half_output && half_staged) [[unlikely]] {
-    ext::qwen::qwen4exp::LinearInput in{nullptr, n_tokens, 1, nullptr};
-    in.x_half = out_half;
-    in.half_stride = half_stride;
-    return StageLinear(l.ssm_out, in, out, n_tokens, error_msg);
-  }
+  if (half_output && half_staged) [[unlikely]]
+    return StagedHalfOutput(l.ssm_out, out_half, half_stride, out, n_tokens,
+                            error_msg);
   if (half_output) {
     if (!DenseF16Gemm(WeightsOf(l.ssm_out), DenseRowsOf(l.ssm_out), out_half,
                       out, n_tokens, l.ssm_out.rows, l.ssm_out.cols, stream_,
@@ -1962,17 +1854,12 @@ bool Executor::DefaultAttention(
   }
   RawIndexerKeys raw_keys{};
   bool prepared = false;
-  // Encoded q, k and v projections of a wide prompt pass run as the stacked
-  // projection, over the Q8_0 rows their stage decodes.
+  // Encoded q, k and v projections: one stacked view (EncodedQ8Stack).
   DeviceTensor encoded_qkv;
   if (l.attn_qkv.empty() && !projections_ready &&
-      EncodedQ8Route({&l.attn_q, &l.attn_k, &l.attn_v}, n_tokens,
-                     DenseSlot::kMixerInput)) {
-    encoded_qkv = EncodedQ8View({&l.attn_q, &l.attn_k, &l.attn_v}, n_tokens,
-                                DenseSlot::kMixerInput, error_msg);
-    if (encoded_qkv.empty())
-      return false;
-  }
+      !EncodedQ8Stack({&l.attn_q, &l.attn_k, &l.attn_v}, n_tokens, &encoded_qkv,
+                      error_msg))
+    return false;
   const DeviceTensor& attn_qkv = encoded_qkv.empty() ? l.attn_qkv : encoded_qkv;
   if (!attn_qkv.empty()) {
     const bool fused_projection =
@@ -2636,13 +2523,8 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
   }
   if (shexp_half_ready_) {
     shexp_half_ready_ = false;
-    // An encoded down projection has its stage's Q8_0 rows (GatedDense took
-    // this branch through EncodedQ8Route).
-    const DeviceTensor down =
-        l.shexp_down.format_state != nullptr
-            ? EncodedQ8View({&l.shexp_down}, n_tokens, DenseSlot::kProjection,
-                            error_msg)
-            : l.shexp_down;
+    // GatedDense staged an encoded down projection as its Q8_0 rows.
+    const DeviceTensor down = EncodedQ8Rows(l.shexp_down, n_tokens, error_msg);
     if (down.empty())
       return false;
     if (!DenseF16Gemm(WeightsOf(down), DenseRowsOf(down), s_.shexp_half,
