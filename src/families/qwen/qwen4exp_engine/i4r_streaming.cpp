@@ -45,8 +45,7 @@ std::unique_ptr<I4rExpertStream> I4rExpertStream::Create(
       const ExpertSlabs slabs = ExpertSlabsOf(*t);
       if (slabs.bytes == 0)
         return fail("layer " + std::to_string(il) +
-                    " experts are not I4R7S; convert the model with "
-                    "tools/i4r128/to_i4r7s.py");
+                    " experts are not stored in slabs");
       // Store::Create refuses an invalid file handle.
       if (slabs.shard >= regions.size())
         return fail("layer " + std::to_string(il) +

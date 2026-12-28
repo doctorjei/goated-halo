@@ -52,9 +52,6 @@ struct Format {
       return {256, 176};
     case GgmlType::kQ6_K:
       return {256, 210};
-    case GgmlType::kI4R128:
-    case GgmlType::kI4R7S:
-      return {128, 66};
     case GgmlType::kHT4:
       return {128, 64};
     default:
@@ -109,8 +106,8 @@ struct Binder {
       for (const auto key : kLegacyRotationKeys) {
         if (reader.FindMetadata(key) != nullptr) {
           Fail("the file carries " + std::string(key) +
-               ", which Gufo no longer reads; convert it to rotation.* "
-               "metadata with the I4R7S converter");
+               ", which Gufo no longer reads; files from before rotation.* "
+               "metadata need the release that wrote them");
           return nullptr;
         }
       }
@@ -275,31 +272,10 @@ struct Binder {
     l.rotation.sv_down = Get(down.output.signs, hidden, 1, 1, f16);
   }
 
-  /// Binds the sign vectors of layer `il` when its experts are I4R128.
+  /// Binds the sign vectors of layer `il` when its experts can run as stored.
   void BindRotation(std::uint32_t il, std::uint64_t hidden, std::uint64_t ff,
                     LayerWeights& l) {
-    const auto i4r = [](GgmlType t) {
-      return t == GgmlType::kI4R128 || t == GgmlType::kI4R7S;
-    };
-    const int rotated = i4r(l.ffn_gate_exps.type) + i4r(l.ffn_up_exps.type) +
-                        i4r(l.ffn_down_exps.type);
-    const std::string p = "blk." + std::to_string(il) + ".";
-    if (rotated == 0)
-      return BindStored(p, hidden, ff, l);
-    if (rotated != 3 || l.ffn_up_exps.type != l.ffn_gate_exps.type ||
-        l.ffn_down_exps.type != l.ffn_gate_exps.type)
-      return Fail(p + "ffn_*_exps mix I4R128 or I4R7S with other formats");
-    const auto* gate = Rotation128(p + "ffn_gate_exps.weight", "I4R128");
-    const auto* up = Rotation128(p + "ffn_up_exps.weight", "I4R128");
-    const auto* down = Rotation128(p + "ffn_down_exps.weight", "I4R128");
-    if (gate == nullptr || up == nullptr || down == nullptr)
-      return;
-    // The kernels rotate the input of gate and up once.
-    if (gate->input.signs != up->input.signs)
-      return Fail(p + "ffn_gate_exps and " + p +
-                  "ffn_up_exps must share their input signs");
-    BindSigns(*gate, *up, *down, hidden, ff, l);
-    l.rotation.rotated = ok;
+    BindStored("blk." + std::to_string(il) + ".", hidden, ff, l);
   }
 
   /// Binds `name` with the exact shape and one of the accepted formats.
@@ -350,10 +326,9 @@ struct Binder {
       Fail(format_error);
       return t;
     }
-    // Only I4R128 and HT4 run rotated; any other rotated tensor would load
-    // as its rotated values.
-    if (info->type != GgmlType::kI4R128 && info->type != GgmlType::kI4R7S &&
-        info->type != GgmlType::kHT4 && Rotation(name) != nullptr) {
+    // Only HT4 runs rotated; any other rotated tensor would load as its
+    // rotated values.
+    if (info->type != GgmlType::kHT4 && Rotation(name) != nullptr) {
       FailUnrotated(name, core::ToString(info->type));
       return t;
     }
@@ -491,9 +466,8 @@ struct Binder {
     const Accepts staged(staged_types, kProjectionFormats);
     // BF16 routed experts (UD-Q8_K_XL ships them in its MTP block) are
     // re-encoded as Q8_0 at upload, in any layer.
-    const auto experts = {GgmlType::kQ4_K,   GgmlType::kQ5_K, GgmlType::kQ6_K,
-                          GgmlType::kQ5_1,   GgmlType::kQ8_0, GgmlType::kBF16,
-                          GgmlType::kI4R128, GgmlType::kI4R7S};
+    const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
+                          GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kBF16};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -729,9 +703,7 @@ TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0, std::uint64_t n,
                     std::deque<EncodedDense>* states) {
   constexpr std::uint64_t kHt4Band = 128;
   const bool ht = IsEncodedDense(whole);
-  // An I4R7S tensor keeps all scales after all codes: rows aren't contiguous.
-  if (whole.experts != 1 || whole.type == GgmlType::kI4R7S ||
-      row0 > whole.rows || n > whole.rows - row0 ||
+  if (whole.experts != 1 || row0 > whole.rows || n > whole.rows - row0 ||
       (ht && (row0 % kHt4Band != 0 || n % kHt4Band != 0)))
     return TensorRef{};
   TensorRef t = whole;
@@ -872,11 +844,8 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
 
 bool HasEncodedWeights(const ModelWeights& w, const MtpWeights* mtp) noexcept {
   return std::any_of(w.layers.begin(), w.layers.end(),
-                     [](const auto& l) {
-                       return l.rotation.rotated || l.rotation.stored;
-                     }) ||
-         (mtp != nullptr &&
-          (mtp->block.rotation.rotated || mtp->block.rotation.stored)) ||
+                     [](const auto& l) { return l.rotation.stored; }) ||
+         (mtp != nullptr && mtp->block.rotation.stored) ||
          (w.encoded_dense != nullptr && !w.encoded_dense->empty());
 }
 

@@ -6,7 +6,6 @@
 #include <utility>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/goat_expert_format.hip.hpp"
-#include "src/families/qwen/qwen4exp_engine/rocm/i4r7s_expert_format.hip.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/nvfp4_expert_format.hip.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
@@ -51,8 +50,6 @@ struct ExpertFormat {
 template<class... Entries>
 struct FormatList {};
 
-using AnyWidth = Widths<1, 2, 4, 5, 8, 16, 20>;
-
 /// `F` for hidden 2,048 and ff 512 (Qwen4), 2,560 and 640 (Flash-Next).
 template<class F>
 using ModelExperts = ExpertFormat<F, Widths<16, 20>, Widths<4, 5>>;
@@ -60,8 +57,7 @@ using ModelExperts = ExpertFormat<F, Widths<16, 20>, Widths<4, 5>>;
 /// The list, with every Goat format.
 template<std::size_t... I>
 auto ListExpertFormats(std::index_sequence<I...>)
-    -> FormatList<ExpertFormat<I4r7s, AnyWidth, AnyWidth>,
-                  ModelExperts<Goat<quant::kGoatFormats[I]>>...,
+    -> FormatList<ModelExperts<Goat<quant::kGoatFormats[I]>>...,
                   ModelExperts<Nvfp4>>;
 using ExpertFormats = decltype(ListExpertFormats(
     std::make_index_sequence<quant::kGoatFormats.size()>{}));

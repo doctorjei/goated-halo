@@ -88,14 +88,6 @@ struct block_iq3_s {
   std::uint8_t signs[32];
   std::uint8_t scales[4];
 };
-
-// I4R128: 128 codes, (code - 8) * d. Byte b holds value b in its low nibble
-// and value 64 + b in its high nibble. The values are the rotated matrix M
-// of i4r_rotation.hpp, not the weight itself.
-struct block_i4r128 {
-  std::uint8_t codes[64];
-  std::uint16_t d;
-};
 #pragma pack(pop)
 
 static_assert(sizeof(block_q4_K) == 144, "block_q4_K must be 144 bytes");
@@ -107,7 +99,6 @@ static_assert(sizeof(block_q8_0) == 34, "block_q8_0 must be 34 bytes");
 static_assert(sizeof(block_iq4_nl) == 18, "block_iq4_nl must be 18 bytes");
 static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs must be 136 bytes");
 static_assert(sizeof(block_iq3_s) == 110, "block_iq3_s must be 110 bytes");
-static_assert(sizeof(block_i4r128) == 66, "block_i4r128 must be 66 bytes");
 
 /// Non-linear 4-bit codebook shared by IQ4_NL and IQ4_XS.
 inline constexpr std::int8_t kValuesIq4Nl[16] = {
@@ -169,37 +160,6 @@ float DotProductIQ4_XS(const void* row_data, std::span<const float> vec,
 float DotProductIQ3_S(const void* row_data, std::span<const float> vec,
                       std::size_t k);
 
-void DequantizeI4R128(const void* src, float* dst, std::size_t k);
-float DotProductI4R128(const void* row_data, std::span<const float> vec,
-                       std::size_t k);
-
-/// Shape of an I4R7S tensor: `experts` slabs (1 for a 2-D tensor) of `rows`
-/// rows of `cols` values, `cols` a multiple of 128.
-struct I4r7sShape {
-  std::size_t experts{1};
-  std::size_t rows{0};
-  std::size_t cols{0};
-};
-
-/// Bytes of one expert's I4R7S slab: the row-major codes (`cols / 2` bytes a
-/// row, I4R128's nibble order), then the rows' f16 scales, one per 128 values.
-[[nodiscard]] constexpr std::size_t I4r7sSlabBytes(I4r7sShape shape) noexcept {
-  return shape.rows * shape.cols / 2 + shape.rows * shape.cols / 64;
-}
-
-/// Row `row` of expert `expert` of the I4R7S tensor at `tensor` (its first
-/// byte), as the stored rotated values (DequantizeI4R128's); `dst` takes
-/// `shape.cols` values. False, writing nothing, for an index out of range or
-/// `cols` not a multiple of 128.
-[[nodiscard]] bool DequantizeI4R7S(const void* tensor, I4r7sShape shape,
-                                   std::size_t expert, std::size_t row,
-                                   float* dst);
-/// The dot product of that row with `vec` (`shape.cols` values), or NaN when
-/// DequantizeI4R7S would refuse.
-[[nodiscard]] float DotProductI4R7S(const void* tensor, I4r7sShape shape,
-                                    std::size_t expert, std::size_t row,
-                                    std::span<const float> vec);
-
 // The remaining GGML block formats, element for element as ggml-quants.c's
 // dequantize_row_* (Q4_0, Q4_1, Q5_0: 32 elements; Q2_K and the IQ1/IQ2/IQ3
 // formats: 256).
@@ -215,9 +175,8 @@ void DequantizeIQ1_S(const void* src, float* dst, std::size_t k);
 void DequantizeIQ1_M(const void* src, float* dst, std::size_t k);
 
 /// Dequantizes `k` elements of one row of any GGML storage type this header
-/// sizes (F32/F16/BF16 included); false for any other type, for I4R7S (its
-/// rows need the tensor's shape: DequantizeI4R7S) and for a row that is not
-/// block aligned.
+/// sizes (F32/F16/BF16 included); false for any other type and for a row
+/// that is not block aligned.
 [[nodiscard]] bool DequantizeRow(core::GgmlType type, const void* src,
                                  float* dst, std::size_t k);
 

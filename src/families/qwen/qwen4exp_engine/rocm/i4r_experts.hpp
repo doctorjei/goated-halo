@@ -7,15 +7,13 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "src/runtime/quant/format_ids.hpp"
-
 namespace gufo::models::qwen4exp::rocm {
 
-/// I4R128 routed experts (i4r_rotation.hpp) for a batch of tokens: one launch
-/// for gate and up of every selected expert, one for down with the weighted
-/// combine and the gated shared expert. Each expert is an I4R7S slab (its
-/// rows' codes, then their f16 scales), as I4R7S files hold them and
-/// I4rRepack makes from I4R128. Ids and weights are read on the device.
+/// Routed experts in the formats of expert_formats.hip.hpp, rotated ones
+/// (i4r_rotation.hpp) included, for a batch of tokens: one launch for gate and
+/// up of every selected expert, one for down with the weighted combine and the
+/// gated shared expert. Each expert is one slab, as the files hold them. Ids
+/// and weights are read on the device.
 struct I4rExpertArgs {
   const std::uint8_t* gate;  ///< [n_experts] slabs of [ff][hidden]
   const std::uint8_t* up;    ///< [n_experts] slabs of [ff][hidden]
@@ -66,8 +64,8 @@ struct I4rExpertArgs {
   const std::uint8_t* const* up_table{nullptr};
   const std::uint8_t* const* down_table{nullptr};
   /// The GGUF types of gate and up, and of down (expert_formats.hip.hpp).
-  std::uint32_t gate_type{quant::kI4r7s};
-  std::uint32_t down_type{quant::kI4r7s};
+  std::uint32_t gate_type{0};
+  std::uint32_t down_type{0};
 };
 
 /// Batches wider than verify take the prompt-pass kernels.
@@ -93,11 +91,6 @@ struct I4rExpertArgs {
 [[nodiscard]] bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream);
 /// Reads gate_part and shared_out; writes out.
 [[nodiscard]] bool I4rDown(const I4rExpertArgs& a, hipStream_t stream);
-/// Turns n_blocks I4R128 blocks (66 bytes) into I4R7S slabs: each run of
-/// blocks_per_expert blocks becomes that expert's codes then its scales.
-/// src and dst do not overlap.
-[[nodiscard]] bool I4rRepack(const void* src, void* dst, std::size_t n_blocks,
-                             std::size_t blocks_per_expert, hipStream_t stream);
 
 /// Router near misses: out[t][i] = the expert ranked skip + i by
 /// router logit in row t (ties: lowest index), for i < count; -1 past the

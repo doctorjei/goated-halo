@@ -117,7 +117,7 @@ struct ModelOptions {
   /// Spend no extra memory for speed (`--low-memory`;
   /// Executor::Options::low_memory).
   bool low_memory = false;
-  /// Stream the trunk's I4R7S routed experts from their files through a
+  /// Stream the trunk's Goat routed experts from their files through a
   /// device cache (i4r_streaming.hpp) instead of uploading them
   /// (`--stream-experts`). They also stream, unasked, when the model does
   /// not fit the memory available. The host sizes the cache (ExpertStore,
@@ -263,10 +263,10 @@ public:
   /// streamed experts' cache from the memory available, less headroom.
   /// True without streamed experts; false when the cache could not fill.
   bool FitExpertCache();
-  /// At load (engine_experts.cpp): streams I4R experts that do not fit and
+  /// At load (engine_experts.cpp): streams experts that do not fit and
   /// picks the stages encoded weights need; then, after the upload, starts
   /// the streamed experts and sets DFlash2's model costs.
-  /// The GGUF weight source, with I4R128 experts (engine_experts.cpp).
+  /// The GGUF weight source, with stored experts (engine_experts.cpp).
   [[nodiscard]] std::unique_ptr<ext::qwen::qwen4exp::WeightSource>
   DefaultWeightSource() const;
   bool SetUpExperts(std::string* error_msg);

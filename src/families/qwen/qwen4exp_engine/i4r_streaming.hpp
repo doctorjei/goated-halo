@@ -16,13 +16,13 @@
 
 namespace gufo::ext::qwen::qwen4exp {
 
-/// The trunk's I4R7S routed experts, streamed from their files into a bounded
-/// device cache (expert_stream::Store) with the store's eviction rule. The
-/// MTP block's experts stay resident.
+/// The trunk's routed experts (Goat slabs), streamed from their files into a
+/// bounded device cache (expert_stream::Store) with the store's eviction rule.
+/// The MTP block's experts stay resident.
 class I4rExpertStream {
 public:
   /// Null (with a message) unless every trunk layer's gate, up and down
-  /// experts are I4R7S in a mapped file of `regions`. `cache_limit_bytes`
+  /// experts are slabs in a mapped file of `regions`. `cache_limit_bytes`
   /// and `draft_recency`: expert_stream::Policy's (0 is unbounded, off).
   /// Nothing is cached until the host sizes the cache (Store::Fit).
   static std::unique_ptr<I4rExpertStream> Create(

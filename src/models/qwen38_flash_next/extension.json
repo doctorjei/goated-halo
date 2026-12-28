@@ -151,7 +151,7 @@
       "providers": [
         "flash-next-q4"
       ],
-      "help": "Keep I4R7S routed experts in their files and stream them through a device cache (default: when the model does not fit)"
+      "help": "Keep Goat routed experts in their files and stream them through a device cache (default: when the model does not fit)"
     },
     {
       "name": "--expert-cache-bytes",

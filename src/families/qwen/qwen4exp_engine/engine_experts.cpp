@@ -28,7 +28,7 @@ bool Model::SetUpExperts(std::string* error_msg) {
   if (streamed_experts_ &&
       !ext::qwen::qwen4exp::StreamI4rExperts(*source_, error_msg))
     return false;
-  // The default stages unless a layer (the MTP draft block too) has I4R128
+  // The default stages unless a layer (the MTP draft block too) has stored
   // experts or encoded dense projections are kept in place: the executor keeps
   // its deferred rollback only for those.
   if (!stages_) {
