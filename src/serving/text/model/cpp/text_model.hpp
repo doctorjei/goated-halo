@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -124,6 +125,11 @@ public:
                              sampling::SamplingOverrides supplied =
                                  sampling::SamplingOverrides::All());
   void set_reasoning_defaults(const ReasoningOptions& reasoning);
+
+  /// Saves long system blocks of chat prompts and prefills the saved one in
+  /// the background (`--warm-system-prompt`; system_prompt_warmer.hpp).
+  void warm_system_prompt(std::string_view setting,
+                          const std::filesystem::path& cache_disk);
 
   /// The text requests; null before `load`, on rank 1 of a pair and after
   /// `end_tp_pair`. Valid until the next `load`, `end_tp_pair` or this

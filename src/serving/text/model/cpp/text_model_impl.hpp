@@ -1,10 +1,12 @@
 #ifndef GUFO_SERVER_TEXT_MODEL_IMPL_HPP_
 #define GUFO_SERVER_TEXT_MODEL_IMPL_HPP_
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "src/serving/text/model/cpp/text_model.hpp"
 #include "src/serving/text/model/cpp/text_model_state.hpp"
@@ -18,6 +20,10 @@ struct TextModel::Impl : detail::TextModelHost {
   std::uint32_t tp_max_draft_tokens{0};
   bool tp_yarn{false};
   std::string tp_provider_id;
+  /// `--warm-system-prompt`: the prefill of the saved system block, which
+  /// ends early once `stopping` is set.
+  std::atomic<bool> stopping{false};
+  std::thread warm_thread;
   /// The requests, from the first load on, under `state_mutex`. A later load
   /// and the end of a pair change what it runs, not its address, which the
   /// routes keep. It is no part of the state, which a request may hold.

@@ -119,6 +119,8 @@ pub struct GufoTextModelChatFacts {
 #[derive(Clone, Copy)]
 pub struct GufoTextModelCompletion {
     pub prompt: GufoTextModelBytes,
+    pub tokens: *const u32,
+    pub token_count: usize,
     pub sampling: *const GufoChatSampling,
     pub own_sampling: *const c_void,
     pub stops: *const GufoTextModelBytes,

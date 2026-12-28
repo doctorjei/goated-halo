@@ -447,6 +447,8 @@ std::optional<ServeResult> TextLaunch::Run() {
   if (!gufo_text_launch(&serve, &text, &options, &exit_code))
     return serve_host_.Stopped(exit_code);
   serve_host_.Rethrow();
+  backend().warm_system_prompt(config_.warm_system_prompt,
+                               config_.cache_disk_directory);
   return std::nullopt;
 }
 

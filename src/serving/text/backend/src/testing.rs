@@ -833,6 +833,7 @@ unsafe fn with_completion<T>(
             .collect();
         call(&Completion {
             prompt: bytes(completion.prompt),
+            tokens: input(completion.tokens, completion.token_count).unwrap_or_default(),
             sampling,
             stops: &stops,
             lora: &lora,

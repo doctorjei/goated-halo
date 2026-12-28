@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/runtime/logging/logging.hpp"
 #include "src/serving/text/component_cache_metrics.hpp"
 #include "src/serving/text/model/cpp/generation_markup.hpp"
 #include "src/serving/text/model/cpp/reasoning_tokens.hpp"
@@ -44,6 +45,20 @@ std::function<bool()> HeldCheck(GufoTextModelCancel cancel) {
   return [held = std::shared_ptr<Held>(std::move(held))] {
     return held->cancel.check(held->cancel.context) != 0;
   };
+}
+
+// Saves the system block of a cacheable chat prompt (the warmer is null with
+// --warm-system-prompt off); image inputs in the block are not kept.
+void Capture(const std::shared_ptr<SystemPromptWarmer>& saver,
+             const ChatRequest& request,
+             std::span<const TextRunnerToken> tokens, std::size_t end,
+             const TextPromptContext* context) {
+  if (saver == nullptr || !request.cache_prompt || !request.cache_persist)
+    return;
+  Logger::Debug("cache",
+                "event=system_prompt_seen tokens=" + std::to_string(end));
+  if (context == nullptr || context->CacheIdentity(end).empty())
+    saver->Capture(tokens, end);
 }
 
 /// Checks the lane's options and hands it over.
@@ -110,7 +125,7 @@ void SetParse(GufoTextModelChat& chat, InitialOutputState initial,
   });
 }
 
-bool PrepareChat(void* /*context*/, const GufoTextModelCaller* caller,
+bool PrepareChat(void* context, const GufoTextModelCaller* caller,
                  GufoTextModelChat* chat, bool observe,
                  GufoTextModelCancel cancel, GufoTextModelLane* made,
                  const GufoTextModelOut* out) noexcept {
@@ -145,6 +160,9 @@ bool PrepareChat(void* /*context*/, const GufoTextModelCaller* caller,
       }
       return true;
     }
+    Capture(static_cast<const TextModelHost*>(context)->CurrentWarmer(),
+            request, prompt->tokens, prompt->shared_prefix_tokens,
+            prompt->context.get());
     const auto initial = runner.InitialOutputState(effective);
     if (request.reasoning.budget_tokens && !IsContent(initial))
       sampling.reasoning_budget = runner.BuildReasoningBudget(
@@ -209,7 +227,11 @@ bool PrepareCompletion(void* context, const GufoTextModelCaller* caller,
     auto selection =
         state->Admit(AdaptersOf(completion->lora, completion->lora_count));
     state->RequireSupported({}, sampling, state->reasoning_defaults.enabled);
-    auto tokens = state->runner().Tokenize(Text(completion->prompt));
+    auto tokens = completion->token_count != 0
+                      ? std::vector<TextRunnerToken>(
+                            completion->tokens,
+                            completion->tokens + completion->token_count)
+                      : state->runner().Tokenize(Text(completion->prompt));
     if (tokens.empty())
       return true;
     auto lane = std::make_unique<SchedulerLane>();

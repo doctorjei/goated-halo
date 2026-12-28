@@ -139,6 +139,12 @@ gufo serve llm --model "$MODEL" \
 As of October 2026, restoring a 24,866-token prompt from disk after a restart
 took 1.8 s, against about 50 s from scratch.
 
+## System prompt warm-up
+
+A server saves the newest system message of 1,024 tokens or more, per model, and
+prefills it at its next start; `--warm-system-prompt` takes a fixed `FILE` or
+`off`. See [`internal/warm-system-prompt.md`](internal/warm-system-prompt.md).
+
 ## Per-request controls
 
 | Field | Effect |

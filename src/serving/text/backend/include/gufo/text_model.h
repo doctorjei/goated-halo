@@ -153,6 +153,10 @@ typedef struct GufoTextModelChatFacts {
 /* A raw prompt to complete. */
 typedef struct GufoTextModelCompletion {
   GufoTextModelBytes prompt;
+  /* A prompt already in tokens, used instead of `prompt` when `token_count`
+   * is not 0. */
+  const uint32_t* tokens;
+  size_t token_count;
   /* What the request sets over the server's defaults, or NULL with
    * `own_sampling`. */
   const GufoChatSampling* sampling;
@@ -352,6 +356,15 @@ void gufo_text_backend_stop(const GufoTextBackend* backend);
 /* As gufo_text_backend_stop, and frees the backend. */
 void gufo_text_backend_free(GufoTextBackend* backend);
 bool gufo_text_backend_device_lost(const GufoTextBackend* backend);
+/* Runs `tokens` as a prompt that nobody reads, for the checkpoints the prompt
+ * cache keeps of it: one token is generated with `own_sampling`, a C++
+ * sampling::SamplingConfig. Waits for its end; false after a refusal or a
+ * failure, whose message `failed` gets, valid during that call. */
+bool gufo_text_backend_prefill(
+    const GufoTextBackend* backend, const GufoTextModelCaller* caller,
+    const uint32_t* tokens, size_t token_count, const void* own_sampling,
+    GufoTextModelCancel cancel,
+    void (*failed)(void* context, GufoTextModelBytes message), void* context);
 
 #ifdef __cplusplus
 }

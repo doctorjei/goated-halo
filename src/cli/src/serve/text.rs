@@ -128,6 +128,11 @@ pub(crate) struct Config {
     /// checkpoints
     #[arg(long, help_heading = "Cache")]
     pub cache_events: bool,
+    /// Prefill a saved system prompt at startup (default: auto: save the newest system message of
+    /// 1024+ tokens per model, under --cache-disk or the user cache directory; FILE: warm from FILE,
+    /// written only while missing; off: neither)
+    #[arg(long, value_name = "FILE|off", value_parser = text(), help_heading = "Cache")]
+    pub warm_system_prompt: Option<Bytes>,
     /// Log live prefill and decode progress (needs --log-level=info or debug)
     #[arg(long, help_heading = "Logging")]
     pub log_progress: bool,
@@ -254,6 +259,7 @@ impl Config {
             cache_disk_staging_bytes: unsigned(self.cache_disk_staging_bytes),
             cache_disk_max_age_seconds: unsigned(self.cache_disk_max_age_seconds),
             cache_events: self.cache_events,
+            warm_system_prompt: bytes(&self.warm_system_prompt),
             log_progress: self.log_progress,
             trace_path: bytes(&self.trace_path),
             tp_world_size: unsigned(self.tp.tp_world_size.map(u64::from)),

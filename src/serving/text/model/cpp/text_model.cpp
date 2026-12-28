@@ -1,6 +1,7 @@
 #include "src/serving/text/model/cpp/text_model.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -22,6 +23,7 @@
 #include "src/serving/text/model/cpp/scheduler_setup.hpp"
 #include "src/serving/text/model/cpp/text_model_calls.hpp"
 #include "src/serving/text/model/cpp/text_model_impl.hpp"
+#include "src/serving/text/system_prompt_warmer.hpp"
 #if defined(GUFO_HAS_TP2)
 #include "src/ext/text_tp.hpp"
 #include "src/platform/crypto/sha256.hpp"
@@ -117,7 +119,12 @@ void StartBackend(detail::TextModelHost& host,
 
 TextModel::TextModel() : impl_(std::make_unique<Impl>()) {}
 
-TextModel::~TextModel() = default;
+TextModel::~TextModel() {
+  // Before the backend and the callbacks' context go.
+  impl_->stopping = true;
+  if (impl_->warm_thread.joinable())
+    impl_->warm_thread.join();
+}
 
 bool TextModel::load(std::shared_ptr<ext::TextModelRunner> runner,
                      std::string* error, std::size_t session_count,
@@ -524,6 +531,93 @@ void TextModel::set_reasoning_defaults(const ReasoningOptions& reasoning) {
   auto updated = std::make_shared<detail::TextModelState>(*impl_->state);
   updated->reasoning_defaults = reasoning;
   impl_->Publish(std::move(updated));
+}
+
+void TextModel::warm_system_prompt(std::string_view setting,
+                                   const std::filesystem::path& cache_disk) {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  const auto backend = impl_->Backend();
+  if (state == nullptr || state->pool == nullptr || backend == nullptr ||
+      impl_->warm_thread.joinable())
+    return;
+  const auto& runner = state->runner();
+  if (!runner.Descriptor().capabilities.prefix_reuse)
+    return;
+  std::shared_ptr<SystemPromptWarmer> warmer =
+      SystemPromptWarmer::Create(setting, cache_disk, state->model_id);
+  if (warmer == nullptr)
+    return;
+  auto tokens = warmer->Load();
+  {
+    const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    impl_->warmer = warmer;
+  }
+  Logger::Info("cache",
+               "event=system_prompt_file path=" + warmer->path().string() +
+                   " tokens=" + std::to_string(tokens.size()));
+  if (tokens.empty())
+    return;
+  // The saved block must still be this model's whole system block; it is
+  // cut to the prefill alignment, where requests restore checkpoints.
+  const auto vocab = runner.VocabularySize();
+  if (tokens.size() < SystemPromptWarmer::kMinTokens ||
+      tokens.size() >= state->max_context ||
+      (vocab != 0 &&
+       std::ranges::any_of(tokens, [&](auto t) { return t >= vocab; }))) {
+    Logger::Info("cache", "event=system_prompt_warm_skip path=" +
+                              warmer->path().string());
+    return;
+  }
+  const std::size_t alignment = std::max<std::size_t>(
+      1, runner.Descriptor().capabilities.prefill_alignment);
+  tokens.resize(tokens.size() - tokens.size() % alignment);
+  // A prefill-only request (one token) that the scheduler runs like any
+  // other, so the prompt cache keeps the block's checkpoints.
+  impl_->warm_thread = std::thread([impl = impl_.get(), backend,
+                                    tokens = std::move(tokens)] {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const sampling::SamplingConfig sampling;
+    static constexpr std::string_view kClient = "gufo-warm-system-prompt";
+    const GufoTextModelCaller caller{.request_id = {},
+                                     .client = detail::Slice(kClient)};
+    const GufoTextModelCancel cancel{
+        .check =
+            [](const void* stopping) {
+              return static_cast<const std::atomic<bool>*>(stopping)->load()
+                         ? 1
+                         : 0;
+            },
+        .context = &impl->stopping,
+        .retain = nullptr,
+        .release = nullptr,
+    };
+    std::string error;
+    const bool warmed = gufo_text_backend_prefill(
+        backend.get(), &caller, tokens.data(), tokens.size(), &sampling, cancel,
+        [](void* out, GufoTextModelBytes message) {
+          static_cast<std::string*>(out)->assign(detail::Text(message));
+        },
+        &error);
+    if (!warmed) {
+      Logger::Warn("cache", "event=system_prompt_warm_failed tokens=" +
+                                std::to_string(tokens.size()) +
+                                " error=" + error);
+      return;
+    }
+    Logger::Info("cache",
+                 "event=system_prompt_warm tokens=" +
+                     std::to_string(tokens.size()) + " ms=" +
+                     std::to_string(
+                         std::chrono::duration_cast<std::chrono::milliseconds>(
+                             Clock::now() - start)
+                             .count()));
+  });
+#else
+  (void)setting;
+  (void)cache_disk;
+#endif
 }
 
 bool TextModel::device_lost() const {

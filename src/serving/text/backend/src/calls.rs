@@ -172,6 +172,8 @@ fn call<'v>(
 #[derive(Clone, Copy)]
 pub struct Completion<'a> {
     pub prompt: &'a [u8],
+    /// A prompt already in tokens, used instead of `prompt` when not empty.
+    pub tokens: &'a [u32],
     pub sampling: Sampling<'a>,
     pub stops: &'a [&'a [u8]],
     pub lora: &'a [(u32, f32)],
@@ -370,6 +372,8 @@ impl Model {
         };
         let completion = GufoTextModelCompletion {
             prompt: Text::within(request.prompt),
+            tokens: request.tokens.as_ptr(),
+            token_count: request.tokens.len(),
             sampling,
             own_sampling,
             stops: stops.as_ptr(),

@@ -155,6 +155,8 @@ pub struct GufoCliServeLlm {
     pub cache_disk_max_age_seconds: GufoCliUnsigned,
     /// `--cache-events`: the experimental cache listing and event routes.
     pub cache_events: bool,
+    /// `--warm-system-prompt`: empty (auto), `off` or a file.
+    pub warm_system_prompt: GufoCliBytes,
     pub log_progress: bool,
     pub trace_path: GufoCliBytes,
     /// `--tp-*`: one rank of a TP=2 pair.

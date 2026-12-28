@@ -24,6 +24,7 @@
 #include "src/serving/text/generation_parse/cpp/generation_parse.hpp"
 #include "src/serving/text/model/cpp/text_defaults.hpp"
 #include "src/serving/text/model_record/cpp/model_record.hpp"
+#include "src/serving/text/system_prompt_warmer.hpp"
 #include "src/serving/text/text_lora.hpp"
 #include "src/serving/text/text_model_runner.hpp"
 #if defined(GUFO_HAS_TP2)
@@ -95,10 +96,18 @@ struct TextModelState {
 struct TextModelHost {
   mutable std::mutex state_mutex;
   std::shared_ptr<const TextModelState> state;
+  /// `--warm-system-prompt`: saves the system blocks of chat prompts; null
+  /// when it is off or before `TextModel::warm_system_prompt`.
+  std::shared_ptr<SystemPromptWarmer> warmer;
 
   [[nodiscard]] std::shared_ptr<const TextModelState> Snapshot() const {
     const std::lock_guard<std::mutex> lock(state_mutex);
     return state;
+  }
+
+  [[nodiscard]] std::shared_ptr<SystemPromptWarmer> CurrentWarmer() const {
+    const std::lock_guard<std::mutex> lock(state_mutex);
+    return warmer;
   }
 
   /// Makes `next` the state that readers get from now on. The caller holds

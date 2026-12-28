@@ -759,6 +759,7 @@ add_library(gufo_serving STATIC
   src/serving/text/text_model_runner.cpp
   src/serving/text/scheduler/cpp/scheduler_host.cpp
   src/serving/text/speculative_settings.cpp
+  src/serving/text/system_prompt_warmer.cpp
   src/serving/text/model/cpp/generation_trace.cpp
   src/serving/text/model/cpp/reasoning_tokens.cpp
   src/serving/text/model/cpp/scheduler_setup.cpp

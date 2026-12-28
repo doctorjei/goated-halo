@@ -617,6 +617,7 @@ fn completion<T>(stops: &[&[u8]], call: impl FnOnce(&Completion<'_>) -> T) -> T 
     let sampling = GufoChatSampling::default();
     call(&Completion {
         prompt: b"prompt",
+        tokens: &[],
         sampling: Sampling::Request(&sampling),
         stops,
         lora: &[],

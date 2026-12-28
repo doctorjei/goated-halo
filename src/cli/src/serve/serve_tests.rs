@@ -54,6 +54,15 @@ fn text_options_keep_defaults_unless_given() {
     assert_eq!(config.sampling.top_p, None);
     assert_eq!(config.served_model_names, [b"x".to_vec()]);
     assert_eq!(config.max_pending_requests_per_client, None);
+    assert_eq!(config.warm_system_prompt, None);
+}
+
+#[test]
+fn warm_system_prompt_takes_off_or_a_file() {
+    for value in ["off", "auto", "prompt.tokens"] {
+        let (_, config) = llm(&["-m", "a.gguf", "--warm-system-prompt", value]);
+        assert_eq!(config.warm_system_prompt.as_deref(), Some(value.as_bytes()));
+    }
 }
 
 #[test]

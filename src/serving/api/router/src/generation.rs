@@ -50,6 +50,7 @@ pub fn lend<T>(
     let sampling: &GufoChatSampling = &request.sampling;
     call(&gufo_text_backend::Completion {
         prompt: request.prompt.as_bytes(),
+        tokens: &[],
         sampling: Sampling::Request(sampling),
         stops: &stops,
         lora: &request.lora,

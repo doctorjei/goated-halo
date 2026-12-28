@@ -192,6 +192,7 @@ impl<'a> Engine<'a> {
     fn completion<'c>(&'c self, prompt: &'c [u8]) -> Completion<'c> {
         Completion {
             prompt,
+            tokens: &[],
             sampling: Sampling::Own(&self.sampling),
             stops: &[],
             lora: &[],
