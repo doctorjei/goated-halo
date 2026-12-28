@@ -1,5 +1,5 @@
-// SliceRows: row views of fused tensors, HT4 ones with their own rotation;
-// HasEncodedWeights.
+// SliceRows: row views of fused tensors, encoded ones with their own
+// rotation; HasEncodedWeights.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -10,7 +10,8 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
-#include "src/runtime/quant/ht4_store.hpp"
+#include "src/runtime/quant/format_ids.hpp"
+#include "src/runtime/quant/tensor_format.hpp"
 
 namespace q = gufo::models::qwen4exp;
 using gufo::core::GgmlType;
@@ -47,41 +48,27 @@ std::vector<std::uint16_t> RandomHalves(std::size_t n, std::mt19937& rng) {
   return v;
 }
 
-/// Rows of `t` decoded with its own state.
-std::vector<float> Decode(const q::TensorRef& t) {
-  const auto& s = *static_cast<const q::EncodedDense*>(t.format_state);
-  std::vector<float> out(t.cols * t.rows);
-  std::string error;
-  if (s.su.cols != t.cols || s.sv.cols != t.rows ||
-      !gufo::quant::DecodeHt4(t.data, t.cols, t.rows,
-                              static_cast<const std::uint16_t*>(s.su.data),
-                              static_cast<const std::uint16_t*>(s.sv.data),
-                              out.data(), &error, 1)) {
-    std::fprintf(stderr, "decode failed: %s\n", error.c_str());
-    return {};
-  }
-  return out;
-}
-
-void TestHt4() {
+void TestEncoded() {
   std::mt19937 rng(1234);
-  // Any bytes are valid trellis codes.
-  std::vector<std::uint8_t> payload(kRows * kCols / 2);
-  for (auto& b : payload)
-    b = static_cast<std::uint8_t>(rng());
   const auto su = RandomHalves(kCols, rng);
   const auto sv = RandomHalves(kRows, rng);
+  // An EXL3-5b projection kept in place: SliceRows reads only its format id.
+  static const gufo::quant::TensorFormat kFormat{.id = gufo::quant::kExl3b5,
+                                                 .name = "EXL3-5b"};
+  auto stored = std::make_shared<gufo::quant::FormattedTensor>();
+  stored->format = &kFormat;
+  stored->cols = kCols;
+  stored->rows = kRows;
   std::deque<q::EncodedDense> states;
-  const q::EncodedDense& whole_state =
-      states.emplace_back(q::EncodedDense{.su = Vector(su), .sv = Vector(sv)});
-  const q::TensorRef whole{.data = payload.data(),
-                           .type = GgmlType::kHT4,
+  const q::EncodedDense& whole_state = states.emplace_back(q::EncodedDense{
+      .format = gufo::quant::kExl3b5, .su = Vector(su), .sv = Vector(sv)});
+  const q::TensorRef whole{.type = GgmlType::kQ8_0,
                            .cols = kCols,
                            .rows = kRows,
-                           .file_offset = 4096,
-                           .format_state = &whole_state};
-  const auto all = Decode(whole);
-  Check(all.size() == kCols * kRows, "whole tensor decodes");
+                           .shard = q::kHostShard,
+                           .format_state = &whole_state,
+                           .converted = stored};
+  Check(q::IsEncodedDense(whole), "the projection is encoded");
 
   const q::TensorRef head = q::SliceRows(whole, 0, 128, &states);
   const q::TensorRef tail = q::SliceRows(whole, 128, 256, &states);
@@ -89,41 +76,18 @@ void TestHt4() {
   Check(head.format_state != whole.format_state &&
             tail.format_state != whole.format_state &&
             head.format_state != tail.format_state,
-        "each HT4 slice has its own state");
-  Check(tail.data == payload.data() + 128 * kCols / 2 &&
-            tail.file_offset == 4096 + 128 * kCols / 2 && tail.rows == 256,
+        "each encoded slice has its own state");
+  Check(head.converted == stored && tail.converted == stored &&
+            head.converted_row == 0 && tail.converted_row == 128 &&
+            tail.rows == 256,
         "tail views its own rows");
   const auto& ts = *static_cast<const q::EncodedDense*>(tail.format_state);
+  Check(ts.format == gufo::quant::kExl3b5, "the slice keeps its format");
   Check(ts.su.data == su.data() && ts.su.cols == kCols, "su is shared");
   Check(ts.sv.data == sv.data() + 128 && ts.sv.cols == 256,
         "sv covers the slice's rows");
   Check(states.size() == 3 && &states.front() == &whole_state,
         "states keep their addresses");
-
-  const auto head_rows = Decode(head);
-  const auto tail_rows = Decode(tail);
-  Check(head_rows.size() == 128 * kCols &&
-            std::memcmp(head_rows.data(), all.data(),
-                        head_rows.size() * sizeof(float)) == 0,
-        "head decodes as the whole tensor's first rows");
-  Check(tail_rows.size() == 256 * kCols &&
-            std::memcmp(tail_rows.data(), all.data() + 128 * kCols,
-                        tail_rows.size() * sizeof(float)) == 0,
-        "tail decodes as the whole tensor's last rows");
-
-  // The tail bound on its own (as a separate tensor with its own vectors).
-  const std::vector<std::uint16_t> sv_tail(sv.begin() + 128, sv.end());
-  const q::EncodedDense apart_state{.su = Vector(su), .sv = Vector(sv_tail)};
-  const q::TensorRef apart{.data = payload.data() + 128 * kCols / 2,
-                           .type = GgmlType::kHT4,
-                           .cols = kCols,
-                           .rows = 256,
-                           .format_state = &apart_state};
-  const auto apart_rows = Decode(apart);
-  Check(apart_rows.size() == tail_rows.size() &&
-            std::memcmp(apart_rows.data(), tail_rows.data(),
-                        tail_rows.size() * sizeof(float)) == 0,
-        "tail decodes as the same rows bound apart");
 
   Check(q::SliceRows(whole, 64, 128, &states).empty(),
         "a slice splitting a band is refused");
@@ -132,7 +96,7 @@ void TestHt4() {
   Check(q::SliceRows(whole, 256, 256, &states).empty(),
         "a slice past the rows is refused");
   Check(q::SliceRows(whole, 0, 128, nullptr).empty(),
-        "an HT4 slice needs somewhere to keep its state");
+        "an encoded slice needs somewhere to keep its state");
 }
 
 void TestOtherFormats() {
@@ -173,7 +137,7 @@ void TestHasEncodedWeights() {
 }  // namespace
 
 int main() {
-  TestHt4();
+  TestEncoded();
   TestOtherFormats();
   TestHasEncodedWeights();
   if (failures != 0) {

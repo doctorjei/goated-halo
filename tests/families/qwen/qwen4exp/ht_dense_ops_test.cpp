@@ -1,5 +1,5 @@
-// HT4 projections on the GPU (rocm/ht_dense.hpp) against the CPU decoder
-// (src/runtime/quant/ht4_store.hpp) on random payloads: the matrix-vector
+// EXL3-5b projections on the GPU (rocm/ht_dense.hpp) against the CPU decoder
+// (gufo_exl3_decode, exl3_format.hpp) on random payloads: the matrix-vector
 // kernels at 1..8 token rows, split and unsplit inputs, grouped launches,
 // verify batches bit for bit equal to single tokens (each row in every slot),
 // the folded f16 decode of wide passes, and a corrupted payload as a negative
@@ -29,9 +29,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/ht_dense.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
-#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/runtime/quant/format_ids.hpp"
-#include "src/runtime/quant/ht4_store.hpp"
 
 namespace rocm = gufo::models::qwen4exp::rocm;
 
@@ -80,7 +78,43 @@ float FromHalf(std::uint16_t b) {
   return static_cast<float>(h);
 }
 
-// A random ht matrix with its CPU-decoded weights and device copies.
+// `count` f16 values (whole 32-value blocks) as GGUF Q8_0 blocks of 34 bytes,
+// rounded as the GPU's wide-pass Q8_0 decode rounds (HtDecodeRotatedQ8):
+// d = amax / 127 in f32, stored as f16; q = 127 x / amax rounded to the
+// nearest integer, halves away from zero, decided exactly (lround(x * (1 /
+// d)) can miss an exact tie by the rounding of 1 / d).
+void QuantizeHalfToQ8_0(const std::uint16_t* f16, std::size_t count,
+                        std::uint8_t* out) {
+  for (std::size_t b = 0; b < count / 32; ++b) {
+    float x[32];
+    float amax = 0.0F;
+    for (int j = 0; j < 32; ++j) {
+      x[j] = FromHalf(f16[b * 32 + j]);
+      amax = std::max(amax, std::fabs(x[j]));
+    }
+    const float d = amax / 127.0F;
+    const float inverse = d != 0.0F ? 1.0F / d : 0.0F;
+    const std::uint16_t bits = HalfBits(d);
+    std::uint8_t* block = out + b * 34;
+    std::memcpy(block, &bits, 2);
+    for (int j = 0; j < 32; ++j) {
+      // x * (1 / d) rounds to within one code; the correction decides halves
+      // exactly (127 x and k * amax are exact in f32 for f16 values and
+      // |k| <= 127).
+      long k = std::lround(x[j] * inverse);
+      const float t = x[j] * 127.0F;
+      const float twice = 2.0F * (t - static_cast<float>(k) * amax);
+      if (twice > amax || (twice == amax && t > 0.0F))
+        ++k;
+      else if (twice < -amax || (twice == -amax && t < 0.0F))
+        --k;
+      const auto q = static_cast<std::int8_t>(k);
+      std::memcpy(block + 2 + j, &q, 1);
+    }
+  }
+}
+
+// A random EXL3-5b matrix with its CPU-decoded weights and device copies.
 struct Mat {
   int rows;
   int cols;
@@ -91,17 +125,14 @@ struct Mat {
   std::uint8_t* d_codes{nullptr};
   float* d_su{nullptr};
   float* d_sv{nullptr};
-  unsigned bits{4};
-  [[nodiscard]] std::uint32_t Format() const {
-    return bits == 5 ? gufo::quant::kExl3b5
-                     : static_cast<std::uint32_t>(gufo::core::GgmlType::kHT4);
-  }
+  static constexpr unsigned bits = 5;
+  [[nodiscard]] static std::uint32_t Format() { return gufo::quant::kExl3b5; }
 };
 
 Mat MakeMat(int rows, int cols, std::mt19937& rng, bool corrupt = false,
-            bool cpu_decode = true, unsigned bits = 4) {
+            bool cpu_decode = true) {
+  constexpr unsigned bits = Mat::bits;
   Mat m{rows, cols, {}, {}};
-  m.bits = bits;
   m.codes.resize(static_cast<std::size_t>(rows) * cols * bits / 8);
   for (auto& b : m.codes)
     b = static_cast<std::uint8_t>(rng());
@@ -120,22 +151,18 @@ Mat MakeMat(int rows, int cols, std::mt19937& rng, bool corrupt = false,
   }
   m.su = su;
   m.sv = sv;
-  std::string err;
   if (cpu_decode) {
     m.w.resize(static_cast<std::size_t>(rows) * cols);
   }
   if (cpu_decode &&
-      !(bits == 4
-            ? gufo::quant::DecodeHt4(m.codes.data(), cols, rows, su.data(),
-                                     sv.data(), m.w.data(), &err)
-            : gufo_exl3_decode({.bits = static_cast<std::size_t>(bits),
-                                .rows = static_cast<std::size_t>(rows),
-                                .cols = static_cast<std::size_t>(cols)},
-                               m.codes.data(),
-                               reinterpret_cast<const std::uint8_t*>(su.data()),
-                               reinterpret_cast<const std::uint8_t*>(sv.data()),
-                               m.w.data()) == GUFO_TENSOR_CODEC_OK)) {
-    std::printf("CPU decode failed: %s\n", err.c_str());
+      gufo_exl3_decode({.bits = bits,
+                        .rows = static_cast<std::size_t>(rows),
+                        .cols = static_cast<std::size_t>(cols)},
+                       m.codes.data(),
+                       reinterpret_cast<const std::uint8_t*>(su.data()),
+                       reinterpret_cast<const std::uint8_t*>(sv.data()),
+                       m.w.data()) != GUFO_TENSOR_CODEC_OK) {
+    std::printf("CPU decode failed\n");
     std::exit(2);
   }
   if (corrupt) {
@@ -143,14 +170,15 @@ Mat MakeMat(int rows, int cols, std::mt19937& rng, bool corrupt = false,
          i < m.codes.size() / 3 + 4096 && i < m.codes.size(); ++i)
       m.codes[i] ^= 0x5A;
   }
-  if (bits == 5) {
+  {
     // As a file stores them; the kernels read them by band.
     const auto stored = m.codes;
     const int half = rows / 256 * 128;
     for (const auto& [first, n] : {std::pair{0, half}, {half, rows - half}})
-      rocm::HtArrangeRows(
-          m.Format(), stored.data(), cols, rows, first, n,
-          m.codes.data() + std::size_t(first) * cols * bits / 8);
+      if (n > 0)
+        rocm::HtArrangeRows(
+            m.Format(), stored.data(), cols, rows, first, n,
+            m.codes.data() + std::size_t(first) * cols * bits / 8);
   }
   m.d_codes = Up(m.codes);
   m.d_su = Up(suf);
@@ -474,7 +502,7 @@ constexpr double kQ8RouteGate = 3e-2;
 constexpr int kWidths[] = {33, 200, 1088};
 
 // The Q8_0 decode of `parts` (stacked) against the host's Q8_0 rounding of
-// their f16 decode (gufo::quant::QuantizeHalfToQ8_0): every code and scale
+// their f16 decode (QuantizeHalfToQ8_0): every code and scale
 // must be equal.
 void Q8DecodeCase(const std::vector<Mat*>& parts, const char* role) {
   const int cols = parts[0]->cols;
@@ -489,7 +517,7 @@ void Q8DecodeCase(const std::vector<Mat*>& parts, const char* role) {
   const std::size_t bytes = rocm::HtQ8Bytes(rows, cols);
   const auto got = Down(static_cast<const std::uint8_t*>(q), bytes + kTail);
   std::vector<std::uint8_t> ref(bytes);
-  gufo::quant::QuantizeHalfToQ8_0(half.data(), half.size(), ref.data());
+  QuantizeHalfToQ8_0(half.data(), half.size(), ref.data());
   std::size_t scales_off = 0;
   std::size_t codes_off = 0;
   bool within = true;
@@ -557,7 +585,7 @@ void Q8DecodeCase(const std::vector<Mat*>& parts, const char* role) {
   (void)hipFree(q);
 }
 
-// A dense projection of HT4 `part_rows` (stacked), every width of kWidths.
+// A dense projection of encoded `part_rows` (stacked), every width of kWidths.
 void DenseRouteCase(const std::vector<int>& part_rows, int cols,
                     std::mt19937& rng, const char* role) {
   std::vector<Mat> mats;
@@ -632,7 +660,7 @@ void MixedQ8StackCase(int encoded_rows, const std::vector<int>& plain_rows,
     for (auto& v : h)
       v = HalfBits(nd(rng));
     std::vector<std::uint8_t> q(rocm::HtQ8Bytes(r, cols));
-    gufo::quant::QuantizeHalfToQ8_0(h.data(), h.size(), q.data());
+    QuantizeHalfToQ8_0(h.data(), h.size(), q.data());
     // The Q8_0 part's own values, d * q, which its f16 GEMM reads.
     for (std::size_t b = 0; b < h.size() / 32; ++b) {
       std::uint16_t d = 0;
@@ -874,7 +902,7 @@ void Exl3Cases(std::mt19937& rng, Scratch& s) {
                                    {512, 2048},
                                    {2048, 512},
                                    {2048, 4096}}) {
-    Mat m = MakeMat(rows, cols, rng, false, true, 5);
+    Mat m = MakeMat(rows, cols, rng);
     const auto x = RandomRows(8, cols, rng);
     float* dx = Up(x);
     const auto batch = Run({&m}, dx, 8, s)[0];
@@ -906,7 +934,7 @@ void Exl3Cases(std::mt19937& rng, Scratch& s) {
     }
     Check(err / peak < 1e-3, "EXL3 f16 decode matches the CPU", err / peak);
     std::vector<std::uint8_t> want(q.size());
-    gufo::quant::QuantizeHalfToQ8_0(h.data(), n, want.data());
+    QuantizeHalfToQ8_0(h.data(), n, want.data());
     Check(q == want, "EXL3 Q8_0 decode is its f16 decode, quantized");
     (void)hipFree(f16);
     (void)hipFree(q8);
@@ -1065,12 +1093,10 @@ int main() {
               std::equal(b16.begin(), b16.end(), s16.begin() + na),
           "stacked f16 decode equals each part decoded alone bit for bit");
     std::vector<std::uint16_t> cpu(na + nb);
-    std::string err;
-    const bool ran =
-        gufo::quant::DecodeHt4ToF16(a.codes.data(), 2048, 256, a.su.data(),
-                                    a.sv.data(), cpu.data(), &err) &&
-        gufo::quant::DecodeHt4ToF16(b.codes.data(), 2048, 128, b.su.data(),
-                                    b.sv.data(), cpu.data() + na, &err);
+    for (std::size_t i = 0; i < na; ++i)
+      cpu[i] = HalfBits(a.w[i]);
+    for (std::size_t i = 0; i < nb; ++i)
+      cpu[na + i] = HalfBits(b.w[i]);
     double peak = 0.0;
     double gap = 0.0;
     for (std::size_t i = 0; i < cpu.size(); ++i) {
@@ -1080,8 +1106,8 @@ int main() {
     }
     // One f16 rounding each side of the f32 decode: within 1e-3 of the
     // largest weight, as the folded decode above.
-    Check(ran && gap / peak < 1e-3,
-          "stacked f16 decode matches the CPU f16 decode", gap / peak);
+    Check(gap / peak < 1e-3, "stacked f16 decode matches the CPU f16 decode",
+          gap / peak);
     (void)hipFree(stacked);
     (void)hipFree(alone_a);
     (void)hipFree(alone_b);

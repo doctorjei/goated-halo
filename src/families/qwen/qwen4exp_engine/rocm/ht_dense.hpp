@@ -2,8 +2,8 @@
 #define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_HT_DENSE_HPP_
 
 // Projections of trellis-coded weights (the formats listed in
-// projection_formats.hip.hpp: HT4, src/runtime/quant/ht4_store.hpp, and EXL3),
-// read in place: W = diag(sv) Hn M Hn diag(su), with M the coded numbers.
+// projection_formats.hip.hpp: EXL3), read in place: W = diag(sv) Hn M Hn
+// diag(su), with M the coded numbers.
 //
 // Decode and verify passes (up to 8 token rows a launch) take HtDenseGroup:
 // one launch for up to four matrices that read the same input, the input
@@ -89,8 +89,9 @@ inline constexpr std::size_t HtQ8Bytes(std::size_t rows, std::size_t cols) {
 }
 /// The f16 values HtDecodeRotatedF16 computes, as row-major Q8_0 blocks
 /// (cols / 32 a row, rows packed) in the layout of an uploaded Q8_0 tensor,
-/// rounded exactly as gufo::quant::QuantizeHalfToQ8_0 rounds (f16 subnormals
-/// included). One workgroup per 128 x 128 block.
+/// rounded as the host's reference in ht_dense_ops_test rounds: d = amax /
+/// 127, stored as f16; q = 127 x / amax, halves away from zero, decided
+/// exactly (f16 subnormals included). One workgroup per 128 x 128 block.
 bool HtDecodeRotatedQ8(const std::uint8_t* codes, const float* su,
                        const float* sv, int rows, int cols, void* out,
                        hipStream_t stream, std::uint32_t format);

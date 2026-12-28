@@ -13,8 +13,8 @@ namespace gufo::quant {
 // of EXL3's `trellis`: tiles of 16 inputs x 16 outputs of 32 bytes per bit,
 // all output tiles of an input tile together. Its input and output signs
 // (rotation_metadata.hpp) are `suh` and `svh`, whose magnitudes scale the
-// weights. Tiles are coded as the ht store's (ht4_store.hpp), but value i
-// has the place Exl3PlaceOf(i) in its tile.
+// weights. Tiles are coded as the ht store of the public hgn-spec v1.1.0
+// (STORAGE.md), but value i has the place Exl3PlaceOf(i) in its tile.
 //
 // EXL3-5b (5 bits per value) has a decoder.
 

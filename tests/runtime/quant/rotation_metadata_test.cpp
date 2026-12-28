@@ -108,7 +108,7 @@ void TestNoKeys() {
 }
 
 void TestGood() {
-  // +1, -1, and a scaled sign (-0.0195, as HT4 output vectors carry).
+  // +1, -1, and a scaled sign (-0.0195, as EXL3 output vectors carry).
   for (const std::uint16_t sign :
        {std::uint16_t{0x3C00}, std::uint16_t{0xBC00}, std::uint16_t{0xA4FF}}) {
     Spec s;

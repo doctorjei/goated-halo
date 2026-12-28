@@ -2,7 +2,6 @@
 #define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_PROJECTION_FORMATS_HIP_HPP_
 
 #include "src/families/qwen/qwen4exp_engine/rocm/exl3_projection_format.hip.hpp"
-#include "src/families/qwen/qwen4exp_engine/rocm/ht4_projection_format.hip.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -45,7 +44,7 @@ namespace gufo::models::qwen4exp::rocm {
 template<class... Formats>
 struct ProjectionFormatList {};
 
-using ProjectionFormats = ProjectionFormatList<Ht4, Exl3<quant::kExl3b5>>;
+using ProjectionFormats = ProjectionFormatList<Exl3<quant::kExl3b5>>;
 
 /// Calls fn.operator()<Format>() for the listed format of type `type`. False
 /// when the list has none.

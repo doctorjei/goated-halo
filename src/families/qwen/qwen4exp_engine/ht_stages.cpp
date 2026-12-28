@@ -81,37 +81,34 @@ Tensor UploadHtDense(const TensorRef& t, UploadContext& upload) {
   void* data = nullptr;
   void* su = nullptr;
   void* sv = nullptr;
+  if (t.converted == nullptr) {
+    upload.Fail("encoded projection " + std::string(t.name) +
+                " is not in a registered format");
+    return {};
+  }
   const std::size_t bytes =
-      t.converted ? quant::TensorFormatBytes(*t.converted->format,
-                                             t.rows * t.cols, t.cols)
-                  : t.SizeBytes();
+      quant::TensorFormatBytes(*t.converted->format, t.rows * t.cols, t.cols);
   if (!upload.Allocate(&data, bytes) ||
       !upload.Allocate(&su, t.cols * sizeof(float)) ||
       !upload.Allocate(&sv, t.rows * sizeof(float))) {
-    upload.Fail("HT4 allocation failed");
+    upload.Fail("encoded projection allocation failed");
     return {};
   }
   if (upload.Measuring())
     return {};
-  bool copied = false;
-  if (t.converted != nullptr) {
-    // A registered format comes as a tensor its provider would convert.
-    std::vector<std::uint8_t> tiles(bytes);
-    if (!rocm::HtArrangeRows(s.format, t.converted->data.data(), t.cols,
-                             t.converted->rows, t.converted_row, t.rows,
-                             tiles.data())) {
-      upload.Fail("no projection kernels for the format of " +
-                  std::string(t.name));
-      return {};
-    }
-    copied = hipMemcpy(data, tiles.data(), bytes, hipMemcpyHostToDevice) ==
-             hipSuccess;
-  } else {
-    copied = upload.CopyFromRegion(t.shard, t.file_offset, bytes, data) &&
-             upload.Finish();
+  // A registered format comes as a tensor its provider would convert.
+  std::vector<std::uint8_t> tiles(bytes);
+  if (!rocm::HtArrangeRows(s.format, t.converted->data.data(), t.cols,
+                           t.converted->rows, t.converted_row, t.rows,
+                           tiles.data())) {
+    upload.Fail("no projection kernels for the format of " +
+                std::string(t.name));
+    return {};
   }
+  const bool copied =
+      hipMemcpy(data, tiles.data(), bytes, hipMemcpyHostToDevice) == hipSuccess;
   if (!copied || !UploadVector(s.su, su) || !UploadVector(s.sv, sv)) {
-    upload.Fail("HT4 upload failed for " + std::string(t.name));
+    upload.Fail("encoded projection upload failed for " + std::string(t.name));
     return {};
   }
   s.su_device = static_cast<const float*>(su);
@@ -234,7 +231,7 @@ const void* HtProjections::Q8Rows(const StageContext& ctx,
       slot == DenseSlot::kMixerInput ? stack_q8_ : w16_);
   if (base == nullptr || !HasQ8Rows(parts, slot)) {
     if (ctx.error != nullptr)
-      *ctx.error = "HT4 Q8_0 rows do not fit their scratch";
+      *ctx.error = "encoded projection Q8_0 rows do not fit their scratch";
     return nullptr;
   }
   const std::uint32_t cols = parts[0].cols();
@@ -254,7 +251,7 @@ const void* HtProjections::Q8Rows(const StageContext& ctx,
                    static_cast<int>(t.rows()), static_cast<int>(cols),
                    base + offset, ctx.stream, State(t).format)) {
       if (ctx.error != nullptr)
-        *ctx.error = "HT4 decode to Q8_0 rows failed";
+        *ctx.error = "encoded projection decode to Q8_0 rows failed";
       return nullptr;
     }
     offset += rocm::HtQ8Bytes(t.rows(), cols);
@@ -262,7 +259,7 @@ const void* HtProjections::Q8Rows(const StageContext& ctx,
   // The region last held a larger matrix, or Wide's f16 rows.
   if (hipMemsetAsync(base + offset, 0, kQ8Tail, ctx.stream) != hipSuccess) {
     if (ctx.error != nullptr)
-      *ctx.error = "HT4 Q8_0 rows: clearing the tail failed";
+      *ctx.error = "encoded projection Q8_0 rows: clearing the tail failed";
     return nullptr;
   }
   return base;
@@ -273,7 +270,7 @@ bool HtProjections::Run(const StageContext& ctx,
                         const LinearInput& in) const {
   if (in.ids != nullptr || in.slots != 1 || counter_words_ == nullptr) {
     if (ctx.error != nullptr)
-      *ctx.error = "HT4 projections are dense and need their scratch";
+      *ctx.error = "encoded projections are dense and need their scratch";
     return false;
   }
   bool wide = in.rows >= kWideRows && x16_elems_ >= jobs[0].w.cols();
@@ -281,7 +278,7 @@ bool HtProjections::Run(const StageContext& ctx,
     wide = wide && std::size_t{j.w.rows()} * j.w.cols() <= w16_elems_;
   if (!wide && in.x == nullptr) {
     if (ctx.error != nullptr)
-      *ctx.error = "HT4 projection without F32 rows on the kernels";
+      *ctx.error = "encoded projection without F32 rows on the kernels";
     return false;
   }
   return wide ? Wide(ctx, jobs, in) : Narrow(ctx, jobs, in);
@@ -306,7 +303,7 @@ bool HtProjections::Narrow(const StageContext& ctx,
         const LinearJob& j = jobs[j0 + i];
         if (j.w.cols() != cols) {
           if (ctx.error != nullptr)
-            *ctx.error = "HT4 group with mixed input widths";
+            *ctx.error = "encoded projection group with mixed input widths";
           return false;
         }
         g.m[g.count++] =
@@ -328,7 +325,7 @@ bool HtProjections::Narrow(const StageContext& ctx,
       g.counter_capacity = counters_;
       if (!rocm::HtDenseGroup(g, ctx.stream)) {
         if (ctx.error != nullptr)
-          *ctx.error = "HT4 matrix-vector launch failed";
+          *ctx.error = "encoded projection matrix-vector launch failed";
         return false;
       }
     }
@@ -376,7 +373,7 @@ bool HtProjections::Wide(const StageContext& ctx,
             State(j.w).sv_device, static_cast<int>(j.w.rows()),
             static_cast<int>(cols), w16_, static_cast<int>(cols), ctx.stream,
             State(j.w).format))
-      return fail("HT4 decode for a wide pass failed");
+      return fail("encoded projection decode for a wide pass failed");
     for (std::uint32_t r0 = 0; r0 < in.rows; r0 += piece) {
       const std::uint32_t rows = std::min(piece, in.rows - r0);
       if (!once)
@@ -390,7 +387,7 @@ bool HtProjections::Wide(const StageContext& ctx,
               : rocm::UnquantizedF16Gemm(w16_, x, out, rows, j.w.rows(), cols,
                                          ctx.stream);
       if (!ok)
-        return fail("HT4 wide GEMM refused");
+        return fail("encoded projection wide GEMM refused");
     }
   }
   return true;

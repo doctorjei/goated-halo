@@ -83,8 +83,8 @@ struct Uploader {
   std::uint64_t managed{0};
   /// Uploads the tensors with format_state; null for a GGUF upload.
   qx::WeightSource* source{nullptr};
-  /// Widest K among the dense HT4 tensors; null while measuring.
-  std::size_t* max_ht4_cols{nullptr};
+  /// Widest K among the dense encoded tensors; null while measuring.
+  std::size_t* max_encoded_cols{nullptr};
   /// Bytes the measuring walk requested: the whole upload.
   std::uint64_t measured{0};
   /// Mapped GGUF regions indexed by `shard_base + t.shard`.
@@ -223,8 +223,8 @@ struct Uploader {
     // (Q8_0 GEMVs, WMMA experts, tiled projections) declines kI32.
     DeviceTensor device = FromTensor(d);
     device.type = core::GgmlType::kI32;
-    if (max_ht4_cols != nullptr && IsEncodedDense(t) && t.experts == 1)
-      *max_ht4_cols = std::max<std::size_t>(*max_ht4_cols, t.cols);
+    if (max_encoded_cols != nullptr && IsEncodedDense(t) && t.experts == 1)
+      *max_encoded_cols = std::max<std::size_t>(*max_encoded_cols, t.cols);
     return device;
   }
 
@@ -2064,7 +2064,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
               m->bytes_, m->max_half_cols_, m->max_q8_cols_, error_msg};
   up.measured = measured;
   up.source = source;
-  up.max_ht4_cols = &m->max_ht4_cols_;
+  up.max_encoded_cols = &m->max_encoded_cols_;
   up.shards = shards;
   up.partition = split ? partition : nullptr;
   up.config = &m->config_;

@@ -8,7 +8,6 @@
 #include "src/families/qwen/config/hadamard_metadata.hpp"
 #include "src/runtime/quant/exl3_format.hpp"
 #include "src/runtime/quant/goat_format.hpp"
-#include "src/runtime/quant/ht4_store.hpp"
 #include "src/runtime/quant/i4r_rotation.hpp"
 #include "src/runtime/quant/k_quant_formats.hpp"
 #include "src/runtime/quant/nvfp4_format.hpp"
@@ -52,8 +51,6 @@ struct Format {
       return {256, 176};
     case GgmlType::kQ6_K:
       return {256, 210};
-    case GgmlType::kHT4:
-      return {128, 64};
     default:
       return {0, 0};
   }
@@ -84,8 +81,6 @@ struct Binder {
   bool mtp_block{false};
   /// Where encoded tensors kept in place keep their state (null: refused).
   std::deque<EncodedDense>* encoded{nullptr};
-  /// Where HT4 tensors are decoded to f16 (null: refused).
-  std::deque<std::vector<std::uint16_t>>* host{nullptr};
 
   /// The file's rotation records, read on first use (null: refused).
   std::optional<quant::RotationRecords> rotations{};
@@ -166,70 +161,6 @@ struct Binder {
     if (!ok || encoded == nullptr)
       return nullptr;
     return &encoded->emplace_back(r);
-  }
-
-  /// An HT4 tensor decoded on the host, for roles that do not run
-  /// it in place: f16 rows, or f32 where the role takes no f16.
-  TensorRef DecodeAtLoad(const core::GgufTensorInfo& info,
-                         const std::string& name, std::uint64_t cols,
-                         std::uint64_t rows, std::uint64_t experts,
-                         std::initializer_list<GgmlType> types) {
-    TensorRef t;
-    const std::string store(core::ToString(info.type));
-    // F16 where the role takes it, else F32 (the HC inject weights).
-    bool f16 = false;
-    bool f32 = false;
-    for (auto type : types) {
-      f16 = f16 || type == GgmlType::kF16;
-      f32 = f32 || type == GgmlType::kF32;
-    }
-    if ((!f16 && !f32) || experts != 1 || host == nullptr) {
-      Fail("tensor " + name + " is " + store +
-           ", which this role does not take");
-      return t;
-    }
-    // Two 16-bit words per F32 value; the allocation is aligned for float.
-    std::vector<std::uint16_t> out(cols * rows * (f16 ? 1 : 2));
-    auto* out32 = reinterpret_cast<float*>(out.data());
-    std::string why;
-    bool decoded = false;
-    if (info.type == GgmlType::kHT4) {
-      const auto* rotation = Rotation128(name, "HT4");
-      if (rotation == nullptr)
-        return t;
-      const auto* su = reader.FindTensor(rotation->input.signs);
-      const auto* sv = reader.FindTensor(rotation->output.signs);
-      const auto vector_ok = [](const core::GgufTensorInfo* v,
-                                std::uint64_t n) {
-        return v != nullptr && v->type == GgmlType::kF16 &&
-               v->dimensions.size() == 1 && v->dimensions[0] == n;
-      };
-      if (!vector_ok(su, cols) || !vector_ok(sv, rows)) {
-        Fail("HT4 tensor " + name + " needs f16 " + rotation->input.signs +
-             " [" + std::to_string(cols) + "] and " + rotation->output.signs +
-             " [" + std::to_string(rows) + "]");
-        return t;
-      }
-      const auto* su16 = static_cast<const std::uint16_t*>(su->data);
-      const auto* sv16 = static_cast<const std::uint16_t*>(sv->data);
-      decoded = f16 ? quant::DecodeHt4ToF16(info.data, cols, rows, su16, sv16,
-                                            out.data(), &why)
-                    : quant::DecodeHt4(info.data, cols, rows, su16, sv16, out32,
-                                       &why);
-    }
-    if (!decoded) {
-      Fail("tensor " + name + " (" + store + "): " + why);
-      return t;
-    }
-    host->push_back(std::move(out));
-    t.data = host->back().data();
-    t.type = f16 ? GgmlType::kF16 : GgmlType::kF32;
-    t.cols = cols;
-    t.rows = rows;
-    t.experts = 1;
-    t.name = info.name;
-    t.shard = kHostShard;
-    return t;
   }
 
   /// Marks experts in registered formats that kernels could run as stored: gate
@@ -326,16 +257,12 @@ struct Binder {
       Fail(format_error);
       return t;
     }
-    // Only HT4 runs rotated; any other rotated tensor would load as its
-    // rotated values.
-    if (info->type != GgmlType::kHT4 && Rotation(name) != nullptr) {
+    // Built-in types run unrotated; a rotated one would load as its rotated
+    // values.
+    if (Rotation(name) != nullptr) {
       FailUnrotated(name, core::ToString(info->type));
       return t;
     }
-    // HT4 stays in place where the role runs it (a stage-run projection);
-    // elsewhere it is decoded here.
-    if (info->type == GgmlType::kHT4 && !type_ok)
-      return DecodeAtLoad(*info, name, cols, rows, experts, types);
     const Format format = FormatOf(info->type);
     if (!type_ok || format.block == 0 || cols % format.block != 0) {
       std::string message = "tensor " + name + " has unsupported format " +
@@ -374,9 +301,6 @@ struct Binder {
       Fail("tensor " + name + " is truncated");
       return TensorRef{};
     }
-    if (t.type == GgmlType::kHT4)
-      t.format_state = BindDenseState(name, cols, rows, "HT4",
-                                      static_cast<std::uint32_t>(t.type));
     return t;
   }
 
@@ -458,12 +382,8 @@ struct Binder {
     const std::uint64_t hc_dim = c.HcDim();
     const auto dense = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kBF16,
                         GgmlType::kF16, GgmlType::kF32};
-    // Projections the stages run also take HT4 and some registered formats in
-    // place.
-    const auto staged_types = {GgmlType::kQ8_0, GgmlType::kQ5_K,
-                               GgmlType::kBF16, GgmlType::kF16,
-                               GgmlType::kF32,  GgmlType::kHT4};
-    const Accepts staged(staged_types, kProjectionFormats);
+    // Projections the stages run also take some registered formats in place.
+    const Accepts staged(dense, kProjectionFormats);
     // BF16 routed experts (UD-Q8_K_XL ships them in its MTP block) are
     // re-encoded as Q8_0 at upload, in any layer.
     const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
@@ -694,17 +614,16 @@ std::unique_ptr<NgramTable> OpenPleTable(
 }
 
 bool IsEncodedDense(const TensorRef& t) noexcept {
-  return t.type == GgmlType::kHT4 ||
-         (t.format_state != nullptr && t.converted &&
-          Lists(kProjectionFormats, t.converted->format->id));
+  return t.format_state != nullptr && t.converted &&
+         Lists(kProjectionFormats, t.converted->format->id);
 }
 
 TensorRef SliceRows(const TensorRef& whole, std::uint64_t row0, std::uint64_t n,
                     std::deque<EncodedDense>* states) {
-  constexpr std::uint64_t kHt4Band = 128;
+  constexpr std::uint64_t kBand = 128;
   const bool ht = IsEncodedDense(whole);
   if (whole.experts != 1 || row0 > whole.rows || n > whole.rows - row0 ||
-      (ht && (row0 % kHt4Band != 0 || n % kHt4Band != 0)))
+      (ht && (row0 % kBand != 0 || n % kBand != 0)))
     return TensorRef{};
   TensorRef t = whole;
   if (whole.converted) {
@@ -768,8 +687,6 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   }
   Binder b{reader, error_msg};
   ModelWeights w;
-  w.host_payloads = std::make_shared<std::deque<std::vector<std::uint16_t>>>();
-  b.host = w.host_payloads.get();
   w.encoded_dense = std::make_shared<std::deque<EncodedDense>>();
   b.encoded = w.encoded_dense.get();
   w.config = *config;
@@ -792,7 +709,7 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
                         GgmlType::kF16, GgmlType::kF32});
   w.output = b.Get("output.weight", c.hidden_size, c.vocab_size, 1,
                    Accepts({GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
-                            GgmlType::kF16, GgmlType::kF32, GgmlType::kHT4},
+                            GgmlType::kF16, GgmlType::kF32},
                            kProjectionFormats),
                    false);
   if (w.output.empty()) {
