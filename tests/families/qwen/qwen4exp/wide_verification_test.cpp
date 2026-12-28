@@ -1508,6 +1508,10 @@ void EncodedPromptChecks(rocm::DeviceModel& model, qfn::NgramTable* ngram) {
       if (!exec->Forward(*session, prompt, 8, rows.data(),
                          Executor::ForwardMode::kPrefill, &error))
         Throw("encoded prompt pass", error);
+      // A failed launch the pass did not check would fail a later one.
+      if (hipDeviceSynchronize() != hipSuccess ||
+          hipGetLastError() != hipSuccess)
+        throw std::runtime_error("encoded prompt pass left a HIP error");
     }
     return logits;
   };
