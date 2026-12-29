@@ -1,5 +1,6 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/ht_dense.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -9,9 +10,13 @@ namespace gufo::models::qwen4exp::rocm {
 
 namespace executor_detail {
 
-/// Bytes of a weight in its stored layout (0 for an unhandled type).
+/// Bytes of a weight in its stored layout (0 for an unhandled type). An
+/// encoded projection (format_state) is sized by its format.
 std::size_t WeightBytes(const DeviceTensor& w) {
   const std::size_t n = std::size_t{w.rows} * w.cols * w.experts;
+  if (w.format_state != nullptr)
+    return HtCodeBytes(static_cast<std::uint32_t>(w.type),
+                       std::size_t{w.rows} * w.experts, w.cols);
   switch (w.type) {
     case GgmlType::kQ8_0:
       return n / 32 * 34;

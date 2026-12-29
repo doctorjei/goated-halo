@@ -63,6 +63,11 @@ bool HtArrangeRows(std::uint32_t format, const std::uint8_t* stored,
                    std::size_t cols, std::size_t matrix_rows,
                    std::size_t first_row, std::size_t rows, std::uint8_t* out);
 
+/// Bytes of a stored matrix of `rows` x `cols` in `format`, or zero for a
+/// format without kernels.
+std::size_t HtCodeBytes(std::uint32_t format, std::size_t rows,
+                        std::size_t cols);
+
 /// Scratch one matrix of `rows` x `cols` needs in a group.
 std::size_t HtDensePartialFloats(int rows, int cols);
 inline std::size_t HtDenseCounters(int rows) {

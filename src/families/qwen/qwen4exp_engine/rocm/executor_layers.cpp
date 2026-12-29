@@ -2355,7 +2355,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // shared expert's gate and up projections ahead beside it. Passes of several
   // rows gain nothing from it with BF16 ones (Qwen4 UD-Q8).
   if (decode_overlap_ && SharedExpertOverlaps(l, n_tokens) &&
-      (n_tokens == 1 || l.shexp_gate.type == GgmlType::kQ8_0))
+      (n_tokens == 1 || l.shexp_gate.type == GgmlType::kQ8_0 ||
+       l.shexp_gate.format_state != nullptr))
     Prefetch(n_tokens, &l.shexp_gate, WeightBytes(l.shexp_gate), &l.shexp_up,
              WeightBytes(l.shexp_up),
              l.shexp_gate.c12 ? kPrefetchBf16Blocks : kPrefetchBlocks);

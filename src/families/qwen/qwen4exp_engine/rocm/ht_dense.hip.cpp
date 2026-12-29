@@ -660,12 +660,30 @@ bool HtDecodeRotatedQ8(const std::uint8_t* codes, const float* su,
          hipGetLastError() == hipSuccess;
 }
 
+namespace {
+
+/// Bytes of a stored row of `cols` weights in format F.
+template<class F>
+constexpr std::size_t RowBytes(std::size_t cols) {
+  return cols / 8 * F::Lane::kWords / 8;
+}
+
+}  // namespace
+
+std::size_t HtCodeBytes(std::uint32_t format, std::size_t rows,
+                        std::size_t cols) {
+  std::size_t bytes = 0;
+  WithProjectionFormat(ProjectionFormats{}, format,
+                       [&]<class F>() { bytes = rows * RowBytes<F>(cols); });
+  return bytes;
+}
+
 bool HtArrangeRows(std::uint32_t format, const std::uint8_t* stored,
                    std::size_t cols, std::size_t matrix_rows,
                    std::size_t first_row, std::size_t rows, std::uint8_t* out) {
   return WithProjectionFormat(ProjectionFormats{}, format, [&]<class F>() {
     if constexpr (std::is_null_pointer_v<decltype(F::kArrange)>) {
-      const std::size_t row_bytes = cols / 8 * F::Lane::kWords / 8;
+      const std::size_t row_bytes = RowBytes<F>(cols);
       std::memcpy(out, stored + first_row * row_bytes, rows * row_bytes);
     } else {
       F::kArrange(stored, cols, matrix_rows, first_row, rows, out);
