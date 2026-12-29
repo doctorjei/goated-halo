@@ -33,7 +33,11 @@ release.overrideAttrs (old:
       else
         acc // { kept = acc.kept ++ [ line ]; })
       { kept = [ ]; check = [ ]; more = false; } lines;
-    installCheckPhase = builtins.concatStringsSep "\n" split.kept;
+    # builtins.split drops string context, so the store paths the phase names
+    # (the device code check) would not be built; an empty substring of the
+    # original carries its context back.
+    context = builtins.substring 0 0 labelled;
+    installCheckPhase = context + builtins.concatStringsSep "\n" split.kept;
   in
   # Fail rather than ship an unchecked version line if upstream rewords it.
   assert labelled != old.installCheckPhase;
@@ -44,6 +48,6 @@ release.overrideAttrs (old:
     inherit installCheckPhase;
     # Empty for tags from before the check.
     passthru = (old.passthru or { }) // {
-      kernelResourceCheck = builtins.concatStringsSep "\n" split.check;
+      kernelResourceCheck = context + builtins.concatStringsSep "\n" split.check;
     };
   })
