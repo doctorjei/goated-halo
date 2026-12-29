@@ -169,14 +169,17 @@ void TestReader() {
                format->sides(*reader, *a) ==
                    std::vector<std::string>{"a.weight.scale"},
            "it names its side tensors");
-    Expect(!gufo::quant::FindTensorFormat(*reader, 201),
-           "a registered format the file does not declare is not found");
+    Expect(gufo::quant::FindTensorFormat(*reader, 201) != nullptr,
+           "a registered format the file does not name is found");
   }
-  for (const std::string_view name : {"", "other"}) {
-    const auto bytes = File(name);
-    Expect(!GgufReader::OpenMemory(bytes.data(), bytes.size(), &error),
-           "the id alone does not select a format");
-  }
+  const auto unnamed = File("");
+  const auto unnamed_reader =
+      GgufReader::OpenMemory(unnamed.data(), unnamed.size(), &error);
+  Expect(unnamed_reader != nullptr,
+         "the id alone selects a registered format: " + error);
+  const auto other = File("other");
+  Expect(!GgufReader::OpenMemory(other.data(), other.size(), &error),
+         "a file naming another format is refused");
 }
 
 void TestSizes() {

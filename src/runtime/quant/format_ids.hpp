@@ -10,7 +10,7 @@ namespace gufo::quant {
 // subcode in the high byte, whose high nibble is the bits per value and whose
 // low nibble is the log2 of the weights per group (0 without groups). A type
 // without a decoder is reserved, and files that use it are refused. A file
-// also declares each type it uses by name (tensor_format.hpp).
+// may also name each type it uses (tensor_format.hpp).
 inline constexpr std::uint32_t kGoatStream = 128;  ///< Goat in slabs.
 inline constexpr std::uint32_t kGoatGroup = 129;   ///< Goat not in slabs.
 inline constexpr std::uint32_t kExl3 = 132;        ///< EXL3, mul1 codebook.
