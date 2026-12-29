@@ -1375,6 +1375,7 @@
         ".github/workflows/devlab-comment.yml",
         ".github/workflows/devlab-windows.yml",
         ".github/workflows/docs-website.yml",
+        ".github/workflows/goated-release.yml",
         ".github/workflows/pr-title.yml",
         ".github/workflows/release-please.yml",
         ".github/workflows/release-summary.yml",
