@@ -1455,7 +1455,8 @@ private:
   /// The shared expert's rows into s_.shexp_out, on stream_.
   /// Whether layer l's shared expert may run on the side stream beside the
   /// routed experts at n_tokens rows: Q8_0 projections, or decode rows of
-  /// 12.25-bit copies (every launch then takes stream_).
+  /// encoded projections or 12.25-bit copies (every launch then takes
+  /// stream_).
   [[nodiscard]] bool SharedExpertOverlaps(const DeviceLayer& l,
                                           std::uint32_t n_tokens) const;
   bool SharedExpertRows(const DeviceLayer& l, const float* x,

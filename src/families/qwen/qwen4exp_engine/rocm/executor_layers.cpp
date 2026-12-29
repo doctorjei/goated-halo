@@ -2477,11 +2477,18 @@ bool Executor::SharedExpertOverlaps(const DeviceLayer& l,
       l.shexp_up.type == GgmlType::kQ8_0 &&
       l.shexp_down.type == GgmlType::kQ8_0)
     return true;
+  if (LoraAt(l, kLoraSharedDown) || HasSharedInputLora(l))
+    return false;
+  // Decode rows of encoded projections take their stage's matrix-vector
+  // kernels on stream_, in the stage's own scratch.
+  if (l.shexp_gate.format_state != nullptr &&
+      l.shexp_up.format_state != nullptr &&
+      l.shexp_down.format_state != nullptr)
+    return !MatrixRows(n_tokens);
   // Decode rows of 12.25-bit copies take SmallGemmC12 (or its SmallGemm
-  // fallback) on stream_, never a BLAS handle, and no adapter.
+  // fallback) on stream_, never a BLAS handle.
   if (l.shexp_gate.c12 == nullptr || l.shexp_up.c12 == nullptr ||
-      l.shexp_down.c12 == nullptr || LoraAt(l, kLoraSharedDown) ||
-      HasSharedInputLora(l))
+      l.shexp_down.c12 == nullptr)
     return false;
   if (!MatrixRows(n_tokens))
     return true;
