@@ -108,12 +108,6 @@
         "session state, counted by Dflash2::StateBytes"
       ]
     },
-    "i4r_stages.cpp": {
-      "UploadI4rExperts": [
-        1,
-        "freed before the function returns"
-      ]
-    },
     "i4r_streaming.cpp": {
       "Create": [
         2,
