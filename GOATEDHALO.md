@@ -31,8 +31,9 @@ Q8_0 MTP head unless noted; times are first token unless noted.
 | Expert kernels: verify-batch members staged together | decode −0.7 % with MTP | yes |
 | Expert kernels: prompt down outputs written as coalesced f16 rows | −3.0 to −3.4 % ms per token on deep cached turns, 65K–128K (Qwen4 35B-A3B I4R128) | no |
 | Expert kernels: MoE epilogue left to the next combine (rotated f16 slot rows) | −0.6 to −1.6 % ms per token on prompt passes (Qwen4 35B-A3B I4R128, 58–74K) | no |
+| Decode kernels for EXL3 dense weights and Goat experts read larger runs and split less | Goated-Qw4-35B −8.5 % ms per token, Goated Flash-Next 0.3 −4.0 % (giraffe, DFlash2, 32 conversations after a cached 50K prompt, 2026-12-30); −13.1 % and −8.0 % on a power-limited laptop | no: dense sums run in another order |
 
-The expert kernel rows were measured on I4R128 experts, the format these
+The "Expert kernels" rows were measured on I4R128 experts, the format these
 kernels ran before Goat.
 
 ### Additions
