@@ -1,43 +1,31 @@
 // Matrix-vector products for trellis-coded weights, read in place (see
 // ht_dense.hpp). The kernels are templates over a format, which says how a
-// tile's bits and values are laid out (projection_formats.hip.hpp). The notes
-// below give the numbers of HT4, the 4-bit format they were written for
-// (since removed); EXL3's places are in exl3_projection_format.hip.hpp.
+// tile's bits and values are laid out (projection_formats.hip.hpp). Tiles of 16
+// x 16 values are ordered band (128 rows), column of tiles, row of tiles.
 //
-// Format (public hgn-spec v1.1.0, STORAGE.md "ht"): 16 x 16 tiles of 128
-// bytes, 32 little-endian words read from the most significant bit as one
-// circular bitstream; value i of a tile has the 16-bit state made of stream
-// bits 4(i+1)-16 .. 4(i+1)-1 and sits at tile row (i/8) mod 16, tile column
-// 8(i/128) + i mod 8. Its stored number is codebook 1 of the state. Tiles
-// are ordered band (128 rows), column tile, row tile.
-//
-// Work split (from the clean-room ht dense decode spec):
-//   * 256-lane workgroups (8 waves of 32). One workgroup owns one 128-row
-//     band and a contiguous slice of the input, in 128-column blocks; the
-//     host picks the split per matrix.
-//   * The workgroup stages its slice: x * su, a 128-point Hadamard transform
-//     in registers (one wave per block), 1/sqrt(128), rounded to f16 into
-//     shared memory. While weights stream, a load waits a microsecond or more
-//     behind them, whatever its size: a wave issues all its input loads
-//     before it uses one, and right behind them its first codes.
-//   * Each wave takes column tiles of the slice in turn. Lane l loads word l
-//     and word l-1 (mod 32) of each of the 8 row tiles of its column tile:
-//     every load instruction covers one whole 128-byte tile. The two words
-//     hold the lane's eight 16-bit states (values 8l..8l+7: tile row l mod 16,
-//     columns 8(l/16)..+7). The next column tile's words are loaded before
-//     the current one is decoded.
-//   * The codebook is computed in registers: x = s * 0x83DCD12D, a = byte sum
-//     of x (one v_sad_u8), then (1024 + a) as f16 bits (0x6400 | a) and one
-//     packed f16 FMA with the spec constants gives two stored numbers.
-//   * Packed f16 dot products accumulate into f32; each lane keeps 8 rows x
-//     T tokens of sums. Lanes l and l+16 share a row (one cross-lane add),
-//     the 8 waves add through shared memory, each in a place of its own, in a
-//     fixed order after one barrier.
-//   * With a split input, workgroups write partial sums and the last one to
-//     finish a band (arrival counter, reset by that workgroup) adds them in
-//     a fixed order, applies the output Hadamard transform, 1/sqrt(128) and
-//     sv, and writes the band: one wave per token, which requests all it
-//     reads at once. No floating-point atomics, no second launch.
+// Decode batches (HtGroupKernel):
+//   * One workgroup owns one 128-row band and a contiguous slice of the input,
+//     in blocks of 128 columns; the host picks the split per matrix shape. A
+//     wave stages a block for every token: x * su, a 128-point Hadamard
+//     transform in registers, rounded to f16 into shared memory.
+//   * While weights stream, a load waits a microsecond or more behind them,
+//     whatever its size: a wave issues every load, its first codes included,
+//     before it uses one.
+//   * A step is two columns of tiles, the upper or the lower four of each: two
+//     runs of 640 bytes, which a wave reads as whole cache lines. The waves
+//     take the slice's steps in turn. A lane needs words that others loaded,
+//     so codes pass through shared memory; the next step's are requested as
+//     soon as they are there.
+//   * The codebook is computed in registers (trellis_tiles.hip.hpp). Packed f16
+//     dot products accumulate into f32, 8 rows x T tokens a lane. Lanes that
+//     share a row add up, then the waves, through shared memory, each in a
+//     place of its own, in a fixed order after one barrier.
+//   * With a split input, workgroups write partial sums, and the last one to
+//     finish a token's band (arrival counter, which it resets) adds them in a
+//     fixed order. One wave per token applies the output transform and sv. No
+//     floating-point atomics, no second launch.
+//   * Every launch starts with an empty instruction cache, of which 8 KB are
+//     filled in advance: larger kernels wait for their code.
 
 #include "src/families/qwen/qwen4exp_engine/rocm/ht_dense.hpp"
 
@@ -54,7 +42,6 @@
 namespace gufo::models::qwen4exp::rocm {
 namespace {
 
-constexpr int kHtThreads = 256;
 constexpr int kWave = 32;
 // One plan per matrix shape, the same at every token count: a launch's
 // reduction order then does not depend on the batch, and a verify batch
@@ -66,7 +53,8 @@ constexpr int kWave = 32;
 // 2, 4 and 8 tokens. Slices of up to 2,560 columns fit shared memory.
 constexpr int kTargetWorkgroups = 80;
 constexpr int kMinBlocks = 4;
-constexpr int kMaxBlocks = 20;
+constexpr int kMaxBlocks = 16;
+constexpr int kMaxThreads = kMaxBlocks * kWave;
 constexpr int kMaxTokens = static_cast<int>(kHtMaxTokens);
 constexpr int kMaxGroup = kHtMaxGroup;
 constexpr float kInvSqrt128 = 0.08838834764831845f;
@@ -96,302 +84,330 @@ __device__ __forceinline__ void Fwht128Wave(float v[4]) {
   v[3] = (b - d) * kInvSqrt128;
 }
 
-__device__ __forceinline__ bool LastArrival(unsigned* counter,
-                                            unsigned expected) {
-  __shared__ unsigned last;
+/// True in every lane of the last of `expected` waves to get here, which sees
+/// what the others stored before, and resets the counter.
+__device__ __forceinline__ bool LastArrival(unsigned* counter, int expected) {
   __threadfence();
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    const unsigned old = atomicAdd(counter, 1u);
-    last = (old == expected - 1u) ? 1u : 0u;
-    if (last)
+  int before = 0;
+  if ((threadIdx.x & (kWave - 1)) == 0) {
+    before = static_cast<int>(atomicAdd(counter, 1u));
+    if (before == expected - 1)
       atomicExch(counter, 0u);
   }
-  __syncthreads();
-  const bool is_last = last != 0u;
-  if (is_last)
+  const bool last = __builtin_amdgcn_readfirstlane(before) == expected - 1;
+  if (last)
     __threadfence();
-  return is_last;
+  return last;
 }
 
-__device__ __forceinline__ float LoadPartial(const float* p) {
-  return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+/// Global memory (address space 1): through a generic pointer the compiler
+/// emits flat loads, which shared-memory waits also wait for.
+template<class T>
+using Global = const __attribute__((address_space(1))) T;
+typedef std::uint32_t u32x2 __attribute__((ext_vector_type(2)));
+typedef std::uint32_t u32x4 __attribute__((ext_vector_type(4)));
+/// The same at any word.
+typedef std::uint32_t u32x2a __attribute__((ext_vector_type(2), aligned(4)));
+typedef std::uint32_t u32x4a __attribute__((ext_vector_type(4), aligned(4)));
+
+/// Four values, one load or store of a lane.
+typedef float f32x4 __attribute__((ext_vector_type(4)));
+typedef float f32x32 __attribute__((ext_vector_type(32)));
+typedef _Float16 half4 __attribute__((ext_vector_type(4)));
+
+/// A register takes its value here: the compiler neither waits for it earlier
+/// nor folds what made it into what follows.
+template<class V>
+__device__ __forceinline__ void Pin(V& v) {
+  asm volatile("" : "+v"(v));
 }
 
-// One matrix of a group launch, as one workgroup sees it.
-struct HtDenseArgs {
+/// A barrier for shared memory alone: __syncthreads would also wait for every
+/// global load in flight.
+__device__ __forceinline__ void SyncShared() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+/// Fwht128Wave, stage for stage, for a wave whose lane l holds values 4 l ..
+/// 4 l + 3.
+__device__ __forceinline__ void Fwht128Fours(f32x4& v) {
+  const int lane = threadIdx.x & (kWave - 1);
+  // Values that are products are rounded before the first sums.
+  Pin(v);
+  const float a = v.x + v.y, b = v.x - v.y;
+  const float c = v.z + v.w, d = v.z - v.w;
+  float r[4] = {a + c, b + d, a - c, b - d};
+#pragma unroll
+  for (int s = 1; s < kWave; s <<= 1) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float p = XorLane(r[j], s);
+      r[j] = (lane & s) ? (p - r[j]) : (r[j] + p);
+    }
+  }
+  v = f32x4{r[0] * kInvSqrt128, r[1] * kInvSqrt128, r[2] * kInvSqrt128,
+            r[3] * kInvSqrt128};
+}
+
+// Up to kMaxGroup matrices that read the same input share one launch; each
+// owns a contiguous range of workgroups, its own split and scratch.
+struct GroupPart {
   const std::uint8_t* codes;
   const float* su;
   const float* sv;
-  const float* x;
   float* out;
   float* partials;
   unsigned* counters;
-  int rows;
-  int cols;
-  int n_tokens;
-  int x_stride;
+  int begin;   // its first workgroup
+  int splits;  // of the input
+  int per;     // blocks of 128 inputs to a split
   int out_stride;
 };
+struct GroupPlan {
+  GroupPart part[kMaxGroup];
+  const float* x;
+  int count;
+  int cols;
+  int x_stride;
+};
 
-// One workgroup's work for matrix `a`: band and input slice from `block`.
+/// Bytes of shared memory that a wave stages its codes in: a step's tiles,
+/// each behind a copy of its last word, which the first lane reads before the
+/// tile's first.
+template<class F>
+inline constexpr int kStagedCodes = 8 * (F::Lane::kWords + 1) * 4;
+
+// Shared memory of one workgroup: the rotated inputs, f16, block by block and
+// token by token, then a step's codes for each wave; when both are used, over
+// them the sums of each pair of waves.
+template<class F>
+std::size_t SharedBytes(int tokens, int per, int waves) {
+  return std::max<std::size_t>(
+      static_cast<std::size_t>(tokens) * per * 128 * 2 +
+          static_cast<std::size_t>(waves) * kStagedCodes<F>,
+      static_cast<std::size_t>(waves / 2) * tokens * 128 * 4);
+}
+
 template<int T, class F>
-__device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
-                                       int per, int block) {
-  extern __shared__ __align__(16) unsigned char smem[];
-  const int nblk = a.cols / 128;
-  const int band = block / splits;
-  const int split = block % splits;
-  const int b0 = split * per;
-  const int nb = min(nblk, b0 + per) - b0;
-  const int lane = threadIdx.x & (kWave - 1);
-  const int wave = threadIdx.x / kWave;
-  const int xw = per * 128;  // staged values per token
-  _Float16* xs = reinterpret_cast<_Float16*>(smem);
-  float* sums = reinterpret_cast<float*>(smem + T * xw * 2);
-
-  const std::size_t col_tiles = static_cast<std::size_t>(a.cols) / 16;
-  const std::uint32_t* words = reinterpret_cast<const std::uint32_t*>(a.codes);
-  const int ntile = nb * 8;
+__global__ __launch_bounds__(kMaxThreads) void HtGroupKernel(GroupPlan g) {
+  extern __shared__ __align__(16) unsigned char shared[];
   using Lane = typename F::Lane;
-  Lane cur[8], next[8];
-  // A wave takes 8 tiles a step and keeps 8 sums a lane in both tile orders:
-  // kStepRows row tiles from `rt0` of kStepCols column tiles from `first`.
-  constexpr int kStepCols = F::kStepCols;
-  constexpr int kStepRows = 8 / kStepCols;
-  const int rt0 = kStepRows * (wave % kStepCols);
-  const int first = wave / kStepCols * kStepCols;
-  const auto load = [&](int ctl, Lane(&c)[8]) {
-#pragma unroll
-    for (int s = 0; s < kStepCols; ++s) {
-      const std::uint32_t* t0 =
-          words +
-          ((static_cast<std::size_t>(band) * col_tiles + b0 * 8 + ctl + s) * 8 +
-           rt0) *
-              Lane::kWords;
-#pragma unroll
-      for (int rt = 0; rt < kStepRows; ++rt)
-        c[s * kStepRows + rt].Load(t0 + rt * Lane::kWords, lane);
-    }
-  };
+  constexpr int kTileBytes = Lane::kWords * 4;
+  constexpr int kColBytes = 8 * kTileBytes;  // a column of tiles of a band
+  static_assert(F::kStepCols == 2 && kTileBytes == 160);
+  const int lane = threadIdx.x & (kWave - 1);
+  const int wave = threadIdx.x / kWave, waves = blockDim.x / kWave;
 
-  // Stage the slice: (x * su) rotated, f16. The (block, token) pairs are
-  // dealt out across the 8 waves, so a workgroup with few blocks still
-  // stages its tokens in parallel; up to 16 blocks take one pass.
-  constexpr int kPass = 2 * T;
-  const int jobs = nb * T;
-  for (int j0 = wave; j0 == wave || j0 < jobs; j0 += 8 * kPass) {
-    float v[kPass][4], su[kPass][4];
+  int mi = 0;
+  while (mi + 1 < g.count &&
+         static_cast<int>(blockIdx.x) >= g.part[mi + 1].begin)
+    ++mi;
+  const GroupPart a = g.part[mi];
+  const int block = static_cast<int>(blockIdx.x) - a.begin;
+  const int band = block / a.splits, split = block % a.splits;
+  const int first = split * a.per;
+  const int nb = min(g.cols / 128, first + a.per) - first;
+
+  // Everything the kernel reads is on its way before any of it is used: while
+  // weights stream, a load waits a microsecond or more behind them. A wave
+  // stages one block for every token, and finishes one token.
+  const bool stages = wave < nb;
+  f32x4 su, sv;
+  f32x32 x;  // four values a token
+  if (wave < T)
+    sv = reinterpret_cast<const f32x4*>(a.sv + band * 128)[lane];
+  if (stages) {
+    const int at = (first + wave) * 128;
+    su = reinterpret_cast<const f32x4*>(a.su + at)[lane];
 #pragma unroll
-    for (int c = 0; c < kPass; ++c) {
-      const int job = j0 + 8 * c;
-      if (job < jobs) {
-        const int at = (b0 + job / T) * 128 + lane;
-        const int t = min(job % T, a.n_tokens - 1);
-        const float* x = a.x + static_cast<std::size_t>(t) * a.x_stride + at;
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-          v[c][j] = x[32 * j];
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-          su[c][j] = a.su[at + 32 * j];
-      }
-    }
-    // The first step's codes, behind the last of the inputs.
-    if (j0 + 8 * kPass >= jobs)
-      load(first, cur);
-#pragma unroll
-    for (int c = 0; c < kPass; ++c) {
-      const int job = j0 + 8 * c;
-      if (job < jobs) {
-        const int t = job % T;
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-          v[c][j] = t < a.n_tokens ? v[c][j] * su[c][j] : 0.0f;
-        Fwht128Wave(v[c]);
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-          xs[t * xw + job / T * 128 + lane + 32 * j] =
-              static_cast<_Float16>(v[c][j]);
-      }
+    for (int t = 0; t < T; ++t) {
+      const f32x4 v = reinterpret_cast<const f32x4*>(
+          g.x + static_cast<std::size_t>(t) * g.x_stride + at)[lane];
+      x[4 * t] = v.x;
+      x[4 * t + 1] = v.y;
+      x[4 * t + 2] = v.z;
+      x[4 * t + 3] = v.w;
     }
   }
-  __syncthreads();
 
+  // The codes of a step are two runs of four tiles, 640 bytes each, from
+  // neighboring columns of tiles: whole lines, read past the caches, 40 bytes
+  // a lane. Unit u of the step's 80 (16 bytes each) is lane u's in the first
+  // load, lane u - 32's in the second; the third takes half units.
+  const int pairs = nb * 4;      // of columns of tiles
+  const int groups = waves / 2;  // of waves, one for each pair in turn
+  const auto* codes =
+      (Global<std::uint8_t>*)(a.codes) +
+      (static_cast<std::size_t>(band) * (g.cols / 16) + first * 8) * kColBytes +
+      (wave & 1) * (kColBytes / 2);
+  const auto offset = [](int unit) {
+    return static_cast<std::uint32_t>(unit * 16 + unit / 40 * (kColBytes / 2));
+  };
+  const std::uint32_t off0 = offset(lane), off1 = offset(32 + lane);
+  const std::uint32_t off2 = offset(64) + lane * 8;
+  u32x4 c0, c1;
+  u32x2 c2;
+  const auto load = [&](int pair) {
+    const auto* p = codes + static_cast<std::size_t>(pair) * (2 * kColBytes);
+    c0 = __builtin_nontemporal_load(reinterpret_cast<Global<u32x4>*>(p + off0));
+    c1 = __builtin_nontemporal_load(reinterpret_cast<Global<u32x4>*>(p + off1));
+    c2 = __builtin_nontemporal_load(reinterpret_cast<Global<u32x2>*>(p + off2));
+  };
+  load(min(wave / 2, pairs - 1));
+
+  auto* xs = reinterpret_cast<_Float16*>(shared);
+  if (stages) {
+    Pin(su);
+    Pin(x);
+#pragma unroll 1
+    for (int t = 0; t < T; ++t) {
+      f32x4 v = {x[4 * t] * su.x, x[4 * t + 1] * su.y, x[4 * t + 2] * su.z,
+                 x[4 * t + 3] * su.w};
+      Fwht128Fours(v);
+      reinterpret_cast<half4*>(xs + (wave * T + t) * 128)[lane] =
+          half4{static_cast<_Float16>(v.x), static_cast<_Float16>(v.y),
+                static_cast<_Float16>(v.z), static_cast<_Float16>(v.w)};
+    }
+  }
+  SyncShared();
+
+  // Places of the codes in the wave's shared memory. Word w of the step lies
+  // at word w + w / kWords + 1.
+  unsigned char* const staged =
+      shared + T * 256 * a.per + wave * kStagedCodes<F>;
+  const auto place = [&](int word) {
+    return (word + word / Lane::kWords + 1) * 4;
+  };
+  // Where the last word of a part goes once more: before the tile that it
+  // ends, or else to its own place.
+  const auto again = [&](int word) {
+    return (word + 1) % Lane::kWords == 0 ? place(word) - kTileBytes
+                                          : place(word);
+  };
+  const int put0 = place(4 * lane), put1 = place(128 + 4 * lane);
+  const int put2 = place(256 + 2 * lane);
+  const int end0 = again(4 * lane + 3), end1 = again(131 + 4 * lane);
+  const int end2 = again(257 + 2 * lane);
+  const int window = Lane::Place(lane);
+  const int shift = Lane::Shift(lane);
+  const Mul1Operands mul1;
+
+  // Eight sums a lane, over the pairs of the wave's group in their order.
   float acc[8][T];
 #pragma unroll
   for (int r = 0; r < 8; ++r)
 #pragma unroll
     for (int t = 0; t < T; ++t)
       acc[r][t] = 0.0f;
+#pragma unroll 1
+  for (int pair = wave / 2; pair < pairs;) {
+    Pin(c0);
+    Pin(c1);
+    Pin(c2);
+    *reinterpret_cast<u32x4a*>(staged + put0) = c0;
+    *reinterpret_cast<std::uint32_t*>(staged + end0) = c0.w;
+    *reinterpret_cast<u32x4a*>(staged + put1) = c1;
+    *reinterpret_cast<std::uint32_t*>(staged + end1) = c1.w;
+    *reinterpret_cast<u32x2a*>(staged + put2) = c2;
+    *reinterpret_cast<std::uint32_t*>(staged + end2) = c2.y;
+    asm volatile("" ::: "memory");
+    const half2_t* in = reinterpret_cast<const half2_t*>(
+        xs + ((pair >> 2) * T * 128 + (pair & 3) * 32 + F::Column(lane)));
+    pair += groups;
+    if (pair < pairs)
+      load(pair);
 
-  const Mul1Operands mul1;
-  const int shift = Lane::Shift(lane);
-  // One step: the next step's codes go into `ahead` while `now` is decoded.
-  // The loop alternates the two buffers instead of copying one into the other.
-  const auto step = [&](int c, const Lane(&now)[8], Lane(&ahead)[8]) {
-    if (c + 8 < ntile)
-      load(c + 8, ahead);
-    const int xo = c * 16 + F::Column(lane);
-    // The step's input pairs.
     half2_t xin[T][4];
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
-      const half2_t* p = reinterpret_cast<const half2_t*>(xs + t * xw + xo);
+    for (int t = 0; t < T; ++t)
 #pragma unroll
       for (int k = 0; k < 4; ++k)
-        xin[t][k] = p[F::kPairStep * k];
-    }
-    TrellisWindow bits[8];
+        xin[t][k] = in[t * 64 + F::kPairStep * k];
+    Lane words[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i)
-      bits[i] = now[i].Window(shift);
+      words[i].Load(staged + window + i * (kTileBytes + 4));
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      half2_t pair[4];
-      Mul1Pairs(bits[i], mul1, pair);
+      half2_t values[4];
+      Mul1Pairs(words[i].Window(shift), mul1, values);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        const int row = F::Sum(i % kStepRows, k);
-        const int in = F::Input(i / kStepRows, k);
+        const int row = F::Sum(i % 4, k), at = F::Input(i / 4, k);
 #pragma unroll
         for (int t = 0; t < T; ++t)
-          acc[row][t] = Dot2(pair[k], xin[t][in], acc[row][t]);
+          acc[row][t] = Dot2(values[k], xin[t][at], acc[row][t]);
       }
     }
-  };
-  for (int ctl = first; ctl < ntile; ctl += 16) {
-    step(ctl, cur, next);
-    if (ctl + 8 >= ntile)
-      break;
-    step(ctl + 8, next, cur);
   }
+  SyncShared();
 
-  // Lanes that share a row add up; then each wave pair leaves its sums in a
-  // place of its own, and after one barrier they add in the pairs' order, so
+  // Lanes that share a row add up; then each pair of waves leaves its sums in
+  // a place of its own, and after a barrier they add in the pairs' order, so
   // the result is deterministic.
+  float* const sums = reinterpret_cast<float*>(shared);
 #pragma unroll
-  for (int r = 0; r < kStepRows; ++r)
+  for (int t = 0; t < T; ++t) {
+    float* const s = sums + (wave / 2 * T + t) * 128 + (wave & 1) * 64 +
+                     F::GatheredRow(lane);
 #pragma unroll
-    for (int t = 0; t < T; ++t)
-      acc[r][t] = F::Gather(acc, r, t, lane);
-  if (F::Gathers(lane)) {
-    float* s =
-        sums + wave / kStepCols * T * 128 + rt0 * 16 + F::GatheredRow(lane);
-#pragma unroll
-    for (int r = 0; r < kStepRows; ++r)
-#pragma unroll
-      for (int t = 0; t < T; ++t)
-        s[t * 128 + r * 16] = acc[r][t];
+    for (int r = 0; r < 4; ++r)
+      s[r * 16] = F::Gather(acc, r, t, lane);
   }
-  __syncthreads();
-  const auto summed = [&](int t, int r) {
-    float s = sums[t * 128 + r];
-#pragma unroll
-    for (int g = 1; g < 8 / kStepCols; ++g)
-      s += sums[(g * T + t) * 128 + r];
-    return s;
-  };
+  SyncShared();
 
-  // Output side, one wave per token: Hadamard transform across the band's 128
-  // rows, 1/sqrt(128), sv.
-  const bool outputs = wave < T && wave < a.n_tokens;
-  float out[4] = {0.0f, 0.0f, 0.0f, 0.0f}, sv[4];
-  const auto load_sv = [&] {
+  // One wave a token.
+  if (wave >= T)
+    return;
+  f32x4 out = {0.0f, 0.0f, 0.0f, 0.0f};
+  const auto* own = reinterpret_cast<const f32x4*>(sums + wave * 128) + lane;
+#pragma unroll 1
+  for (int p = 0; p < groups; p += 4) {
+    f32x4 part[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
-      sv[j] = a.sv[band * 128 + lane + 32 * j];
-  };
-  const auto finish = [&] {
-    Fwht128Wave(out);
+    for (int i = 0; i < 4; ++i)
+      part[i] = own[(p + i) * T * 32];
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
-      a.out[static_cast<std::size_t>(wave) * a.out_stride + band * 128 + lane +
-            32 * j] = out[j] * sv[j];
-  };
-  if (splits == 1) {
-    if (outputs) {
-      load_sv();
-#pragma unroll
-      for (int j = 0; j < 4; ++j)
-        out[j] = summed(wave, lane + 32 * j);
-      finish();
+    for (int i = 0; i < 4; ++i) {
+      out += part[i];
+      Pin(out);
     }
-    return;
   }
-
-  float* partials =
-      a.partials + static_cast<std::size_t>(band) * splits * kMaxTokens * 128;
+  if (a.splits > 1) {
+    // The last workgroup to finish a token's band adds the splits' sums, in
+    // their order.
+    f32x4* const partials = reinterpret_cast<f32x4*>(a.partials) +
+                            (band * T + wave) * a.splits * 32 + lane;
+    partials[split * 32] = out;
+    if (!LastArrival(a.counters + band * T + wave, a.splits))
+      return;
+    out = f32x4{0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 1
+    for (int p = 0; p < a.splits; p += 4) {
+      f32x4 part[4];
 #pragma unroll
-  for (int i = threadIdx.x; i < T * 128; i += kHtThreads)
-    partials[(split * kMaxTokens + i / 128) * 128 + i % 128] =
-        summed(i / 128, i % 128);
-  if (!LastArrival(a.counters + band, static_cast<unsigned>(splits)) ||
-      !outputs)
-    return;
-  load_sv();
-  constexpr int kAtOnce = 8;
-  for (int p0 = 0; p0 < splits; p0 += kAtOnce) {
-    float part[kAtOnce][4];
+      for (int i = 0; i < 4; ++i)
+        part[i] = partials[min(p + i, a.splits - 1) * 32];
 #pragma unroll
-    for (int p = 0; p < kAtOnce; ++p)
-#pragma unroll
-      for (int j = 0; j < 4; ++j)
-        part[p][j] = LoadPartial(
-            partials + (min(p0 + p, splits - 1) * kMaxTokens + wave) * 128 +
-            lane + 32 * j);
-#pragma unroll
-    for (int p = 0; p < kAtOnce; ++p)
-      if (p0 + p < splits)
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-          out[j] += part[p][j];
+      for (int i = 0; i < 4; ++i) {
+        if (p + i < a.splits)
+          out += part[i];
+        Pin(out);
+      }
+    }
   }
-  finish();
-}
-
-// Up to kMaxGroup matrices that read the same input share one launch; each
-// owns a contiguous range of workgroups, its own split and scratch.
-struct GroupPlan {
-  HtMatrix m[kMaxGroup];
-  int splits[kMaxGroup];
-  int per[kMaxGroup];
-  int wg_begin[kMaxGroup + 1];
-  int partial_off[kMaxGroup];
-  int counter_off[kMaxGroup];
-  int count;
-  const float* x;
-  int cols;
-  int n_tokens;
-  int x_stride;
-  float* partials;
-  unsigned* counters;
-};
-
-template<int T, class F>
-__global__ __launch_bounds__(kHtThreads) void HtGroupKernel(GroupPlan g) {
-  int mi = 0;
-  while (mi + 1 < g.count && static_cast<int>(blockIdx.x) >= g.wg_begin[mi + 1])
-    ++mi;
-  const HtDenseArgs a{g.m[mi].codes,
-                      g.m[mi].su,
-                      g.m[mi].sv,
-                      g.x,
-                      g.m[mi].out,
-                      g.partials + g.partial_off[mi],
-                      g.counters + g.counter_off[mi],
-                      g.m[mi].rows,
-                      g.cols,
-                      g.n_tokens,
-                      g.x_stride,
-                      g.m[mi].out_stride};
-  HtBody<T, F>(a, g.splits[mi], g.per[mi],
-               static_cast<int>(blockIdx.x) - g.wg_begin[mi]);
+  Fwht128Fours(out);
+  reinterpret_cast<f32x4*>(a.out +
+                           static_cast<std::size_t>(wave) * a.out_stride +
+                           band * 128)[lane] = out * sv;
 }
 
 struct Plan {
   int splits;
   int per;
+  int waves;
 };
 
 Plan PlanFor(int rows, int cols) {
@@ -400,16 +416,13 @@ Plan PlanFor(int rows, int cols) {
       std::max({1, (nblk + kMaxBlocks - 1) / kMaxBlocks,
                 std::min(kTargetWorkgroups / (rows / 128), nblk / kMinBlocks)});
   const int per = (nblk + splits - 1) / splits;
-  return {(nblk + per - 1) / per, per};
+  int waves = 8;
+  while (waves < per)
+    waves *= 2;
+  return {(nblk + per - 1) / per, per, waves};
 }
 
-// Shared memory of one workgroup: the staged input slice, then the eight
-// waves' sums ([4 wave pairs][T][128]).
-constexpr std::size_t SharedBytes(int tokens, int per) {
-  return static_cast<std::size_t>(tokens) * (per * 128 * 2 + 4 * 128 * 4);
-}
-
-// The full ht weights W = diag(sv) . Hn . M . Hn . diag(su) / 128 as f16,
+// The full weights W = diag(sv) . Hn . M . Hn . diag(su) / 128 as f16,
 // one workgroup per 128 x 128 block (band, column block). Each wave decodes
 // one 16-column tile column (all 8 row tiles; the 16 word loads are issued
 // before any decoding) and the block's codebook values (exact in f16) go to an
@@ -574,29 +587,16 @@ __global__ __launch_bounds__(256) void HtNarrowKernel(
     out[(i / cols) * stride + i % cols] = static_cast<_Float16>(x[i]);
 }
 
-template<class F>
-void LaunchGroup(const GroupPlan& g, int tokens, std::size_t lds,
-                 hipStream_t stream) {
-  const dim3 grid(static_cast<unsigned>(g.wg_begin[g.count]));
-  switch (tokens) {
-    case 1:
-      HtGroupKernel<1, F><<<grid, kHtThreads, lds, stream>>>(g);
-      break;
-    case 2:
-      HtGroupKernel<2, F><<<grid, kHtThreads, lds, stream>>>(g);
-      break;
-    case 4:
-      HtGroupKernel<4, F><<<grid, kHtThreads, lds, stream>>>(g);
-      break;
-    case 5:
-      HtGroupKernel<5, F><<<grid, kHtThreads, lds, stream>>>(g);
-      break;
-    case 6:
-      HtGroupKernel<6, F><<<grid, kHtThreads, lds, stream>>>(g);
-      break;
-    default:
-      HtGroupKernel<8, F><<<grid, kHtThreads, lds, stream>>>(g);
-      break;
+template<class F, int T = 1>
+void LaunchGroup(const GroupPlan& g, int tokens, int workgroups, int waves,
+                 std::size_t shared, hipStream_t stream) {
+  if constexpr (T <= kMaxTokens) {
+    if (tokens == T)
+      HtGroupKernel<T, F>
+          <<<static_cast<unsigned>(workgroups),
+             static_cast<unsigned>(waves * kWave), shared, stream>>>(g);
+    else
+      LaunchGroup<F, T + 1>(g, tokens, workgroups, waves, shared, stream);
   }
 }
 
@@ -626,51 +626,48 @@ bool HtDenseGroup(const HtGroupArgs& a, hipStream_t stream) {
       a.n_tokens < 1 || a.n_tokens > kMaxTokens)
     return false;
   GroupPlan g{};
-  g.count = a.count;
   g.x = a.x;
+  g.count = a.count;
   g.cols = a.cols;
-  g.n_tokens = a.n_tokens;
   g.x_stride = a.x_stride;
-  g.partials = a.partials;
-  g.counters = a.counters;
-  // Builds for 1, 2, 4, 5, 6 and 8 tokens; 3 runs in the 4-token build,
-  // 7 in the 8-token build.
-  const int T = a.n_tokens == 1   ? 1
-                : a.n_tokens == 2 ? 2
-                : a.n_tokens <= 4 ? 4
-                : a.n_tokens == 5 ? 5
-                : a.n_tokens == 6 ? 6
-                                  : 8;
-  std::size_t lds = 0;
   std::size_t partials = 0;
   std::size_t counters = 0;
-  int wg = 0;
+  int workgroups = 0, waves = 0, per = 0;
   for (int i = 0; i < a.count; ++i) {
     const HtMatrix& m = a.m[i];
     if (m.rows <= 0 || m.rows % 128 != 0 || m.codes == nullptr)
       return false;
     const Plan p = PlanFor(m.rows, a.cols);
-    g.m[i] = m;
-    g.splits[i] = p.splits;
-    g.per[i] = p.per;
-    g.wg_begin[i] = wg;
-    g.partial_off[i] = static_cast<int>(partials);
-    g.counter_off[i] = static_cast<int>(counters);
-    wg += (m.rows / 128) * p.splits;
+    g.part[i] = {m.codes,
+                 m.su,
+                 m.sv,
+                 m.out,
+                 a.partials + partials,
+                 a.counters + counters,
+                 workgroups,
+                 p.splits,
+                 p.per,
+                 m.out_stride};
+    workgroups += m.rows / 128 * p.splits;
+    waves = std::max(waves, p.waves);
+    per = std::max(per, p.per);
     partials += HtDensePartialFloats(m.rows, a.cols);
     counters += HtDenseCounters(m.rows);
-    lds = std::max(lds, SharedBytes(T, p.per));
   }
-  g.wg_begin[a.count] = wg;
-  // Below 64 KiB: the kernel has a few bytes of its own besides.
-  if (lds >= 64 * 1024 || partials > a.partial_capacity ||
-      counters > a.counter_capacity ||
+  if (partials > a.partial_capacity || counters > a.counter_capacity ||
       (partials > 0 && a.partials == nullptr) || a.counters == nullptr)
     return false;
-  return WithProjectionFormat(
-             ProjectionFormats{}, a.format,
-             [&]<class F>() { LaunchGroup<F>(g, T, lds, stream); }) &&
-         hipGetLastError() == hipSuccess;
+  bool fits = false;
+  return WithProjectionFormat(ProjectionFormats{}, a.format,
+                              [&]<class F>() {
+                                const std::size_t shared =
+                                    SharedBytes<F>(a.n_tokens, per, waves);
+                                fits = shared <= 64 * 1024;
+                                if (fits)
+                                  LaunchGroup<F>(g, a.n_tokens, workgroups,
+                                                 waves, shared, stream);
+                              }) &&
+         fits && hipGetLastError() == hipSuccess;
 }
 
 bool HtDecodeRotatedF16(const std::uint8_t* codes, const float* su,

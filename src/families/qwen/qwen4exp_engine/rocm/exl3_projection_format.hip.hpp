@@ -1,6 +1,7 @@
 #ifndef GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_EXL3_PROJECTION_FORMAT_HIP_HPP_
 #define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_EXL3_PROJECTION_FORMAT_HIP_HPP_
 
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/trellis_tiles.hip.hpp"
 #include "src/runtime/quant/exl3_format.hpp"
 
@@ -38,11 +39,8 @@ struct Exl3 {
     const bool odd = (lane & 1) != 0;
     const float lo = acc[2 * tile][t];
     const float hi = acc[2 * tile + 1][t];
-    const float s = (odd ? hi : lo) + __shfl_xor(odd ? lo : hi, 1, 32);
-    return s + __shfl_xor(s, 2, 32);
-  }
-  __device__ static __forceinline__ bool Gathers(int lane) {
-    return (lane & 2) == 0;
+    const float s = (odd ? hi : lo) + XorLane(odd ? lo : hi, 1);
+    return s + XorLane(s, 2);
   }
   __device__ static __forceinline__ int GatheredRow(int lane) {
     return (lane >> 2) + 8 * (lane & 1);

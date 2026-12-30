@@ -71,7 +71,7 @@ std::size_t HtCodeBytes(std::uint32_t format, std::size_t rows,
 /// Scratch one matrix of `rows` x `cols` needs in a group.
 std::size_t HtDensePartialFloats(int rows, int cols);
 inline std::size_t HtDenseCounters(int rows) {
-  return static_cast<std::size_t>(rows / 128);
+  return static_cast<std::size_t>(rows / 128) * kHtMaxTokens;
 }
 
 /// W = diag(sv) Hn M Hn diag(su) of an ht matrix as row-major f16, rows

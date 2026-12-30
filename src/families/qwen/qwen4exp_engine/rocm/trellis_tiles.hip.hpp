@@ -41,6 +41,17 @@ struct TrellisLane<5> {
       w[i] = tile[at < kWords ? at : at - kWords];
     }
   }
+  /// The place, in bytes, of the lane's words in a tile staged behind a copy
+  /// of its last word.
+  __device__ static __forceinline__ int Place(int lane) {
+    return (((40 * lane - 11) >> 5) + 1) * 4;
+  }
+  __device__ __forceinline__ void Load(const unsigned char* p) {
+    const auto* words = reinterpret_cast<const std::uint32_t*>(p);
+#pragma unroll
+    for (int i = 0; i < 3; ++i)
+      w[i] = words[i];
+  }
   /// Window's shift for this lane.
   __device__ static __forceinline__ int Shift(int lane) {
     return 32 - (First(lane) & 31);

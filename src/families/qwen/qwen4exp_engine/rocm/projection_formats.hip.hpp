@@ -28,8 +28,7 @@ namespace gufo::models::qwen4exp::rocm {
 //                    Column(lane) on
 //   Gather(acc, tile, t, lane)
 //                    adds the sums of the lanes that share a row of a tile, for
-//                    token t. The lanes for which Gathers(lane) then hold the
-//                    sum of row GatheredRow(lane)
+//                    token t: the sum of row GatheredRow(lane)
 //
 //   Spread(row)      a permutation of 0..31 that keeps a wave's stores to a
 //                    decoded block on different memory banks
