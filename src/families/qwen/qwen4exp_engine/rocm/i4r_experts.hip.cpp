@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <type_traits>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/expert_formats.hip.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
@@ -392,8 +393,12 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
 // and then keeps weights on the way: registers take the next row's part as
 // soon as theirs is used.
 constexpr int kMaxDecodeTokens = 8;
-constexpr int kMaxDecodeUsed = 8;  // experts of a token
-constexpr int kMaxDecodeSlots = kMaxDecodeTokens * kMaxDecodeUsed;
+/// Experts of a token, at most, in the models whose rows have NB blocks: 8 in
+/// Qwen4 (16, and 4 for down), 10 in Flash-Next (20 and 5).
+template<int NB>
+constexpr int kMaxDecodeUsed = NB % 5 == 0 ? 10 : 8;
+template<int NB>
+constexpr int kMaxDecodeSlots = kMaxDecodeTokens * kMaxDecodeUsed<NB>;
 
 typedef _Float16 half4 __attribute__((ext_vector_type(4)));
 typedef float f32x4 __attribute__((ext_vector_type(4)));
@@ -468,48 +473,71 @@ __device__ __forceinline__ void StageFours(_Float16* xs, const float (&v)[4]) {
   p[1] = half2_t{static_cast<_Float16>(v[1]), static_cast<_Float16>(v[3])};
 }
 
-/// A number for each slot of a batch: lane l holds slot l's and 32 + l's.
+/// Some of a batch's slots.
+template<int kSlots>
+using SlotSet =
+    std::conditional_t<(kSlots > 64), unsigned __int128, std::uint64_t>;
+
+/// A number for each slot of a batch: lane l holds slot l's, 32 + l's, ..
+template<int kSlots>
 struct SlotValues {
-  int low, high;
+  static constexpr int kPerLane = (kSlots + kWave - 1) / kWave;
+  int v[kPerLane];
   /// Slot `slot`'s, in every lane.
   __device__ __forceinline__ int At(int slot) const {
-    const int l = low, h = high;
-    return __builtin_amdgcn_readlane(slot < 32 ? +l : +h, slot & 31);
+    int at = v[0];
+#pragma unroll
+    for (int i = 1; i < kPerLane; ++i) {
+      // Read first: a choice between addresses would put v into scratch.
+      const int other = v[i];
+      at = slot < i * kWave ? at : other;
+    }
+    return __builtin_amdgcn_readlane(at, slot & (kWave - 1));
   }
 };
 
 /// A walk through the distinct experts of a batch, in the order their first
 /// slots come. All of it is uniform, and the same in every wave.
+template<int kSlots>
 struct ExpertWalk {
-  std::uint64_t left;        // the slots whose experts are to come
+  using Set = SlotSet<kSlots>;
+  Set left;                  // the slots whose experts are to come
   int slot = 0, expert = 0;  // the first slot of the expert
-  std::uint64_t slots = 0;   // all that selected it
+  Set slots = 0;             // all that selected it
 
   __device__ __forceinline__ explicit ExpertWalk(int n_slots)
-      : left(~std::uint64_t{0} >> (64 - n_slots)) {}
-  __device__ __forceinline__ bool Next(SlotValues ids) {
+      : left(~Set{0} >> (8 * static_cast<int>(sizeof(Set)) - n_slots)) {}
+  __device__ __forceinline__ bool Next(const SlotValues<kSlots>& ids) {
     if (left == 0)
       return false;
-    slot = __builtin_ctzll(left);
+    slot = __builtin_ctzg(left);
     expert = ids.At(slot);
-    slots =
-        left &
-        (std::uint64_t{__builtin_amdgcn_ballot_w32(ids.low == expert)} |
-         std::uint64_t{__builtin_amdgcn_ballot_w32(ids.high == expert)} << 32);
+    Set same = 0;
+#pragma unroll
+    for (int i = 0; i < SlotValues<kSlots>::kPerLane; ++i)
+      same |= Set{__builtin_amdgcn_ballot_w32(ids.v[i] == expert)} << i * kWave;
+    slots = left & same;
     left ^= slots;
     return true;
   }
 };
 
-/// Slots lane and 32 + lane, or the last one.
-__device__ __forceinline__ SlotValues LaneSlots(int n_slots) {
+/// ids[slot] for every slot of a batch.
+template<int kSlots>
+__device__ __forceinline__ SlotValues<kSlots> LoadIds(const std::int32_t* ids,
+                                                      int n_slots) {
   const int lane = threadIdx.x & (kWave - 1);
-  return {min(lane, n_slots - 1), min(32 + lane, n_slots - 1)};
+  SlotValues<kSlots> values;
+#pragma unroll
+  for (int i = 0; i < SlotValues<kSlots>::kPerLane; ++i)
+    values.v[i] = ids[min(i * kWave + lane, n_slots - 1)];
+  return values;
 }
 
 /// Takes the lowest slot out of `slots`.
-__device__ __forceinline__ int TakeSlot(std::uint64_t& slots) {
-  const int slot = __builtin_ctzll(slots);
+template<class Set>
+__device__ __forceinline__ int TakeSlot(Set& slots) {
+  const int slot = __builtin_ctzg(slots);
   slots &= slots - 1;
   return slot;
 }
@@ -561,9 +589,9 @@ __global__ __launch_bounds__(kGateUpThreads) void GateUpTileKernel(
   const int lane = tid % kWave;
   const int tiles = a.ff / 128, tile = blockIdx.x % tiles;
 
+  constexpr int kSlots = kMaxDecodeSlots<NB>;
   const int n_slots = a.n_tokens * a.used;
-  const SlotValues lanes = LaneSlots(n_slots);
-  const SlotValues ids = {a.ids[lanes.low], a.ids[lanes.high]};
+  const SlotValues<kSlots> ids = LoadIds<kSlots>(a.ids, n_slots);
   const auto block = [&](int c) { return min(wave + c * kWaves, NB - 1); };
   half4 su[kBlocks];
 #pragma unroll
@@ -572,17 +600,17 @@ __global__ __launch_bounds__(kGateUpThreads) void GateUpTileKernel(
   half4 sg = Halves(a.sv_gate, tile * 32 + lane);
   half4 sv = Halves(a.sv_up, tile * 32 + lane);
   half4 sd = Halves(a.su_down, tile * 32 + lane);
-  ExpertWalk walk(n_slots);
+  ExpertWalk<kSlots> walk(n_slots);
 #pragma unroll 1
   for (int k = blockIdx.x / tiles; k >= 0; --k)
     if (!walk.Next(ids))
       return;
-  const int n_mem = __builtin_popcountll(walk.slots);
+  const int n_mem = __builtin_popcountg(walk.slots);
   // Four values of each of kBatch members, for each block.
   constexpr int kBatch = 4;
   f32x16 x[kBlocks];
   const std::uint32_t inverse = 65535u / a.used + 1;
-  std::uint64_t slots = walk.slots;
+  auto slots = walk.slots;
   const auto load_inputs = [&] {
 #pragma unroll
     for (int i = 0; i < kBatch; ++i) {
@@ -741,16 +769,16 @@ __global__ __launch_bounds__(kDownThreads) void DownTileKernel(
   const int wave = __builtin_amdgcn_readfirstlane(tid / kWave);
   const int lane = tid % kWave;
   const int tile = blockIdx.x;
+  constexpr int kUsed = kMaxDecodeUsed<NB>, kSlots = kMaxDecodeSlots<NB>;
   const int n_slots = a.n_tokens * a.used;
 
   // Besides the ids, what the end of the kernel reads: one wave per token.
-  const SlotValues lanes = LaneSlots(n_slots);
-  const SlotValues ids = {a.ids[lanes.low], a.ids[lanes.high]};
-  ExpertWalk use(n_slots);
+  const SlotValues<kSlots> ids = LoadIds<kSlots>(a.ids, n_slots);
+  ExpertWalk<kSlots> use(n_slots);
   const int token = min(wave, static_cast<int>(a.n_tokens) - 1);
-  float weights[kMaxDecodeUsed];
+  float weights[kUsed];
 #pragma unroll
-  for (int e = 0; e < kMaxDecodeUsed; ++e)
+  for (int e = 0; e < kUsed; ++e)
     weights[e] =
         a.weights[token * a.used + min(e, static_cast<int>(a.used) - 1)];
   float gate = a.shared_gate[std::size_t(token) * a.shared_gate_stride];
@@ -762,13 +790,13 @@ __global__ __launch_bounds__(kDownThreads) void DownTileKernel(
   struct Inputs {
     f32x4 x[kJobs];
   };
-  const auto load_inputs = [&](std::uint64_t slots) {
+  const auto load_inputs = [&](std::uint64_t group) {
     Inputs in;
 #pragma unroll
     for (int c = 0; c < kJobs; ++c) {
       const int job = min(wave + c * kWaves, kGroup * NB - 1);
       const int slot =
-          static_cast<int>(slots >> 8 * (job / NB)) & (kMaxDecodeSlots - 1);
+          static_cast<int>(group >> 8 * (job / NB)) & (kSlots > 64 ? 127 : 63);
       in.x[c] = Floats(a.gate_part, (slot * NB + job % NB) * 32 + lane);
     }
     return in;
@@ -794,19 +822,19 @@ __global__ __launch_bounds__(kDownThreads) void DownTileKernel(
   };
   // The next group of slots in the order of the walk, a byte each. An expert's
   // are never split.
-  ExpertWalk stage = use;
+  ExpertWalk<kSlots> stage = use;
   const auto next_group = [&] {
     std::uint64_t group = 0;
     int size = 0;
 #pragma unroll 1
     while (stage.left != 0) {
-      ExpertWalk expert = stage;
+      ExpertWalk<kSlots> expert = stage;
       expert.Next(ids);
-      if (size + __builtin_popcountll(expert.slots) > kGroup)
+      if (size + __builtin_popcountg(expert.slots) > kGroup)
         break;
       stage = expert;
 #pragma unroll 1
-      for (std::uint64_t slots = expert.slots; slots != 0; ++size)
+      for (auto slots = expert.slots; slots != 0; ++size)
         group |= std::uint64_t(TakeSlot(slots)) << 8 * size;
     }
     return group;
@@ -827,12 +855,14 @@ __global__ __launch_bounds__(kDownThreads) void DownTileKernel(
                                 : a.down + static_cast<std::size_t>(expert) *
                                                Row::SlabBytes(a.hidden));
   };
-  const std::uint64_t slab_a = slab_of(ids.low), slab_b = slab_of(ids.high);
-  const SlotValues slab_low = {static_cast<int>(slab_a),
-                               static_cast<int>(slab_b)};
-  const SlotValues slab_high = {static_cast<int>(slab_a >> 32),
-                                static_cast<int>(slab_b >> 32)};
-  const auto row_of = [&](ExpertWalk& walk) {
+  SlotValues<kSlots> slab_low, slab_high;
+#pragma unroll
+  for (int i = 0; i < SlotValues<kSlots>::kPerLane; ++i) {
+    const std::uint64_t slab = slab_of(ids.v[i]);
+    slab_low.v[i] = static_cast<int>(slab);
+    slab_high.v[i] = static_cast<int>(slab >> 32);
+  }
+  const auto row_of = [&](ExpertWalk<kSlots>& walk) {
     // Past the last expert, whatever: a load that may not be made would have
     // others wait.
     if (!walk.Next(ids))
@@ -848,7 +878,7 @@ __global__ __launch_bounds__(kDownThreads) void DownTileKernel(
   // next one's as soon as they are free.
   constexpr int kAhead = 2;
   typename Format::template Quarter<NB> w[kAhead];
-  ExpertWalk fetch = use;
+  ExpertWalk<kSlots> fetch = use;
 #pragma unroll
   for (int k = 0; k < kAhead; ++k) {
     const Row row = row_of(fetch);
@@ -872,7 +902,7 @@ __global__ __launch_bounds__(kDownThreads) void DownTileKernel(
     for (int k = 0; k < kAhead; ++k) {
       // Past the last expert the registers hold nothing, and n is 0. Leaving
       // the loop here would give the compiler a way round the loads below.
-      const int n = !use.Next(ids) ? 0 : __builtin_popcountll(use.slots);
+      const int n = !use.Next(ids) ? 0 : __builtin_popcountg(use.slots);
       if (at + n > kGroup) {
         // On to the next group, which is staged; the buffer of the one before
         // is free.
@@ -898,7 +928,7 @@ __global__ __launch_bounds__(kDownThreads) void DownTileKernel(
         w[k].Replace(next, b, q);
       }
       at += n;
-      std::uint64_t slots = use.slots;
+      auto slots = use.slots;
 #pragma unroll 1
       for (int i = 0; i < n; ++i) {
         const float sum = SumRow(acc[i]);
@@ -916,7 +946,7 @@ __global__ __launch_bounds__(kDownThreads) void DownTileKernel(
     return;
   float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-  for (int e = 0; e < kMaxDecodeUsed; ++e)
+  for (int e = 0; e < kUsed; ++e)
     if (e < static_cast<int>(a.used))
 #pragma unroll
       for (int j = 0; j < 4; ++j)
@@ -934,8 +964,12 @@ __global__ __launch_bounds__(kDownThreads) void DownTileKernel(
 
 /// Whether the tile kernels take a decode batch.
 bool DecodeTiles(const I4rExpertArgs& a) {
-  return a.n_tokens <= kMaxDecodeTokens && a.used <= kMaxDecodeUsed &&
-         RotatedExperts(ExpertFormats{}, a.gate_type);
+  bool fits = false;
+  WithExpertFormat<true>(ExpertFormats{}, a.gate_type, a.hidden,
+                         [&]<int NB, class F>() {
+                           fits = F::kRotated && a.used <= kMaxDecodeUsed<NB>;
+                         });
+  return fits && a.n_tokens <= kMaxDecodeTokens;
 }
 
 // Prompt passes: the slots are grouped by expert on the device, and each

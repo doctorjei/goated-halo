@@ -19,9 +19,6 @@ namespace {
 
 namespace rocm = gufo::models::qwen4exp::rocm;
 
-constexpr std::uint32_t kExperts = 4;
-constexpr std::uint32_t kUsed = 2;
-
 void Expect(bool ok, const std::string& message) {
   if (!ok) {
     std::cerr << "Assertion failed: " << message << '\n';
@@ -71,8 +68,8 @@ const __half* HalfSigns(const std::vector<float>& s) {
 
 // Goat slabs (goat_format.hpp) of `experts` [rows x cols] matrices with random
 // codes, gains, offsets and masters, and the values they stand for.
-Experts MakeGoat(std::uint32_t rows, std::uint32_t cols, std::uint32_t type,
-                 std::uint32_t seed) {
+Experts MakeGoat(std::uint32_t experts, std::uint32_t rows, std::uint32_t cols,
+                 std::uint32_t type, std::uint32_t seed) {
   const std::uint32_t group = gufo::quant::GoatGroup(type);
   const std::uint32_t bits = gufo::quant::FormatBits(type);
   Experts e;
@@ -82,13 +79,13 @@ Experts MakeGoat(std::uint32_t rows, std::uint32_t cols, std::uint32_t type,
   const std::size_t row_masters = (cols + 255) / 256;
   const std::size_t pairs = n / 8 * bits, masters = pairs + rows * row_pairs;
   const std::size_t slab = masters + rows * row_masters * 4;
-  e.m.resize(kExperts * n);
-  std::vector<std::uint8_t> bytes(kExperts * slab, 0);
+  e.m.resize(experts * n);
+  std::vector<std::uint8_t> bytes(experts * slab, 0);
   // Small enough for the prompt passes' f16 slot outputs.
   constexpr std::uint16_t kHalves[] = {0x0800, 0x0C00, 0x0A00, 0x1000};
   constexpr float kMasters[] = {0.0001220703125F, 0.000244140625F,
                                 0.00018310546875F, 0.00048828125F};
-  for (std::uint32_t x = 0; x < kExperts; ++x) {
+  for (std::uint32_t x = 0; x < experts; ++x) {
     std::uint8_t* out = &bytes[x * slab];
     for (std::size_t i = 0; i < rows * row_masters; ++i) {
       std::memcpy(out + masters + i * 4, &kHalves[Hash(i, seed + x) % 4], 2);
@@ -127,10 +124,11 @@ Experts MakeGoat(std::uint32_t rows, std::uint32_t cols, std::uint32_t type,
 
 // NVFP4 rows (nvfp4_format.hpp) with random codes and scales, some of them
 // subnormal and some the NaN that counts as zero.
-Experts MakeNvfp4(std::uint32_t rows, std::uint32_t cols, std::uint32_t seed) {
+Experts MakeNvfp4(std::uint32_t experts, std::uint32_t rows, std::uint32_t cols,
+                  std::uint32_t seed) {
   constexpr float kCodes[] = {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F};
   Experts e;
-  const std::size_t n = std::size_t{kExperts} * rows * cols;
+  const std::size_t n = std::size_t{experts} * rows * cols;
   e.m.resize(n);
   std::vector<std::uint8_t> bytes(n / 64 * 36, 0);
   for (std::size_t g = 0; g < n / 16; ++g) {
@@ -155,21 +153,23 @@ Experts MakeNvfp4(std::uint32_t rows, std::uint32_t cols, std::uint32_t seed) {
   return e;
 }
 
-Experts MakeStored(std::uint32_t type, std::uint32_t rows, std::uint32_t cols,
-                   std::uint32_t seed) {
-  return type == gufo::quant::kNvfp4Id ? MakeNvfp4(rows, cols, seed)
-                                       : MakeGoat(rows, cols, type, seed);
+Experts MakeStored(std::uint32_t type, std::uint32_t experts,
+                   std::uint32_t rows, std::uint32_t cols, std::uint32_t seed) {
+  return type == gufo::quant::kNvfp4Id
+             ? MakeNvfp4(experts, rows, cols, seed)
+             : MakeGoat(experts, rows, cols, type, seed);
 }
 
-// Experts in registered formats, run as stored. The inputs repeat every 16
-// tokens, for a short reference.
+// Experts in registered formats, run as stored: each token takes `used` of
+// `experts`. The inputs repeat every 16 tokens, for a short reference.
 void TestStored(std::uint32_t hidden, std::uint32_t ff, std::uint32_t n_tokens,
-                bool prompt, std::uint32_t gate_type, std::uint32_t down_type) {
+                bool prompt, std::uint32_t gate_type, std::uint32_t down_type,
+                std::uint32_t used = 2, std::uint32_t experts = 4) {
   constexpr std::uint32_t kPeriod = 16;
   const bool rotated = gate_type != gufo::quant::kNvfp4Id;
-  const auto gate = MakeStored(gate_type, ff, hidden, 1),
-             up = MakeStored(gate_type, ff, hidden, 2),
-             down = MakeStored(down_type, hidden, ff, 3);
+  const auto gate = MakeStored(gate_type, experts, ff, hidden, 1),
+             up = MakeStored(gate_type, experts, ff, hidden, 2),
+             down = MakeStored(down_type, experts, hidden, ff, 3);
   const auto gemv = [&](const float* m, std::uint32_t rows, std::uint32_t cols,
                         const float* in, const std::vector<float>& in_signs,
                         const std::vector<float>& out_signs, float* y) {
@@ -185,21 +185,20 @@ void TestStored(std::uint32_t hidden, std::uint32_t ff, std::uint32_t n_tokens,
   const auto su = Signs(hidden, 4), sv_gate = Signs(ff, 5),
              sv_up = Signs(ff, 6), su_down = Signs(ff, 7),
              sv_down = Signs(hidden, 8);
-  const std::uint32_t slots = n_tokens * kUsed;
+  const std::uint32_t slots = n_tokens * used;
   std::vector<float> x(std::size_t{n_tokens} * hidden), weights(slots);
   std::vector<std::int32_t> ids(slots);
   for (std::size_t i = 0; i < x.size(); ++i)
     x[i] = 0.05F * Value(static_cast<std::uint32_t>(i % (kPeriod * hidden)), 9);
   for (std::uint32_t s = 0; s < slots; ++s) {
-    ids[s] =
-        static_cast<std::int32_t>((s / kUsed + 3 * (s % kUsed)) % kExperts);
+    ids[s] = static_cast<std::int32_t>((s / used + 3 * (s % used)) % experts);
     weights[s] = 0.25F + 0.5F * std::abs(Value(s, 12));
   }
-  std::vector<std::vector<float>> outputs(kPeriod * kExperts);
+  std::vector<std::vector<float>> outputs(kPeriod * experts);
   std::vector<float> want(x.size(), 0.0F), g(ff), u(ff);
   for (std::uint32_t s = 0; s < slots; ++s) {
-    const std::uint32_t t = s / kUsed, e = ids[s];
-    auto& y = outputs[t % kPeriod * kExperts + e];
+    const std::uint32_t t = s / used, e = ids[s];
+    auto& y = outputs[t % kPeriod * experts + e];
     if (y.empty()) {
       y.resize(hidden);
       const std::size_t at = std::size_t{e} * hidden * ff;
@@ -226,7 +225,7 @@ void TestStored(std::uint32_t hidden, std::uint32_t ff, std::uint32_t n_tokens,
   rocm::I4rExpertArgs a{.gate = gate.device,
                         .up = up.device,
                         .down = down.device,
-                        .n_experts = kExperts,
+                        .n_experts = experts,
                         .su_experts = rotated ? HalfSigns(su) : nullptr,
                         .sv_gate = rotated ? HalfSigns(sv_gate) : nullptr,
                         .sv_up = rotated ? HalfSigns(sv_up) : nullptr,
@@ -246,16 +245,16 @@ void TestStored(std::uint32_t hidden, std::uint32_t ff, std::uint32_t n_tokens,
                         .out = out,
                         .hidden = hidden,
                         .ff = ff,
-                        .used = kUsed,
+                        .used = used,
                         .n_tokens = n_tokens};
   a.gate_type = gate_type;
   a.down_type = down_type;
   if (prompt) {
-    a.group_offsets = zeros(kExperts + 1);
-    a.group_cursor = zeros(kExperts);
+    a.group_offsets = zeros(experts + 1);
+    a.group_cursor = zeros(experts);
     a.group_slots = zeros(slots);
     a.group_items = reinterpret_cast<int2*>(
-        zeros(2 * rocm::I4rPromptItems(slots, kExperts)));
+        zeros(2 * rocm::I4rPromptItems(slots, experts)));
     a.group_n_items = zeros(1);
     a.xr = reinterpret_cast<__half*>(zeros(x.size() / 2));
   }
@@ -348,11 +347,17 @@ int main() {
     formats.emplace_back(kGoatFormats[i],
                          kGoatFormats[(i + 1) % kGoatFormats.size()]);
   for (const auto& [gate, down] : formats) {
-    // Qwen4 and Flash-Next, whose down rows end in half a Goat master block.
-    for (const auto& [hidden, ff] : {std::pair{2048U, 512U}, {2560U, 640U}}) {
+    // Qwen4 and Flash-Next, whose down rows end in half a Goat master block,
+    // with their experts per token.
+    struct Model {
+      std::uint32_t hidden, ff, used;
+    };
+    for (const auto& [hidden, ff, used] :
+         {Model{2048, 512, 8}, Model{2560, 640, 10}}) {
       TestStored(hidden, ff, 1, false, gate, down);
       TestStored(hidden, ff, 3, false, gate, down);
-      TestStored(hidden, ff, 8, false, gate, down);
+      // The largest batch of the kernels that own whole tiles.
+      TestStored(hidden, ff, 8, false, gate, down, used, 13);
       TestStored(hidden, ff, 12, false, gate, down);
       TestStored(hidden, ff, 40, true, gate, down);
       TestStored(hidden, ff, 300, true, gate, down);
