@@ -76,12 +76,14 @@ __device__ __forceinline__ std::uint32_t Mul1Hash(std::uint32_t s) {
 }
 
 /// The numbers of two states in the mul1 codebook: with a the byte sum of
-/// s * 0x83DCD12D, the single f16 FMA (1024 + a) * 0x1EEE + 0xC931.
+/// s * 0x83DCD12D, the single f16 FMA (1024 + a) * 0x1EEE + 0xC931. The byte
+/// sum is at most 1020, so v_sad_u8 adds the f16 bits of 1024 (0x6400) for
+/// free and one shift-or packs the pair.
 __device__ __forceinline__ half2_t Mul1Codebook(std::uint32_t s0,
                                                 std::uint32_t s1) {
-  const std::uint32_t a0 = __builtin_amdgcn_sad_u8(Mul1Hash(s0), 0u, 0u);
-  const std::uint32_t a1 = __builtin_amdgcn_sad_u8(Mul1Hash(s1), 0u, 0u);
-  const half2_t h = AsHalf2((0x6400u | a0) | ((0x6400u | a1) << 16));
+  const std::uint32_t a0 = __builtin_amdgcn_sad_u8(Mul1Hash(s0), 0u, 0x6400u);
+  const std::uint32_t a1 = __builtin_amdgcn_sad_u8(Mul1Hash(s1), 0u, 0x6400u);
+  const half2_t h = AsHalf2(a0 | (a1 << 16));
   return __builtin_elementwise_fma(h, AsHalf2(0x1EEE1EEEu),
                                    AsHalf2(0xC931C931u));
 }
