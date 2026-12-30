@@ -1,5 +1,29 @@
 # Qwen3.8 Flash-Next experiments
 
+## EXL3 and Goat decode kernels (December 30, 2026)
+
+The file with 5-bit EXL3 dense weights and Goat experts, `gfx1151` laptop,
+`gufo serve` with the file's drafter, greedy: 32 conversations of 512 tokens after
+a cached 50,000-token prompt. The changes are [those made for Qwen4
+35B-A3B](../qwen4-35b-a3b/EXPERIMENTS.md); the experts of this model needed
+their own workgroup sizes.
+
+| Measure | Before | New | |
+| --- | ---: | ---: | --- |
+| ms per token | 16.61 | 15.28 | -8.0%, 95% -10.0 to -6.1, faster in 30 of 32 |
+| ms per decode step | 49.2 | 43.8 | -11.1% |
+| Tokens per decode step | 2.96 | 2.86 | the texts part after about a quarter of a reply |
+| Peak GPU memory, GiB | 76.8 | 76.8 | |
+| KL from BF16, code (x1000) | 37.60 | 37.72 | +0.3%, 95% -1.8 to +2.7 |
+| KL from BF16, prose (x1000) | 56.68 | 55.81 | -1.5%, 95% -3.9 to +1.0 |
+
+KL is over 16,380 positions of each text in passes of 8 tokens, against
+llama.cpp's BF16 log-probabilities. Both differences lie within the 4.5% that
+another order of the same sums can change it on Qwen4 35B-A3B; the spread on this
+model wasn't measured.
+Only the dense kernel changes output bits, because its sums run in another
+order. The expert kernels keep every bit.
+
 ## One-bit head sketch and HC mixer loads (December 28, 2026)
 
 UD-Q4_K_XL, ROCm 10.1, gfx1151, against `main` at `86d565c98`. Served decode
