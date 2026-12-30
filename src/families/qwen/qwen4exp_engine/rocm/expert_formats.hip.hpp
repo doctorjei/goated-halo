@@ -31,6 +31,24 @@ namespace gufo::models::qwen4exp::rocm {
 //     Weights(q, part) f16 weights 16 part.. of the block, where q = part % 4
 //                      is a compile-time constant
 //
+// and a rotated one, for the kernels that own whole tiles, also with
+//
+//   Row<NB>::SlabBytes(rows)      bytes of an expert's matrix
+//   Row<NB>(matrix, rows, row)    a row of the matrix at `matrix`
+//   Quarter<NB>        quarter q of a row as stored, in registers that a loop
+//                      can index: kParts parts of kPart blocks
+//     Load(row, q)     requests all of it
+//     Replace(row, b, q), Await(b)
+//                      the same block by block, where blocks are unrolled:
+//                      registers take the next row's after their last use, and
+//                      a block's are waited for before they are used
+//     NextPart()       on to the next kPart blocks
+//   Operands           what Open takes besides weights, once per kernel
+//   Open(quarter, b, q, operands)
+//                      quarter q of block b, unpacked
+//     Dot(xs, sums, q, acc)
+//                      acc plus its part of row * input, both the block's
+//
 // Kernels share a format's members. Where a measurement shows that one kernel
 // needs its own, derive from the format, replace that member and launch the
 // kernel with the derived struct; the format and the other kernels stay as is.

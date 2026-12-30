@@ -352,6 +352,8 @@ int main() {
     for (const auto& [hidden, ff] : {std::pair{2048U, 512U}, {2560U, 640U}}) {
       TestStored(hidden, ff, 1, false, gate, down);
       TestStored(hidden, ff, 3, false, gate, down);
+      TestStored(hidden, ff, 8, false, gate, down);
+      TestStored(hidden, ff, 12, false, gate, down);
       TestStored(hidden, ff, 40, true, gate, down);
       TestStored(hidden, ff, 300, true, gate, down);
       TestStored(hidden, ff, 4200, true, gate, down);

@@ -18,7 +18,9 @@
 // finishes the tile in one wave: the Hadamard rotations, SwiGLU, and for down
 // the combine over the token's experts and the gated shared expert. In a
 // batch of 2..32 tokens the first slot that selected an expert loads its codes
-// once and applies them to every token that selected it.
+// once and applies them to every token that selected it. Batches of up to
+// kMaxDecodeTokens tokens have kernels of their own, whose workgroups own
+// whole tiles, if their experts are stored rotated.
 
 namespace gufo::models::qwen4exp::rocm {
 namespace {
@@ -380,6 +382,560 @@ __global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
         tid < kWave)
       Combine<float, Format::kRotated>(a, mt, tile);
   }
+}
+
+// Decode batches of up to kMaxDecodeTokens tokens. A workgroup owns whole
+// 128-row output tiles, so nothing passes through global memory between a dot
+// product and the end of its launch: while weights stream, every read waits a
+// microsecond or more behind them, whatever its size. For the same reason a
+// workgroup requests all it needs besides weights before it uses any of it,
+// and then keeps weights on the way: registers take the next row's part as
+// soon as theirs is used.
+constexpr int kMaxDecodeTokens = 8;
+constexpr int kMaxDecodeUsed = 8;  // experts of a token
+constexpr int kMaxDecodeSlots = kMaxDecodeTokens * kMaxDecodeUsed;
+
+typedef _Float16 half4 __attribute__((ext_vector_type(4)));
+typedef float f32x4 __attribute__((ext_vector_type(4)));
+// Registers that a loop can index: the compiler puts arrays into scratch.
+typedef float f32x8 __attribute__((ext_vector_type(8)));
+typedef float f32x16 __attribute__((ext_vector_type(16)));
+
+/// Uses of the values start here: the compiler must not wait for one before
+/// it has issued the loads above.
+template<class T>
+__device__ __forceinline__ void Loaded(T& v) {
+  asm volatile("" : "+v"(v));
+}
+template<class T, std::size_t N>
+__device__ __forceinline__ void Loaded(T (&v)[N]) {
+#pragma unroll
+  for (std::size_t i = 0; i < N; ++i)
+    Loaded(v[i]);
+}
+
+/// A barrier for shared memory alone: __syncthreads would also wait for every
+/// global load in flight.
+__device__ __forceinline__ void SyncShared() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+/// Values 4 i .. 4 i + 3.
+__device__ __forceinline__ half4 Halves(const __half* p, std::size_t i) {
+  return reinterpret_cast<const half4*>(p)[i];
+}
+__device__ __forceinline__ f32x4 Floats(const float* p, std::size_t i) {
+  return reinterpret_cast<const f32x4*>(p)[i];
+}
+
+/// One stage of a Hadamard transform across a wave.
+__device__ __forceinline__ float Butterfly(float v, int offset) {
+  const int lane = threadIdx.x & (kWave - 1);
+  const float p = XorLane(v, offset);
+  return (lane & offset) ? (p - v) : (v + p);
+}
+
+// Fwht128Wave, stage for stage, for a wave whose lane l holds values 4 l ..
+// 4 l + 3, one load or store.
+__device__ __forceinline__ void Fwht128Fours(float (&v)[4]) {
+  // Values that are products are rounded before the first sums.
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    asm volatile("" : "+v"(v[j]));
+  const float a = v[0] + v[1], b = v[0] - v[1];
+  const float c = v[2] + v[3], d = v[2] - v[3];
+  v[0] = a + c;
+  v[1] = b + d;
+  v[2] = a - c;
+  v[3] = b - d;
+#pragma unroll
+  for (int s = 1; s < kWave; s <<= 1)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      v[j] = Butterfly(v[j], s);
+  constexpr float kInvSqrt128 = 0.08838834764831845f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    v[j] *= kInvSqrt128;
+}
+
+/// Four consecutive inputs to shared memory, in the order of Stage.
+__device__ __forceinline__ void StageFours(_Float16* xs, const float (&v)[4]) {
+  half2_t* p = reinterpret_cast<half2_t*>(xs);
+  p[0] = half2_t{static_cast<_Float16>(v[0]), static_cast<_Float16>(v[2])};
+  p[1] = half2_t{static_cast<_Float16>(v[1]), static_cast<_Float16>(v[3])};
+}
+
+/// A number for each slot of a batch: lane l holds slot l's and 32 + l's.
+struct SlotValues {
+  int low, high;
+  /// Slot `slot`'s, in every lane.
+  __device__ __forceinline__ int At(int slot) const {
+    const int l = low, h = high;
+    return __builtin_amdgcn_readlane(slot < 32 ? +l : +h, slot & 31);
+  }
+};
+
+/// A walk through the distinct experts of a batch, in the order their first
+/// slots come. All of it is uniform, and the same in every wave.
+struct ExpertWalk {
+  std::uint64_t left;        // the slots whose experts are to come
+  int slot = 0, expert = 0;  // the first slot of the expert
+  std::uint64_t slots = 0;   // all that selected it
+
+  __device__ __forceinline__ explicit ExpertWalk(int n_slots)
+      : left(~std::uint64_t{0} >> (64 - n_slots)) {}
+  __device__ __forceinline__ bool Next(SlotValues ids) {
+    if (left == 0)
+      return false;
+    slot = __builtin_ctzll(left);
+    expert = ids.At(slot);
+    slots =
+        left &
+        (std::uint64_t{__builtin_amdgcn_ballot_w32(ids.low == expert)} |
+         std::uint64_t{__builtin_amdgcn_ballot_w32(ids.high == expert)} << 32);
+    left ^= slots;
+    return true;
+  }
+};
+
+/// Slots lane and 32 + lane, or the last one.
+__device__ __forceinline__ SlotValues LaneSlots(int n_slots) {
+  const int lane = threadIdx.x & (kWave - 1);
+  return {min(lane, n_slots - 1), min(32 + lane, n_slots - 1)};
+}
+
+/// Takes the lowest slot out of `slots`.
+__device__ __forceinline__ int TakeSlot(std::uint64_t& slots) {
+  const int slot = __builtin_ctzll(slots);
+  slots &= slots - 1;
+  return slot;
+}
+
+/// Adds block b of a quarter row times each of `n` > 0 staged inputs to acc.
+template<int NB, class Format>
+__device__ __forceinline__ void DotBlock(
+    const typename Format::template Quarter<NB>& w, int b, int q,
+    const typename Format::Operands& operands, const _Float16* xs,
+    const float* sums, int n, f32x8& acc) {
+  const typename Format::Open open(w, b, q, operands);
+  int k = 0;
+#pragma unroll 1
+  do {
+    const int i = k * NB + b;
+    float sum = acc[k];
+    sum = open.Dot(xs + i * 128, sums + i * 4, q, sum);
+    acc[k] = sum;
+  } while (++k < n);
+}
+
+// grid.x = slots * (ff / 128): per distinct expert and 128-row tile its gate
+// rows, then its up rows, a pass of kGateUpThreads / 4 rows at a time;
+// workgroups past the batch's distinct experts have nothing to do. A pass's
+// rows come in one burst: 8 KiB in a row for each wave, which DRAM delivers up
+// to a fifth faster than the same rows column by column.
+constexpr int kGateUpThreads = 256;
+/// Shared memory: for each token its input, rotated, the input's sums, and its
+/// gate and up rows of the tile; then the tile's sign vectors.
+template<int NB>
+constexpr std::size_t GateUpSharedBytes(std::uint32_t n_tokens) {
+  return n_tokens * std::size_t{NB * (128 * 2 + 4 * 4) + 256 * 4} + 3 * 128 * 2;
+}
+
+template<int NB, class Format>
+__global__ __launch_bounds__(kGateUpThreads) void GateUpTileKernel(
+    I4rExpertArgs a) {
+  constexpr int kWaves = kGateUpThreads / kWave;
+  constexpr int kRows = kGateUpThreads / 4;
+  constexpr int kPasses = 256 / kRows;
+  constexpr int kBlocks = (NB + kWaves - 1) / kWaves;  // that a wave stages
+  extern __shared__ __attribute__((aligned(16))) _Float16 xs[];
+  float* const sums = reinterpret_cast<float*>(xs + a.n_tokens * NB * 128);
+  float* const part = sums + a.n_tokens * NB * 4;
+  half4* const signs = reinterpret_cast<half4*>(part + a.n_tokens * 256);
+  using Row = typename Format::template Row<NB>;
+  const int tid = threadIdx.x & (kGateUpThreads - 1), q = tid % 4;
+  const int wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+  const int lane = tid % kWave;
+  const int tiles = a.ff / 128, tile = blockIdx.x % tiles;
+
+  const int n_slots = a.n_tokens * a.used;
+  const SlotValues lanes = LaneSlots(n_slots);
+  const SlotValues ids = {a.ids[lanes.low], a.ids[lanes.high]};
+  const auto block = [&](int c) { return min(wave + c * kWaves, NB - 1); };
+  half4 su[kBlocks];
+#pragma unroll
+  for (int c = 0; c < kBlocks; ++c)
+    su[c] = Halves(a.su_experts, block(c) * 32 + lane);
+  half4 sg = Halves(a.sv_gate, tile * 32 + lane);
+  half4 sv = Halves(a.sv_up, tile * 32 + lane);
+  half4 sd = Halves(a.su_down, tile * 32 + lane);
+  ExpertWalk walk(n_slots);
+#pragma unroll 1
+  for (int k = blockIdx.x / tiles; k >= 0; --k)
+    if (!walk.Next(ids))
+      return;
+  const int n_mem = __builtin_popcountll(walk.slots);
+  // Four values of each of kBatch members, for each block.
+  constexpr int kBatch = 4;
+  f32x16 x[kBlocks];
+  const std::uint32_t inverse = 65535u / a.used + 1;
+  std::uint64_t slots = walk.slots;
+  const auto load_inputs = [&] {
+#pragma unroll
+    for (int i = 0; i < kBatch; ++i) {
+      if (slots == 0)
+        break;
+      const std::uint32_t token = TakeSlot(slots) * inverse >> 16;
+#pragma unroll
+      for (int c = 0; c < kBlocks; ++c) {
+        const f32x4 v = Floats(a.x + static_cast<std::size_t>(token) * NB * 128,
+                               block(c) * 32 + lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          x[c][4 * i + j] = v[j];
+      }
+    }
+  };
+  load_inputs();
+  const std::size_t offset =
+      static_cast<std::size_t>(walk.expert) * Row::SlabBytes(a.ff);
+  const std::uint8_t* const gate =
+      a.gate_table != nullptr ? a.gate_table[walk.expert] : a.gate + offset;
+  const std::uint8_t* const up =
+      a.up_table != nullptr ? a.up_table[walk.expert] : a.up + offset;
+  const auto row_of = [&](int pass) {
+    return Row(pass * kRows < 128 ? gate : up, a.ff,
+               tile * 128 + pass * kRows % 128 + tid / 4);
+  };
+  using Quarter = typename Format::template Quarter<NB>;
+  Quarter w;
+  w.Load(row_of(0), q);
+  Loaded(su);
+  Loaded(sg);
+  Loaded(sv);
+  Loaded(sd);
+  Loaded(x);
+  if (wave == 0) {
+    signs[lane] = sg;
+    signs[32 + lane] = sv;
+    signs[64 + lane] = sd;
+  }
+
+#pragma unroll 1
+  for (int first = 0;;) {
+    const int end = min(first + kBatch, n_mem);
+#pragma unroll
+    for (int c = 0; c < kBlocks; ++c) {
+      const int b = block(c);
+#pragma unroll 1
+      for (int i = first; i < end; ++i) {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          v[j] = x[c][4 * (i - first) + j] * su[c][j];
+        Loaded(v);
+        // The sum of 32 values of the transform is 32 / sqrt(128) times one of
+        // the 4-point transform of its inputs 0, 32, 64 and 96.
+        const float sum = Butterfly(Butterfly(v[0], 8), 16);
+        if (lane % 8 == 0)
+          sums[(i * NB + b) * 4 + lane / 8] = sum * 2.8284271247461903f;
+        Fwht128Fours(v);
+        StageFours(xs + (i * NB + b) * 128 + 4 * lane, v);
+      }
+    }
+    first = end;
+    if (first == n_mem)
+      break;
+    load_inputs();
+    Loaded(x);
+  }
+  SyncShared();
+
+  const typename Format::Operands operands;
+#pragma unroll 1
+  for (int pass = 0;;) {
+    // Blocks and inputs are loops that index registers: unrolled, the kernel
+    // would outgrow what a launch finds in the instruction cache, which starts
+    // empty.
+    f32x8 acc{};
+#pragma unroll 1
+    for (int first = 0;;) {
+      const int end = min(first + Quarter::kPart, NB);
+#pragma unroll 1
+      for (int b = first; b < end; ++b)
+        DotBlock<NB, Format>(w, b, q, operands, xs, sums, n_mem, acc);
+      if (end == NB)
+        break;
+      first = end;
+      w.NextPart();
+    }
+#pragma unroll 1
+    for (int i = 0; i < n_mem; ++i) {
+      const float sum = SumRow(acc[i]);
+      if (q == 0)
+        part[i * 256 + pass * kRows + tid / 4] = sum;
+    }
+    if (++pass == kPasses)
+      break;
+    w.Load(row_of(pass), q);
+  }
+  SyncShared();
+
+  // One wave per slot turns its gate and up rows into the down input, as
+  // DownInput does.
+  if (wave >= n_mem)
+    return;
+  slots = walk.slots;
+  int slot = TakeSlot(slots);
+#pragma unroll 1
+  for (int i = 0; i < wave; ++i)
+    slot = TakeSlot(slots);
+  float g[4], u[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    g[j] = part[wave * 256 + 4 * lane + j];
+    u[j] = part[wave * 256 + 128 + 4 * lane + j];
+  }
+  Fwht128Fours(g);
+  Fwht128Fours(u);
+  sg = signs[lane];
+  sv = signs[32 + lane];
+  sd = signs[64 + lane];
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    g[j] = Silu(g[j] * sg[j]) * u[j] * sv[j] * sd[j];
+  Fwht128Fours(g);
+  reinterpret_cast<f32x4*>(a.gate_part + static_cast<std::size_t>(slot) *
+                                             a.ff)[tile * 32 + lane] =
+      f32x4{g[0], g[1], g[2], g[3]};
+}
+
+// grid.x = hidden / 128: a 128-row tile of every distinct expert, four lanes
+// to a row, and with them the tile's output for every token. The slots' inputs
+// are staged kDownGroup at a time, in the order their dot products come, while
+// the group before is in use.
+constexpr int kDownThreads = 512;
+constexpr int kDownGroup = 8;
+/// Shared memory: two groups' inputs, those inputs' sums, and the tile of every
+/// slot.
+template<int NB>
+constexpr std::size_t DownSharedBytes(std::uint32_t n_slots) {
+  return 2 * kDownGroup * NB * (128 * 2 + 4 * 4) +
+         std::size_t{n_slots} * 128 * 4;
+}
+
+template<int NB, class Format>
+__global__ __launch_bounds__(kDownThreads) void DownTileKernel(
+    I4rExpertArgs a) {
+  constexpr int kWaves = kDownThreads / kWave;
+  constexpr int kGroup = kDownGroup;
+  constexpr int kJobs = (kGroup * NB + kWaves - 1) / kWaves;
+  extern __shared__ __attribute__((aligned(16))) _Float16 xs[];
+  float* const sums = reinterpret_cast<float*>(xs + 2 * kGroup * NB * 128);
+  float* const part = sums + 2 * kGroup * NB * 4;
+  using Row = typename Format::template Row<NB>;
+  const int tid = threadIdx.x & (kDownThreads - 1), q = tid % 4;
+  const int wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+  const int lane = tid % kWave;
+  const int tile = blockIdx.x;
+  const int n_slots = a.n_tokens * a.used;
+
+  // Besides the ids, what the end of the kernel reads: one wave per token.
+  const SlotValues lanes = LaneSlots(n_slots);
+  const SlotValues ids = {a.ids[lanes.low], a.ids[lanes.high]};
+  ExpertWalk use(n_slots);
+  const int token = min(wave, static_cast<int>(a.n_tokens) - 1);
+  float weights[kMaxDecodeUsed];
+#pragma unroll
+  for (int e = 0; e < kMaxDecodeUsed; ++e)
+    weights[e] =
+        a.weights[token * a.used + min(e, static_cast<int>(a.used) - 1)];
+  float gate = a.shared_gate[std::size_t(token) * a.shared_gate_stride];
+  f32x4 shared =
+      Floats(a.shared_out + std::size_t(token) * a.hidden, tile * 32 + lane);
+  half4 sv = Halves(a.sv_down, tile * 32 + lane);
+
+  // A wave stages the blocks wave, wave + kWaves, .. of a group's slots.
+  struct Inputs {
+    f32x4 x[kJobs];
+  };
+  const auto load_inputs = [&](std::uint64_t slots) {
+    Inputs in;
+#pragma unroll
+    for (int c = 0; c < kJobs; ++c) {
+      const int job = min(wave + c * kWaves, kGroup * NB - 1);
+      const int slot =
+          static_cast<int>(slots >> 8 * (job / NB)) & (kMaxDecodeSlots - 1);
+      in.x[c] = Floats(a.gate_part, (slot * NB + job % NB) * 32 + lane);
+    }
+    return in;
+  };
+  const auto store_inputs = [&](int buffer, Inputs in) {
+    Loaded(in.x);
+#pragma unroll
+    for (int c = 0; c < kJobs; ++c) {
+      const int job =
+          buffer * kGroup * NB + min(wave + c * kWaves, kGroup * NB - 1);
+      const float v[4] = {in.x[c].x, in.x[c].y, in.x[c].z, in.x[c].w};
+      StageFours(xs + job * 128 + 4 * lane, v);
+      // The sum of 32 consecutive values, eight lanes', pair by pair.
+      float pairs[2] = {v[0] + v[1], v[2] + v[3]};
+      Loaded(pairs);
+      float sum = pairs[0] + pairs[1];
+#pragma unroll
+      for (int d = 1; d < 8; d <<= 1)
+        sum += XorLane(sum, d);
+      if (lane % 8 == 0)
+        sums[4 * job + lane / 8] = sum;
+    }
+  };
+  // The next group of slots in the order of the walk, a byte each. An expert's
+  // are never split.
+  ExpertWalk stage = use;
+  const auto next_group = [&] {
+    std::uint64_t group = 0;
+    int size = 0;
+#pragma unroll 1
+    while (stage.left != 0) {
+      ExpertWalk expert = stage;
+      expert.Next(ids);
+      if (size + __builtin_popcountll(expert.slots) > kGroup)
+        break;
+      stage = expert;
+#pragma unroll 1
+      for (std::uint64_t slots = expert.slots; slots != 0; ++size)
+        group |= std::uint64_t(TakeSlot(slots)) << 8 * size;
+    }
+    return group;
+  };
+  // Two groups are staged at first, and a third is on its way: before the
+  // weights, or its first use would wait for them.
+  Inputs in[2];
+#pragma unroll
+  for (Inputs& i : in)
+    i = load_inputs(next_group());
+  bool more = stage.left != 0;
+  Inputs later = load_inputs(next_group());
+
+  // Where the experts' matrices are: found by all lanes at once.
+  const auto slab_of = [&](int expert) {
+    return reinterpret_cast<std::uint64_t>(
+        a.down_table != nullptr ? a.down_table[expert]
+                                : a.down + static_cast<std::size_t>(expert) *
+                                               Row::SlabBytes(a.hidden));
+  };
+  const std::uint64_t slab_a = slab_of(ids.low), slab_b = slab_of(ids.high);
+  const SlotValues slab_low = {static_cast<int>(slab_a),
+                               static_cast<int>(slab_b)};
+  const SlotValues slab_high = {static_cast<int>(slab_a >> 32),
+                                static_cast<int>(slab_b >> 32)};
+  const auto row_of = [&](ExpertWalk& walk) {
+    // Past the last expert, whatever: a load that may not be made would have
+    // others wait.
+    if (!walk.Next(ids))
+      return Row(a.shared_out);
+    const std::uint64_t slab =
+        std::uint64_t{static_cast<std::uint32_t>(slab_high.At(walk.slot))}
+            << 32 |
+        static_cast<std::uint32_t>(slab_low.At(walk.slot));
+    return Row(reinterpret_cast<const std::uint8_t*>(slab), a.hidden,
+               tile * 128 + tid / 4);
+  };
+  // Two experts' rows are on the way or in use; a block's registers take the
+  // next one's as soon as they are free.
+  constexpr int kAhead = 2;
+  typename Format::template Quarter<NB> w[kAhead];
+  ExpertWalk fetch = use;
+#pragma unroll
+  for (int k = 0; k < kAhead; ++k) {
+    const Row row = row_of(fetch);
+#pragma unroll
+    for (int b = 0; b < NB; ++b)
+      w[k].Replace(row, b, q);
+  }
+  Loaded(weights);
+  Loaded(gate);
+  Loaded(shared);
+  Loaded(sv);
+#pragma unroll
+  for (int i = 0; i < 2; ++i)
+    store_inputs(i, in[i]);
+  SyncShared();
+
+  const typename Format::Operands operands;
+  int buffer = 0, at = 0;  // the next input
+  while (use.left != 0) {
+#pragma unroll
+    for (int k = 0; k < kAhead; ++k) {
+      // Past the last expert the registers hold nothing, and n is 0. Leaving
+      // the loop here would give the compiler a way round the loads below.
+      const int n = !use.Next(ids) ? 0 : __builtin_popcountll(use.slots);
+      if (at + n > kGroup) {
+        // On to the next group, which is staged; the buffer of the one before
+        // is free.
+        SyncShared();
+        buffer ^= 1;
+        at = 0;
+        if (more) {
+          store_inputs(buffer ^ 1, later);
+          more = stage.left != 0;
+          if (more)
+            later = load_inputs(next_group());
+        }
+      }
+      const Row next = row_of(fetch);
+      const int first = (buffer * kGroup + at) * NB;
+      f32x8 acc{};
+#pragma unroll
+      for (int b = 0; b < NB; ++b) {
+        w[k].Await(b);
+        if (n > 0)
+          DotBlock<NB, Format>(w[k], b, q, operands, xs + first * 128,
+                               sums + first * 4, n, acc);
+        w[k].Replace(next, b, q);
+      }
+      at += n;
+      std::uint64_t slots = use.slots;
+#pragma unroll 1
+      for (int i = 0; i < n; ++i) {
+        const float sum = SumRow(acc[i]);
+        const int slot = TakeSlot(slots);
+        if (q == 0)
+          part[slot * 128 + tid / 4] = sum;
+      }
+    }
+  }
+  SyncShared();
+
+  // out = sv_down * Hn(sum of the token's weighted slot outputs) plus the
+  // gated shared expert, as Combine has it.
+  if (wave >= static_cast<int>(a.n_tokens))
+    return;
+  float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+  for (int e = 0; e < kMaxDecodeUsed; ++e)
+    if (e < static_cast<int>(a.used))
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        sum[j] = fmaf(weights[e],
+                      part[(token * a.used + e) * 128 + 4 * lane + j], sum[j]);
+  Fwht128Fours(sum);
+  gate = Sigmoid(gate);
+  reinterpret_cast<f32x4*>(a.out +
+                           std::size_t(token) * a.hidden)[tile * 32 + lane] =
+      f32x4{fmaf(gate, shared.x, sum[0] * sv[0]),
+            fmaf(gate, shared.y, sum[1] * sv[1]),
+            fmaf(gate, shared.z, sum[2] * sv[2]),
+            fmaf(gate, shared.w, sum[3] * sv[3])};
+}
+
+/// Whether the tile kernels take a decode batch.
+bool DecodeTiles(const I4rExpertArgs& a) {
+  return a.n_tokens <= kMaxDecodeTokens && a.used <= kMaxDecodeUsed &&
+         RotatedExperts(ExpertFormats{}, a.gate_type);
 }
 
 // Prompt passes: the slots are grouped by expert on the device, and each
@@ -826,6 +1382,16 @@ __global__ __launch_bounds__(256) void CombineKernel(I4rExpertArgs a,
                             }) &&                                             \
    hipGetLastError() == hipSuccess)
 
+#define GUFO_TILE_LAUNCH(kernel, hidden, type, width, grid, threads, shared, \
+                         a, stream)                                          \
+  (WithExpertFormat<hidden>(ExpertFormats{}, type, width,                    \
+                            [&]<int NB, class F>() {                         \
+                              if constexpr (F::kRotated)                     \
+                                kernel<NB, F>                                \
+                                    <<<grid, threads, shared, stream>>>(a);  \
+                            }) &&                                            \
+   hipGetLastError() == hipSuccess)
+
 }  // namespace
 
 bool ExpertsSupported(std::uint32_t type, std::uint32_t hidden,
@@ -873,6 +1439,10 @@ bool I4rGateUp(const I4rExpertArgs& a, hipStream_t stream) {
                : GUFO_EXPERT_LAUNCH(GateUpPromptKernel, true, a.gate_type,
                                     a.hidden, grid, a, stream, 64);
   }
+  if (DecodeTiles(a))
+    return GUFO_TILE_LAUNCH(GateUpTileKernel, true, a.gate_type, a.hidden,
+                            a.n_tokens * a.used * (a.ff / 128), kGateUpThreads,
+                            GateUpSharedBytes<NB>(a.n_tokens), a, stream);
   return GUFO_EXPERT_LAUNCH(GateUpKernel, true, a.gate_type, a.hidden,
                             a.n_tokens * a.used * (a.ff / 32), a, stream);
 }
@@ -909,6 +1479,10 @@ bool I4rDown(const I4rExpertArgs& a, hipStream_t stream) {
           <<<(total + 7) / 8, 256, 0, stream>>>(a, total);
     return hipGetLastError() == hipSuccess;
   }
+  if (DecodeTiles(a))
+    return GUFO_TILE_LAUNCH(
+        DownTileKernel, false, a.down_type, a.ff, a.hidden / 128, kDownThreads,
+        DownSharedBytes<NB>(a.n_tokens * a.used), a, stream);
   return GUFO_EXPERT_LAUNCH(DownKernel, false, a.down_type, a.ff,
                             a.n_tokens * (a.hidden / 128) * a.used * 2, a,
                             stream);
