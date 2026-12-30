@@ -6,9 +6,16 @@
 
 namespace gufo::models::qwen4exp::rocm {
 
+/// Global memory (address space 1). The kernels pick a row's slab at run time
+/// (gate or up, or a table entry), and through a generic pointer the compiler
+/// emits flat loads, which also count against lgkmcnt: the first LDS wait would
+/// then wait for every code load in flight. As in kernels_regw.hip.hpp.
+template<class T>
+using Global = const __attribute__((address_space(1))) T;
+
 /// A word or vector of codes, kept out of the caches with kNontemporal.
 template<bool kNontemporal, class T>
-__device__ __forceinline__ T LoadCodes(const T* p) {
+__device__ __forceinline__ T LoadCodes(Global<T>* p) {
   if constexpr (kNontemporal)
     return __builtin_nontemporal_load(p);
   else
@@ -24,8 +31,8 @@ template<>
 struct GoatCodes<4> {
   u32x4 w;
   template<bool kNontemporal>
-  __device__ __forceinline__ void Load(const std::uint8_t* p) {
-    w = LoadCodes<kNontemporal>(reinterpret_cast<const u32x4*>(p));
+  __device__ __forceinline__ void Load(Global<std::uint8_t>* p) {
+    w = LoadCodes<kNontemporal>(reinterpret_cast<Global<u32x4>*>(p));
   }
   __device__ __forceinline__ void Repeat() { asm volatile("" : "+v"(w)); }
   __device__ __forceinline__ u32x4 Nibbles() const { return w; }
@@ -36,8 +43,8 @@ template<>
 struct GoatCodes<3> {
   std::uint32_t w[3];
   template<bool kNontemporal>
-  __device__ __forceinline__ void Load(const std::uint8_t* p) {
-    const auto* words = reinterpret_cast<const std::uint32_t*>(p);
+  __device__ __forceinline__ void Load(Global<std::uint8_t>* p) {
+    const auto* words = reinterpret_cast<Global<std::uint32_t>*>(p);
 #pragma unroll
     for (int j = 0; j < 3; ++j)
       w[j] = LoadCodes<kNontemporal>(words + j);
@@ -71,36 +78,38 @@ struct Goat {
 
   template<int NB>
   struct Row {
-    const std::uint8_t* codes;
-    const std::uint8_t* pairs;
-    const __half* masters;
+    Global<std::uint8_t>* codes;
+    Global<std::uint8_t>* pairs;
+    Global<_Float16>* masters;
     __device__ Row(const std::uint8_t* base, const std::uint8_t* const* table,
                    std::uint32_t rows, int expert, int row) {
       constexpr quant::GoatLayout kLayout{
           .bits = kBits, .group = kGroup, .cols = NB * 128};
       constexpr std::size_t kRowBytes = kLayout.RowBytes();
-      const std::uint8_t* slab =
-          table != nullptr
-              ? table[expert]
-              : base + static_cast<std::size_t>(expert) * rows * kRowBytes;
+      const auto* slab =
+          (Global<std::uint8_t>*)(table != nullptr
+                                      ? table[expert]
+                                      : base +
+                                            static_cast<std::size_t>(expert) *
+                                                rows * kRowBytes);
       const auto r = static_cast<std::size_t>(row);
       codes = slab + kLayout.Codes(r);
       pairs = slab + kLayout.Pairs(rows, r);
       masters =
-          reinterpret_cast<const __half*>(slab + kLayout.Masters(rows, r));
+          reinterpret_cast<Global<_Float16>*>(slab + kLayout.Masters(rows, r));
     }
     // Scale and bias of group g of block b.
     __device__ __forceinline__ void Load(int b, int g, float& scale,
                                          float& bias) const {
       const int i = b * kGroups + g;
-      const std::uint8_t* p = pairs + quant::GoatLayout::Pair(i);
+      Global<std::uint8_t>* p = pairs + quant::GoatLayout::Pair(i);
       const std::uint32_t pair =
           (i & 1) != 0 ? (p[1] >> 4) | (std::uint32_t{p[2]} << 4)
                        : p[0] | ((std::uint32_t{p[1]} & 0xFu) << 8);
-      const __half* m = masters + quant::GoatLayout::Master(b) / 2;
-      scale = __half2float(m[0]) * static_cast<float>(pair & 63u);
-      bias =
-          kCenter * scale - __half2float(m[1]) * static_cast<float>(pair >> 6);
+      Global<_Float16>* m = masters + quant::GoatLayout::Master(b) / 2;
+      scale = static_cast<float>(m[0]) * static_cast<float>(pair & 63u);
+      bias = kCenter * scale -
+             static_cast<float>(m[1]) * static_cast<float>(pair >> 6);
     }
   };
 
