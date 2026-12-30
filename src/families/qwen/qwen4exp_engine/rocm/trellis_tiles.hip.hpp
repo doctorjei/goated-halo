@@ -15,27 +15,14 @@ namespace gufo::models::qwen4exp::rocm {
 // decodes values 8 l .. 8 l + 7. Which row and column a value belongs to is the
 // format's business (projection_formats.hip.hpp).
 
+/// 64 bits of a tile's stream, most significant first: lane l's eight states.
+struct TrellisWindow {
+  std::uint32_t hi, lo;
+};
+
 /// Lane l's part of a tile's bitstream.
 template<int kBits>
 struct TrellisLane;
-
-template<>
-struct TrellisLane<4> {
-  static constexpr int kWords = 32;
-  std::uint32_t cur, prv;
-  __device__ __forceinline__ void Load(const std::uint32_t* tile, int lane) {
-    cur = __builtin_nontemporal_load(tile + lane);
-    prv = tile[(lane + kWords - 1) & (kWords - 1)];
-  }
-  __device__ __forceinline__ std::uint64_t Bits(int) const {
-    return (static_cast<std::uint64_t>(prv) << 32) | cur;
-  }
-  /// The state of value 8 l + j in Bits().
-  __device__ static __forceinline__ std::uint32_t State(std::uint64_t v,
-                                                        int j) {
-    return static_cast<std::uint32_t>(v >> (28 - 4 * j)) & 0xFFFFu;
-  }
-};
 
 template<>
 struct TrellisLane<5> {
@@ -54,38 +41,99 @@ struct TrellisLane<5> {
       w[i] = tile[at < kWords ? at : at - kWords];
     }
   }
-  __device__ __forceinline__ std::uint64_t Bits(int lane) const {
-    const int shift = First(lane) & 31;
-    const std::uint64_t top = (static_cast<std::uint64_t>(w[0]) << 32) | w[1];
-    return (top << shift) | (w[2] >> (32 - shift));
+  /// Window's shift for this lane.
+  __device__ static __forceinline__ int Shift(int lane) {
+    return 32 - (First(lane) & 31);
   }
-  __device__ static __forceinline__ std::uint32_t State(std::uint64_t v,
-                                                        int j) {
-    return static_cast<std::uint32_t>(v >> (48 - 5 * j)) & 0xFFFFu;
+  /// The state of value 8 l + j is bits 48 - 5 j .. 63 - 5 j of hi:lo.
+  __device__ __forceinline__ TrellisWindow Window(int shift) const {
+    return {__builtin_amdgcn_alignbit(w[0], w[1], shift),
+            __builtin_amdgcn_alignbit(w[1], w[2], shift)};
   }
 };
 
-/// s * 0x83DCD12D (mod 2^32) as s * 0xDCD12D + (s * 0x83 << 24), which is the
-/// same for every s. With a 16-bit state both are 24-bit multiplies, full rate
-/// on RDNA 3.5, where v_mul_lo_u32 is quarter rate. The empty asm keeps the
-/// compiler from folding them back into one 32-bit multiply.
-__device__ __forceinline__ std::uint32_t Mul1Hash(std::uint32_t s) {
-  std::uint32_t high = s * 0x83u;
-  asm("" : "+v"(high));
-  return s * 0xDCD12Du + (high << 24);
-}
+/// The mul1 codebook's constants in scalar registers, for a whole kernel: as
+/// literals each would lengthen every instruction of Mul1Pairs.
+struct Mul1Operands {
+  std::uint32_t low, low1, high, one, scale, bias;
+  __device__ __forceinline__ Mul1Operands()
+      : low(Scalar(0xD12Du)),
+        low1(Scalar(0xD12Cu)),
+        high(Scalar(0x83DCu)),
+        one(Scalar(0x64006400u)),
+        scale(Scalar(0x1EEE1EEEu)),
+        bias(Scalar(0xC931C931u)) {}
 
-/// The numbers of two states in the mul1 codebook: with a the byte sum of
-/// s * 0x83DCD12D, the single f16 FMA (1024 + a) * 0x1EEE + 0xC931. The byte
-/// sum is at most 1020, so v_sad_u8 adds the f16 bits of 1024 (0x6400) for
-/// free and one shift-or packs the pair.
-__device__ __forceinline__ half2_t Mul1Codebook(std::uint32_t s0,
-                                                std::uint32_t s1) {
-  const std::uint32_t a0 = __builtin_amdgcn_sad_u8(Mul1Hash(s0), 0u, 0x6400u);
-  const std::uint32_t a1 = __builtin_amdgcn_sad_u8(Mul1Hash(s1), 0u, 0x6400u);
-  const half2_t h = AsHalf2(a0 | (a1 << 16));
-  return __builtin_elementwise_fma(h, AsHalf2(0x1EEE1EEEu),
-                                   AsHalf2(0xC931C931u));
+private:
+  __device__ static __forceinline__ std::uint32_t Scalar(std::uint32_t c) {
+    std::uint32_t s;
+    asm("" : "=s"(s) : "0"(c));
+    return s;
+  }
+};
+
+/// The numbers of a window's eight states, as four half2: with a the byte sum
+/// of s * 0x83DCD12D (mod 2^32), the single f16 FMA (1024 + a) * 0x1EEE +
+/// 0xC931.
+///
+/// The hash takes two full-rate 16-bit multiply-adds, which ignore what lies
+/// above a state in its register, so nothing is masked. In place: w.high =
+/// s * 0x83DC, and then s * 0xD12C + w is the hash, for w holds s and that
+/// product. (The first state, in the high half of `hi`, starts a register of
+/// its own.) The byte sums, at most 1020, are added to the f16 bits of 1024 by
+/// v_sad_u8, and by v_sad_hi_u8 into the high half.
+///
+/// Assembly, because the order matters: the eight states advance in step, so
+/// no instruction waits for the one before it, which would stall the SIMD for
+/// all its waves; the compiler cannot space out assembly itself.
+__device__ __forceinline__ void Mul1Pairs(const TrellisWindow& v,
+                                          const Mul1Operands& k,
+                                          half2_t (&pair)[4]) {
+  std::uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
+  asm("v_lshrrev_b32 %[p1], 11, %[hi]\n\t"
+      "v_lshrrev_b32 %[p2], 6, %[hi]\n\t"
+      "v_lshrrev_b32 %[p3], 1, %[hi]\n\t"
+      "v_alignbit_b32 %[p4], %[hi], %[lo], 28\n\t"
+      "v_alignbit_b32 %[p5], %[hi], %[lo], 23\n\t"
+      "v_alignbit_b32 %[p6], %[hi], %[lo], 18\n\t"
+      "v_lshrrev_b32 %[p7], 13, %[lo]\n\t"
+      "v_mad_u32_u16 %[p0], %[hi], %[low], 0 op_sel:[1,0,0,0]\n\t"
+      "v_mad_u16 %[p1], %[p1], %[high], 0 op_sel:[0,0,0,1]\n\t"
+      "v_mad_u16 %[p2], %[p2], %[high], 0 op_sel:[0,0,0,1]\n\t"
+      "v_mad_u16 %[p3], %[p3], %[high], 0 op_sel:[0,0,0,1]\n\t"
+      "v_mad_u16 %[p4], %[p4], %[high], 0 op_sel:[0,0,0,1]\n\t"
+      "v_mad_u16 %[p5], %[p5], %[high], 0 op_sel:[0,0,0,1]\n\t"
+      "v_mad_u16 %[p6], %[p6], %[high], 0 op_sel:[0,0,0,1]\n\t"
+      "v_mad_u16 %[p7], %[p7], %[high], 0 op_sel:[0,0,0,1]\n\t"
+      "v_mad_u16 %[p0], %[hi], %[high], %[p0] op_sel:[1,0,1,1]\n\t"
+      "v_mad_u32_u16 %[p1], %[p1], %[low1], %[p1]\n\t"
+      "v_mad_u32_u16 %[p2], %[p2], %[low1], %[p2]\n\t"
+      "v_mad_u32_u16 %[p3], %[p3], %[low1], %[p3]\n\t"
+      "v_mad_u32_u16 %[p4], %[p4], %[low1], %[p4]\n\t"
+      "v_mad_u32_u16 %[p5], %[p5], %[low1], %[p5]\n\t"
+      "v_mad_u32_u16 %[p6], %[p6], %[low1], %[p6]\n\t"
+      "v_mad_u32_u16 %[p7], %[p7], %[low1], %[p7]\n\t"
+      "v_sad_u8 %[p0], %[p0], 0, %[one]\n\t"
+      "v_sad_u8 %[p2], %[p2], 0, %[one]\n\t"
+      "v_sad_u8 %[p4], %[p4], 0, %[one]\n\t"
+      "v_sad_u8 %[p6], %[p6], 0, %[one]\n\t"
+      "v_sad_hi_u8 %[p0], %[p1], 0, %[p0]\n\t"
+      "v_sad_hi_u8 %[p2], %[p3], 0, %[p2]\n\t"
+      "v_sad_hi_u8 %[p4], %[p5], 0, %[p4]\n\t"
+      "v_sad_hi_u8 %[p6], %[p7], 0, %[p6]\n\t"
+      "v_pk_fma_f16 %[p0], %[p0], %[scale], %[bias]\n\t"
+      "v_pk_fma_f16 %[p2], %[p2], %[scale], %[bias]\n\t"
+      "v_pk_fma_f16 %[p4], %[p4], %[scale], %[bias]\n\t"
+      "v_pk_fma_f16 %[p6], %[p6], %[scale], %[bias]"
+      : [p0] "=&v"(p0), [p1] "=&v"(p1), [p2] "=&v"(p2), [p3] "=&v"(p3),
+        [p4] "=&v"(p4), [p5] "=&v"(p5), [p6] "=&v"(p6), [p7] "=&v"(p7)
+      : [hi] "v"(v.hi), [lo] "v"(v.lo), [low] "s"(k.low), [low1] "s"(k.low1),
+        [high] "s"(k.high), [one] "s"(k.one), [scale] "s"(k.scale),
+        [bias] "s"(k.bias));
+  pair[0] = AsHalf2(p0);
+  pair[1] = AsHalf2(p2);
+  pair[2] = AsHalf2(p4);
+  pair[3] = AsHalf2(p6);
 }
 
 }  // namespace gufo::models::qwen4exp::rocm
