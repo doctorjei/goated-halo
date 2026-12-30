@@ -65,12 +65,22 @@ struct TrellisLane<5> {
   }
 };
 
+/// s * 0x83DCD12D (mod 2^32) as s * 0xDCD12D + (s * 0x83 << 24), which is the
+/// same for every s. With a 16-bit state both are 24-bit multiplies, full rate
+/// on RDNA 3.5, where v_mul_lo_u32 is quarter rate. The empty asm keeps the
+/// compiler from folding them back into one 32-bit multiply.
+__device__ __forceinline__ std::uint32_t Mul1Hash(std::uint32_t s) {
+  std::uint32_t high = s * 0x83u;
+  asm("" : "+v"(high));
+  return s * 0xDCD12Du + (high << 24);
+}
+
 /// The numbers of two states in the mul1 codebook: with a the byte sum of
 /// s * 0x83DCD12D, the single f16 FMA (1024 + a) * 0x1EEE + 0xC931.
 __device__ __forceinline__ half2_t Mul1Codebook(std::uint32_t s0,
                                                 std::uint32_t s1) {
-  const std::uint32_t a0 = __builtin_amdgcn_sad_u8(s0 * 0x83DCD12Du, 0u, 0u);
-  const std::uint32_t a1 = __builtin_amdgcn_sad_u8(s1 * 0x83DCD12Du, 0u, 0u);
+  const std::uint32_t a0 = __builtin_amdgcn_sad_u8(Mul1Hash(s0), 0u, 0u);
+  const std::uint32_t a1 = __builtin_amdgcn_sad_u8(Mul1Hash(s1), 0u, 0u);
   const half2_t h = AsHalf2((0x6400u | a0) | ((0x6400u | a1) << 16));
   return __builtin_elementwise_fma(h, AsHalf2(0x1EEE1EEEu),
                                    AsHalf2(0xC931C931u));
