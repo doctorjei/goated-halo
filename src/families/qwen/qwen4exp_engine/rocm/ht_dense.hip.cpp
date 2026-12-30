@@ -199,11 +199,12 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
   int ctl = first;
   if (ctl < ntile)
     load(ctl, cur);
-  for (; ctl < ntile; ctl += 8) {
-    const bool more = ctl + 8 < ntile;
-    if (more)
-      load(ctl + 8, next);
-    const int xo = ctl * 16 + F::Column(lane);
+  // One step: the next step's codes go into `ahead` while `now` is decoded.
+  // The loop alternates the two buffers instead of copying one into the other.
+  const auto step = [&](int c, const Lane(&now)[8], Lane(&ahead)[8]) {
+    if (c + 8 < ntile)
+      load(c + 8, ahead);
+    const int xo = c * 16 + F::Column(lane);
     // The step's input pairs.
     half2_t xin[T][4];
 #pragma unroll
@@ -215,7 +216,7 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const std::uint64_t v = cur[i].Bits(lane);
+      const std::uint64_t v = now[i].Bits(lane);
       const int rt = i % kStepRows;
       const int col = i / kStepRows;
 #pragma unroll
@@ -231,11 +232,12 @@ __device__ __forceinline__ void HtBody(const HtDenseArgs& a, int splits,
           acc[row][t] = Dot2(w2, xin[t][in], acc[row][t]);
       }
     }
-    if (more) {
-#pragma unroll
-      for (int i = 0; i < 8; ++i)
-        cur[i] = next[i];
-    }
+  };
+  for (; ctl < ntile; ctl += 16) {
+    step(ctl, cur, next);
+    if (ctl + 8 >= ntile)
+      break;
+    step(ctl + 8, next, cur);
   }
 
   // Lanes that share a row add up; then the waves add through shared memory
