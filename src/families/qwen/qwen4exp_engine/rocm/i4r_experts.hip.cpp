@@ -36,6 +36,38 @@ __device__ __forceinline__ float Sigmoid(float x) {
   return 1.0f / (1.0f + __expf(-x));
 }
 
+// Lane i receives lane (i ^ offset)'s value, as __shfl_xor(v, offset, 32)
+// does: on gfx1150 and gfx1151 a DPP row_xmask (offsets below 16) or
+// v_permlanex16 (16) instead of an LDS round trip (ds_bpermute), as
+// kernels_common.hip.hpp's XorLane, which this file cannot include (its
+// v16h and kThreads differ from this file's). Only the transport differs:
+// results are bitwise the same. Every lane must be active and the offset a
+// compile-time constant after unrolling.
+__device__ __forceinline__ float XorLane(float v, int offset) {
+#if defined(__gfx1150__) || defined(__gfx1151__)
+  const int i = __builtin_bit_cast(int, v);
+  switch (offset) {
+    case 1:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, i, 0x161, 0xF, 0xF, false));
+    case 2:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, i, 0x162, 0xF, 0xF, false));
+    case 4:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, i, 0x164, 0xF, 0xF, false));
+    case 8:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, i, 0x168, 0xF, 0xF, false));
+    case 16:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_permlanex16(i, i, 0x76543210, 0xfedcba98,
+                                              false, false));
+  }
+#endif
+  return __shfl_xor(v, offset, kWave);
+}
+
 // Orthonormal 128-point Walsh-Hadamard transform over one wave: lane l holds
 // v[j] = block[l + 32 j].
 __device__ __forceinline__ void Fwht128Wave(float v[4]) {
@@ -44,7 +76,7 @@ __device__ __forceinline__ void Fwht128Wave(float v[4]) {
   for (int s = 1; s < kWave; s <<= 1) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const float p = __shfl_xor(v[j], s, kWave);
+      const float p = XorLane(v[j], s);
       v[j] = (lane & s) ? (p - v[j]) : (v[j] + p);
     }
   }
@@ -79,7 +111,7 @@ __device__ __forceinline__ float Signed(float x, const __half* signs, int i) {
 __device__ __forceinline__ float SumWave(float x) {
 #pragma unroll
   for (int d = 1; d < kWave; d <<= 1)
-    x += __shfl_xor(x, d, kWave);
+    x += XorLane(x, d);
   return x;
 }
 
@@ -146,8 +178,8 @@ __device__ __forceinline__ int ExpertMembers(const std::int32_t* ids, int slot,
 
 // The sum of a dot product over the four lanes of a row.
 __device__ __forceinline__ float SumRow(float acc) {
-  acc += __shfl_xor(acc, 1, kWave);
-  return acc + __shfl_xor(acc, 2, kWave);
+  acc += XorLane(acc, 1);
+  return acc + XorLane(acc, 2);
 }
 
 // Turns a tile's gate rows into the down input, given its up rows:

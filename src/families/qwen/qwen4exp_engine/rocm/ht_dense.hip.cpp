@@ -72,13 +72,15 @@ __device__ __forceinline__ float Dot2(half2_t a, half2_t b, float c) {
 }
 
 // 128-point Hadamard transform on one wave; lane l holds v[j] = x[l + 32 j].
+// The lanes trade values through XorLane (kernels_common.hip.hpp): register
+// moves, bitwise as __shfl_xor.
 __device__ __forceinline__ void Fwht128Wave(float v[4]) {
   const int lane = threadIdx.x & (kWave - 1);
 #pragma unroll
   for (int s = 1; s < kWave; s <<= 1) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const float p = __shfl_xor(v[j], s, kWave);
+      const float p = XorLane(v[j], s);
       v[j] = (lane & s) ? (p - v[j]) : (v[j] + p);
     }
   }
