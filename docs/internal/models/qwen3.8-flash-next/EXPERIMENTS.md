@@ -14,13 +14,7 @@ their own workgroup sizes.
 | ms per decode step | 49.2 | 43.8 | -11.1% |
 | Tokens per decode step | 2.96 | 2.86 | the texts part after about a quarter of a reply |
 | Peak GPU memory, GiB | 76.8 | 76.8 | |
-| KL from BF16, code (x1000) | 37.60 | 37.72 | +0.3%, 95% -1.8 to +2.7 |
-| KL from BF16, prose (x1000) | 56.68 | 55.81 | -1.5%, 95% -3.9 to +1.0 |
 
-KL is over 16,380 positions of each text in passes of 8 tokens, against
-llama.cpp's BF16 log-probabilities. Both differences lie within the 4.5% that
-another order of the same sums can change it on Qwen4 35B-A3B; the spread on this
-model wasn't measured.
 Only the dense kernel changes output bits, because its sums run in another
 order. The expert kernels keep every bit.
 
